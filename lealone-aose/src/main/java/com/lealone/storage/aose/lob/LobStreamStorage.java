@@ -137,12 +137,14 @@ public class LobStreamStorage implements LobStorage, com.lealone.transaction.Tra
             Long lobId = lobMap.lastKey();
             while (lobId != null) {
                 Object[] v = lobMap.get(lobId);
-                byte[] id = (byte[]) v[0];
-                lastUsedKey = lobStreamMap.getMaxBlockKey(id);
+                byte[] id = v == null ? null : (byte[]) v[0];
+                lastUsedKey = id == null ? -1 : lobStreamMap.getMaxBlockKey(id);
                 if (lastUsedKey >= 0) {
                     break;
                 }
-                lobId = lobMap.floorKey(lobId);
+                // 必须用 lowerKey(严格小)，用 floorKey 会原地打转：一条 inline/无块的
+                // lob 记录会让服务器唯一的事件循环线程死循环，整个数据库随之不可用
+                lobId = lobMap.lowerKey(lobId);
             }
             if (TRACE) {
                 trace("lastUsedKey=" + lastUsedKey);
