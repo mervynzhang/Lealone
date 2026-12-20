@@ -41,7 +41,10 @@ pg_restore -f dump.sql backup.dump
 - `ALTER TABLE ... ADD CONSTRAINT`（PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK）；
   `DEFERRABLE`/`INITIALLY DEFERRED` 等约束时序选项会剥离（导入后按立即约束执行），
   `NOT VALID` 也会剥离（导入时按校验约束创建）；`COMMENT ON CONSTRAINT` 跳过并告警；
-  列名/约束名为 `deferrable` 的标识符不会被误删；
+  列名/约束名为 `deferrable` 的标识符不会被误删；外键 `MATCH FULL/SIMPLE/PARTIAL`
+  子句会剥离并告警（按普通外键语义导入，不保留 MATCH FULL 的严格语义）；
+  列级 `COLLATE` 与索引列 `COLLATE`/opclass 会剥离并告警（索引唯一性保留），
+  列名 `COLLATE` 等标识符不受影响；
 - `ALTER SEQUENCE ... RESTART WITH`；
 - `pg_catalog.setval(seq, value, is_called)` 按 PostgreSQL 语义恢复序列状态：
   支持 `is_called=false/true`、序列边界（MAXVALUE/MINVALUE）耗尽、CYCLE 回绕、
@@ -100,10 +103,15 @@ pg_restore -f dump.sql backup.dump
 - 显式事务中创建的 StandardSecondaryIndex 在当前事务内同步构建（可见本事务未提交
   行），提交/回滚与索引元数据一致，大表多索引 dump 不会在事务内触发 pending
   standard index reconcile 失败；同步构建遇到唯一键冲突等失败会直接抛出使 CREATE INDEX
-  失败并清理，不会静默发布空索引；
+  失败并清理，不会静默发布空索引；identity 列会按目标列类型（smallint/integer/bigint）
+  设置序列表边界；
 - 显式事务中导入 `CREATE INDEX ... USING hash` 会自动转为 btree 索引并告警；
   直接 SQL 在显式事务里对含有本事务未提交写入的表执行 `CREATE HASH INDEX` 会被明确
   拒绝（50100），避免异步 hash 构建看不到未提交行而生成空索引；
+- 导入器在 `CREATE INDEX`/`ALTER TABLE` 等可能建索引的语句后会及时泵送/等待索引构建
+  完成（server 模式也会在 FK/约束校验前完成索引构建），避免大表外键校验退化；
+- 支持 TCP server 模式的 autoCommit 与显式事务 `BEGIN; RESTORE; COMMIT/ROLLBACK`
+  （嵌套查询/约束校验不会重入外层 RESTORE；并发会话不会继承导入的 bytea/错误上下文）；
 - 包含全新 schema 的 pg_dump 可以在显式事务中 `BEGIN; RESTORE; COMMIT/ROLLBACK`。
 
 ## 限制/注意
@@ -111,16 +119,20 @@ pg_restore -f dump.sql backup.dump
 - 不直接解析 PostgreSQL 物理数据目录/`pg_basebackup`，也不解析 `pg_dump -Fc`
   二进制归档（请先 `pg_restore -f` 转 plain SQL）；
 - 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB，超过会报受控错误
-  （不会 OOM 关闭数据库）；dollar-tag 最长 64 字符，超长或未闭合按普通 `$` 处理并
-  受 16MiB 语句上限保护；
+  （不会 OOM 关闭数据库）；dollar-tag 最长约 64 字符，超长按普通 `$` 处理并受
+  16MiB 语句上限保护；未闭合 dollar-quote 会一直读到文件末尾并按 SQL 解析失败报错；
+  RESTORE 失败时的异常 SQL 上下文会截断到约 512 字符并带 dump 行号；
 - 不支持 `--quote-all-identifiers`（类型名也被加引号时会解析失败）；
   需要时用默认 pg_dump（只对必要标识符加引号）；
 - 当前 Lealone 引擎的对象名查找始终大小写不敏感（`database_to_upper=false` 只影响
   元数据中保留的拼写，不会让 quoted `"Foo"`/`"foo"` 共存）；大小写不同的 quoted
   标识符在两种配置下都可能冲突；
 - `numeric` 的 `NaN`/`Infinity`/`-Infinity`、`interval`、数组类型（`int[]`/`text[]`）、
-  domain/enum/composite type、`CREATE VIEW`/`CREATE FUNCTION`/`CREATE TRIGGER`/
-  `CREATE RULE` 等对象语义不支持或可能报错；导入前应筛选/转换；
+  domain/enum/composite type、分区表（`PARTITION BY` / `ATTACH PARTITION`）、
+  `CREATE VIEW`/`CREATE FUNCTION`/`CREATE TRIGGER`/`CREATE RULE` 等对象语义不支持或会
+  报受控/语法错误；导入前应筛选/转换；`ALTER COLUMN ... SET STORAGE/COMPRESSION`
+  跳过（不迁移存储参数），`CREATE UNLOGGED TABLE` 降级为普通表；
+  非部分唯一表达式/opclass 索引无法安全降级时会报不支持错误，避免静默丢失唯一约束；
 - `char(n)` 的尾随空格补齐语义与 PostgreSQL 不完全一致；
 - `GENERATED ALWAYS AS IDENTITY` 降级为序列 + DEFAULT，允许显式指定 id
   （PostgreSQL 会拒绝非 DEFAULT 值）；
@@ -141,9 +153,14 @@ fixture（`lealone-test/src/test/resources/pgdump/` 下）：
 - `pg16_bytea_escape_copy.sql`、`pg16_bytea_escape_inserts.sql`（真实 PG16
   `bytea_output=escape` 的 COPY 与 INSERT 输出）
 
-并覆盖 schema/普通表、NULL、bytea（hex/escape 纯 ASCII/八进制/反斜杠/默认值）、numeric、JSON/JSONB、
-timestamp/timestamptz、序列边界/CYCLE/AS integer/setval、identity、约束
-（主键/唯一/检查/外键/DEFERRABLE）、普通/唯一/部分/表达式/INCLUDE/GIN/文本列索引、
-注释、owner/default privileges/statistics、POSTGRESQL DUMP 显式事务提交/回滚、
+并覆盖 schema/普通表（含 `UNLOGGED`）、NULL、bytea（hex/escape 纯 ASCII/非 BMP
+UTF-8/八进制/反斜杠/默认值）、numeric、JSON/JSONB、timestamp/timestamptz、
+序列边界/CYCLE/AS integer/setval/重启持久化、identity smallint/int/bigint 边界、约束
+（主键/唯一/检查/外键/DEFERRABLE/MATCH/SET DEFAULT/NOT VALID）、普通/唯一/部分/
+表达式/INCLUDE/GIN/opclass/COLLATE/文本列索引、列级 COLLATE、SET STORAGE/COMPRESSION、
+物化视图及跨 schema 同名表、表级 reloptions、命名 dollar-quote/`$$` 嵌套、注释、
+owner/default privileges/statistics、POSTGRESQL DUMP 显式事务提交/回滚、
 并发 DDL 锁冲突失败、CSV 引号/CRLF/`\.`、BOM、同行多语句、保留字序列名、
-dollar-quoted 注释与 `pg_catalog.nextval` 等回归场景。
+错误行号/截断、`pg_catalog.nextval` 等回归场景。
+TCP server 模式另通过真实 150k 行 dump 验证 autoCommit/显式事务、并发 reader、
+FK 大表性能、显式事务嵌套查询不重入，以及同调度线程其它会话的 bytea 语义隔离。
