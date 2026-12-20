@@ -5,15 +5,18 @@
  */
 package com.lealone.sql.dml;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,14 +25,22 @@ import com.lealone.common.logging.Logger;
 import com.lealone.common.logging.LoggerFactory;
 import com.lealone.common.util.StringUtils;
 import com.lealone.db.Database;
+import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
+import com.lealone.db.index.Index;
+import com.lealone.db.scheduler.InternalSchedulerBase;
+import com.lealone.db.scheduler.Scheduler;
+import com.lealone.db.scheduler.SchedulerBase;
 import com.lealone.db.schema.Schema;
+import com.lealone.db.schema.SchemaObject;
 import com.lealone.db.schema.Sequence;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Column;
 import com.lealone.db.table.Table;
+import com.lealone.sql.SQLParserBase;
 import com.lealone.sql.SQLStatement;
 import com.lealone.sql.StatementBase;
+import com.lealone.sql.ddl.AlterSequence;
 
 /**
  * Imports a PostgreSQL {@code pg_dump --format=plain} script into the current database.
@@ -43,23 +54,28 @@ public class RestorePgDump extends ManipulationStatement {
 
     private static final Logger logger = LoggerFactory.getLogger(RestorePgDump.class);
 
-    private static final Pattern OWNER_TO = Pattern.compile("(?is)^ALTER\\s+.*\\bOWNER\\s+TO\\b.*$");
-    private static final Pattern OWNED_BY = Pattern
-            .compile("(?is)^ALTER\\s+SEQUENCE\\b.*\\bOWNED\\s+BY\\b.*$");
+    private static final int MAX_STATEMENT_CHARS = 16 * 1024 * 1024;
+
     private static final Pattern SET_CONFIG = Pattern
             .compile("(?is)^SELECT\\s+(?:PG_CATALOG\\.)?SET_CONFIG\\s*\\(.*");
     private static final Pattern SETVAL = Pattern.compile(
             "(?is)^SELECT\\s+(?:PG_CATALOG\\.)?SETVAL\\s*\\(\\s*'((?:[^']|'')*)'\\s*(?:::\\s*(?:PG_CATALOG\\.)?REGCLASS)?\\s*,\\s*(-?\\d+)\\s*(?:,\\s*(TRUE|FALSE))?\\s*\\)\\s*$");
-    private static final Pattern NEXTVAL = Pattern.compile(
-            "(?is)nextval\\s*\\(\\s*'((?:[^']|'')*)'\\s*::\\s*(?:PG_CATALOG\\.)?REGCLASS\\s*\\)");
     private static final Pattern IDENTITY_ADD = Pattern.compile(
             "(?is)^ALTER\\s+TABLE\\s+(?:ONLY\\s+)?(.+?)\\s+ALTER\\s+COLUMN\\s+(\"(?:[^\"]|\"\")+\"|\\S+)\\s+ADD\\s+GENERATED\\s+(?:ALWAYS|BY\\s+DEFAULT)\\s+AS\\s+IDENTITY\\s*\\((.*)\\)\\s*$");
     private static final Pattern CREATE_SCHEMA = Pattern
             .compile("(?is)^CREATE\\s+SCHEMA\\s+(?!IF\\s+NOT\\s+EXISTS\\b)(.*)$");
+    private static final Pattern TIME_WITH_TZ = Pattern
+            .compile("(?i)\\btime\\s+with\\s+time\\s+zone\\b");
+    private static final Pattern TEXT_TYPE = Pattern.compile("(?i)\\btext\\b");
+    private static final Pattern DEFERRABLE_CLAUSE = Pattern.compile(
+            "(?i)\\s+(?:NOT\\s+)?DEFERRABLE(?:\\s+INITIALLY\\s+(?:DEFERRED|IMMEDIATE))?");
 
     private String fileName;
     private int statementCount;
     private int ignoredCount;
+    private final Set<Index> buildingIndexes = java.util.Collections
+            .newSetFromMap(new IdentityHashMap<Index, Boolean>());
+    private final List<String> deferredSequenceComments = new ArrayList<>();
 
     public RestorePgDump(ServerSession session) {
         super(session);
@@ -85,11 +101,15 @@ public class RestorePgDump extends ManipulationStatement {
         if (fileName == null || fileName.trim().isEmpty()) {
             throw DbException.getInvalidValueException("RESTORE POSTGRESQL DUMP file", fileName);
         }
+        statementCount = 0;
+        ignoredCount = 0;
+        buildingIndexes.clear();
+        deferredSequenceComments.clear();
         Path path = Paths.get(fileName).toAbsolutePath().normalize();
         if (!Files.isRegularFile(path)) {
             throw DbException.get(ErrorCode.FILE_NOT_FOUND_1, fileName);
         }
-        try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+        try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
             PgDumpParser parser = new PgDumpParser(reader);
             ParsedStatement statement;
             while ((statement = parser.next()) != null) {
@@ -102,7 +122,16 @@ public class RestorePgDump extends ManipulationStatement {
                 } catch (DbException e) {
                     throw e.addSQL("-- PostgreSQL dump line " + statement.line + ": " + statement.sql);
                 }
+                if ((statementCount & 127) == 0) {
+                    checkCanceled();
+                }
             }
+            for (String comment : deferredSequenceComments) {
+                executeSql(comment);
+                statementCount++;
+            }
+            deferredSequenceComments.clear();
+            waitForIndexBuilds();
         } catch (IOException e) {
             throw DbException.convertIOException(e, fileName);
         }
@@ -118,25 +147,41 @@ public class RestorePgDump extends ManipulationStatement {
         if (trimmed.isEmpty()) {
             return;
         }
-        String upper = StringUtils.toUpperEnglish(trimmed);
-        if (upper.startsWith("SET ")) {
+        List<String> tokens = tokenizeTopLevel(trimmed);
+        if (tokens.isEmpty()) {
+            return;
+        }
+        if (isSetStatement(tokens) || SET_CONFIG.matcher(trimmed).matches()) {
             ignoredCount++;
             return;
         }
-        if (SET_CONFIG.matcher(trimmed).matches()) {
+        if (isOwnerTo(tokens) || isOwnedBy(tokens)) {
             ignoredCount++;
             return;
         }
-        if (OWNER_TO.matcher(trimmed).matches()) {
+        if (isGrantRevoke(tokens) || isAlterDefaultPrivileges(tokens)
+                || isSetStatistics(tokens)) {
             ignoredCount++;
             return;
         }
-        if (OWNED_BY.matcher(trimmed).matches()) {
+        if (isMaterializedView(tokens)) {
+            logger.warn("PostgreSQL materialized view statement ignored during import: {}",
+                    firstLine(trimmed));
             ignoredCount++;
             return;
         }
-        if (upper.startsWith("GRANT ") || upper.startsWith("REVOKE ")) {
+        if (isExtensionStatement(tokens)) {
+            logger.warn("PostgreSQL extension statement ignored during import: {}",
+                    firstLine(trimmed));
             ignoredCount++;
+            return;
+        }
+        if (isSequenceComment(tokens)) {
+            // Execute sequence comments after setval/alter sequence: applying
+            // multiple sequence updates and a comment in one explicit transaction
+            // in the earlier order can leave the sequence metadata in a stale
+            // TDO state after commit.
+            deferredSequenceComments.add(trimmed);
             return;
         }
         if (SETVAL.matcher(trimmed).matches()) {
@@ -158,60 +203,299 @@ public class RestorePgDump extends ManipulationStatement {
         statementCount++;
     }
 
+    private static boolean isSetStatement(List<String> tokens) {
+        return "SET".equalsIgnoreCase(tokens.get(0));
+    }
+
+    private static boolean isGrantRevoke(List<String> tokens) {
+        String first = tokens.get(0);
+        return "GRANT".equalsIgnoreCase(first) || "REVOKE".equalsIgnoreCase(first);
+    }
+
+    private static boolean isAlterDefaultPrivileges(List<String> tokens) {
+        return tokens.size() >= 3 && "ALTER".equalsIgnoreCase(tokens.get(0))
+                && "DEFAULT".equalsIgnoreCase(tokens.get(1))
+                && "PRIVILEGES".equalsIgnoreCase(tokens.get(2));
+    }
+
+    private static boolean isSetStatistics(List<String> tokens) {
+        if (!"ALTER".equalsIgnoreCase(tokens.get(0))) {
+            return false;
+        }
+        for (int i = 0; i + 1 < tokens.size(); i++) {
+            if ("SET".equalsIgnoreCase(tokens.get(i))
+                    && "STATISTICS".equalsIgnoreCase(tokens.get(i + 1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isMaterializedView(List<String> tokens) {
+        if (tokens.size() >= 3 && "CREATE".equalsIgnoreCase(tokens.get(0))
+                && "MATERIALIZED".equalsIgnoreCase(tokens.get(1))
+                && "VIEW".equalsIgnoreCase(tokens.get(2))) {
+            return true;
+        }
+        return tokens.size() >= 3 && "REFRESH".equalsIgnoreCase(tokens.get(0))
+                && "MATERIALIZED".equalsIgnoreCase(tokens.get(1))
+                && "VIEW".equalsIgnoreCase(tokens.get(2));
+    }
+
+    private static boolean isSequenceComment(List<String> tokens) {
+        return tokens.size() >= 3 && "COMMENT".equalsIgnoreCase(tokens.get(0))
+                && "ON".equalsIgnoreCase(tokens.get(1))
+                && "SEQUENCE".equalsIgnoreCase(tokens.get(2));
+    }
+
+    private static boolean isExtensionStatement(List<String> tokens) {
+        if (tokens.size() >= 2 && "CREATE".equalsIgnoreCase(tokens.get(0))
+                && "EXTENSION".equalsIgnoreCase(tokens.get(1))) {
+            return true;
+        }
+        return tokens.size() >= 3 && "COMMENT".equalsIgnoreCase(tokens.get(0))
+                && "ON".equalsIgnoreCase(tokens.get(1))
+                && "EXTENSION".equalsIgnoreCase(tokens.get(2));
+    }
+
+    private static boolean isOwnerTo(List<String> tokens) {
+        if (tokens.size() < 5 || !"ALTER".equalsIgnoreCase(tokens.get(0))) {
+            return false;
+        }
+        int n = tokens.size();
+        int ownerPos = -1;
+        for (int i = 2; i + 1 < n; i++) {
+            if ("OWNER".equalsIgnoreCase(tokens.get(i))
+                    && "TO".equalsIgnoreCase(tokens.get(i + 1))) {
+                ownerPos = i;
+            }
+        }
+        if (ownerPos < 0) {
+            return false;
+        }
+        // The only tokens allowed after OWNER TO are the role (possibly schema-qualified).
+        if (n - (ownerPos + 2) > 2) {
+            return false;
+        }
+        String before = tokens.get(ownerPos - 1);
+        if ("COLUMN".equalsIgnoreCase(before) || "RENAME".equalsIgnoreCase(before)
+                || "DEFAULT".equalsIgnoreCase(before)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isOwnedBy(List<String> tokens) {
+        if (tokens.size() < 4 || !"ALTER".equalsIgnoreCase(tokens.get(0))
+                || !"SEQUENCE".equalsIgnoreCase(tokens.get(1))) {
+            return false;
+        }
+        for (int i = 2; i + 1 < tokens.size(); i++) {
+            if ("OWNED".equalsIgnoreCase(tokens.get(i))
+                    && "BY".equalsIgnoreCase(tokens.get(i + 1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private String translateSql(String sql) {
         Matcher schemaMatcher = CREATE_SCHEMA.matcher(sql);
         if (schemaMatcher.matches()) {
             sql = "CREATE SCHEMA IF NOT EXISTS " + schemaMatcher.group(1);
         }
-        if (StringUtils.toUpperEnglish(sql).startsWith("CREATE INDEX")
-                || StringUtils.toUpperEnglish(sql).startsWith("CREATE UNIQUE INDEX")) {
-            sql = stripIndexPredicate(sql);
+        boolean tableDdl = startsWithWord(sql, "CREATE TABLE") || startsWithWord(sql, "ALTER TABLE");
+        sql = transformOutsideQuotes(sql, chunk -> {
+            String out = TIME_WITH_TZ.matcher(chunk).replaceAll("VARCHAR");
+            out = TEXT_TYPE.matcher(out).replaceAll("VARCHAR");
+            if (tableDdl) {
+                out = DEFERRABLE_CLAUSE.matcher(out).replaceAll("");
+            }
+            return out;
+        });
+        List<String> tokens = tokenizeTopLevel(sql);
+        if (isCreateIndex(tokens)) {
+            sql = translateCreateIndex(sql, tokens);
+            if (sql == null) {
+                return null;
+            }
         }
-        Matcher nextvalMatcher = NEXTVAL.matcher(sql);
-        if (nextvalMatcher.find()) {
-            StringBuffer sb = new StringBuffer();
-            do {
-                String literal = unquoteSqlString(nextvalMatcher.group(1));
-                nextvalMatcher.appendReplacement(sb,
-                        Matcher.quoteReplacement("NEXT VALUE FOR " + toSqlIdentifier(literal)));
-            } while (nextvalMatcher.find());
-            nextvalMatcher.appendTail(sb);
-            sql = sb.toString();
-        }
+        sql = replaceNextvalCalls(sql);
         return sql;
     }
 
-    private String stripIndexPredicate(String sql) {
-        int where = findTopLevelWhere(sql);
-        if (where < 0) {
-            return sql;
+    private static boolean startsWithWord(String sql, String phrase) {
+        String trimmed = sql.trim();
+        if (trimmed.length() < phrase.length()
+                || !trimmed.regionMatches(true, 0, phrase, 0, phrase.length())) {
+            return false;
         }
-        String stripped = sql.substring(0, where).trim();
-        logger.warn("PostgreSQL partial index predicate ignored during import: {}", stripped);
-        return stripped;
+        return trimmed.length() == phrase.length()
+                || !isIdentifierChar(trimmed.charAt(phrase.length()));
     }
 
-    private static int findTopLevelWhere(String sql) {
+    private static boolean isCreateIndex(List<String> tokens) {
+        if (tokens.size() < 3 || !"CREATE".equalsIgnoreCase(tokens.get(0))) {
+            return false;
+        }
+        if ("INDEX".equalsIgnoreCase(tokens.get(1))) {
+            return true;
+        }
+        return "UNIQUE".equalsIgnoreCase(tokens.get(1)) && "INDEX".equalsIgnoreCase(tokens.get(2));
+    }
+
+    private String translateCreateIndex(String sql, List<String> tokens) {
+        boolean unique = tokens.size() > 2 && "UNIQUE".equalsIgnoreCase(tokens.get(1));
+        int on = findTopLevelKeyword(sql, 0, sql.length(), "ON");
+        if (on < 0) {
+            return sql;
+        }
+        int open = findFirstTopLevelChar(sql, on + 2, sql.length(), '(');
+        if (open < 0) {
+            return sql;
+        }
+        int close = findMatchingParen(sql, open);
+        if (close < 0) {
+            return sql;
+        }
+        int using = findTopLevelKeyword(sql, on + 2, open, "USING");
+        if (using >= 0) {
+            int p = skipWhitespace(sql, using + 5);
+            int e = p;
+            while (e < open && isIdentifierChar(sql.charAt(e))) {
+                e++;
+            }
+            String method = sql.substring(p, e);
+            if (!"BTREE".equalsIgnoreCase(method) && !"HASH".equalsIgnoreCase(method)) {
+                logger.warn("PostgreSQL index access method USING {} ignored during import: {}",
+                        method, firstLine(sql));
+                return null;
+            }
+        }
+        String keyColumns = sql.substring(open + 1, close);
+        if (!areSimpleIndexColumns(keyColumns)) {
+            logger.warn("PostgreSQL expression/operator-class index ignored during import: {}",
+                    firstLine(sql));
+            return null;
+        }
+        String prefix = sql.substring(0, close + 1);
+        String rest = sql.substring(close + 1);
+        int include = findTopLevelKeyword(rest, 0, rest.length(), "INCLUDE");
+        if (include >= 0) {
+            int ip = findFirstTopLevelChar(rest, include + 7, rest.length(), '(');
+            if (ip < 0) {
+                return sql;
+            }
+            int ipClose = findMatchingParen(rest, ip);
+            if (ipClose < 0) {
+                return sql;
+            }
+            logger.warn("PostgreSQL index INCLUDE columns ignored during import: {}",
+                    firstLine(sql));
+            rest = rest.substring(0, include) + rest.substring(ipClose + 1);
+        }
+        int where = findTopLevelKeyword(rest, 0, rest.length(), "WHERE");
+        if (where >= 0) {
+            if (unique) {
+                logger.warn("PostgreSQL partial unique index skipped during import: {}",
+                        firstLine(sql));
+                return null;
+            }
+            logger.warn("PostgreSQL partial index predicate ignored during import: {}",
+                    firstLine(sql));
+            rest = rest.substring(0, where);
+        }
+        return (prefix + rest).trim();
+    }
+
+    private static boolean areSimpleIndexColumns(String keyColumns) {
+        List<String> items = splitTopLevelCommas(keyColumns);
+        if (items.isEmpty()) {
+            return false;
+        }
+        for (String item : items) {
+            if (!isSimpleIndexColumn(item)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSimpleIndexColumn(String item) {
+        String s = item.trim();
+        if (s.isEmpty()) {
+            return false;
+        }
+        int pos;
+        if (s.charAt(0) == '"') {
+            pos = skipIdentifier(s, 0);
+            if (pos < 0) {
+                return false;
+            }
+        } else {
+            pos = 0;
+            if (!(Character.isLetter(s.charAt(0)) || s.charAt(0) == '_')) {
+                return false;
+            }
+            while (pos < s.length() && isIdentifierChar(s.charAt(pos))) {
+                pos++;
+            }
+        }
+        String rest = s.substring(pos).trim();
+        if (rest.isEmpty()) {
+            return true;
+        }
+        String upper = StringUtils.toUpperEnglish(rest);
+        if ("ASC".equals(upper) || "DESC".equals(upper) || "NULLS FIRST".equals(upper)
+                || "NULLS LAST".equals(upper)) {
+            return true;
+        }
+        return upper.startsWith("ASC ") || upper.startsWith("DESC ")
+                || upper.startsWith("COLLATE ");
+    }
+
+    private static int skipIdentifier(String s, int pos) {
+        if (pos >= s.length() || s.charAt(pos) != '"') {
+            return -1;
+        }
+        pos++;
+        while (pos < s.length()) {
+            if (s.charAt(pos) == '"') {
+                if (pos + 1 < s.length() && s.charAt(pos + 1) == '"') {
+                    pos += 2;
+                } else {
+                    return pos + 1;
+                }
+            } else {
+                pos++;
+            }
+        }
+        return -1;
+    }
+
+    private static List<String> splitTopLevelCommas(String text) {
+        List<String> items = new ArrayList<>();
+        int start = 0;
         int depth = 0;
         boolean single = false;
         boolean dbl = false;
-        for (int i = 0; i < sql.length(); i++) {
-            char c = sql.charAt(i);
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
             if (single) {
                 if (c == '\'') {
-                    if (i + 1 < sql.length() && sql.charAt(i + 1) == '\'') {
+                    if (i + 1 < text.length() && text.charAt(i + 1) == '\'') {
                         i++;
                     } else {
                         single = false;
                     }
-                } else if (c == '\\' && i + 1 < sql.length()) {
+                } else if (c == '\\' && i + 1 < text.length()) {
                     i++;
                 }
                 continue;
             }
             if (dbl) {
                 if (c == '"') {
-                    if (i + 1 < sql.length() && sql.charAt(i + 1) == '"') {
+                    if (i + 1 < text.length() && text.charAt(i + 1) == '"') {
                         i++;
                     } else {
                         dbl = false;
@@ -226,34 +510,553 @@ public class RestorePgDump extends ManipulationStatement {
             } else if (c == '(') {
                 depth++;
             } else if (c == ')') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                items.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        items.add(text.substring(start));
+        return items;
+    }
+
+    private static String replaceNextvalCalls(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                int end = skipSingleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '"') {
+                int end = skipDoubleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int end = sql.indexOf('\n', i);
+                if (end < 0) {
+                    end = n;
+                }
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                end = end < 0 ? n : end + 2;
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '$') {
+                String tag = readDollarTagAt(sql, i);
+                if (tag != null) {
+                    int close = sql.indexOf(tag, i + tag.length());
+                    int end = close < 0 ? n : close + tag.length();
+                    out.append(sql, i, end);
+                    i = end;
+                    continue;
+                }
+            }
+            if ((c == 'n' || c == 'N' || c == 'p' || c == 'P')
+                    && (i == 0 || !isIdentifierChar(sql.charAt(i - 1)))) {
+                int pos = i;
+                if (sql.regionMatches(true, pos, "pg_catalog.", 0, 11)) {
+                    pos += 11;
+                }
+                if (sql.regionMatches(true, pos, "nextval", 0, 7)) {
+                    int afterName = pos + 7;
+                    if (afterName == n || !isIdentifierChar(sql.charAt(afterName))) {
+                        int p = skipWhitespace(sql, afterName);
+                        if (p < n && sql.charAt(p) == '(') {
+                            p = skipWhitespace(sql, p + 1);
+                            if (p < n && sql.charAt(p) == '\'') {
+                                int literalEnd = skipSingleQuoted(sql, p);
+                                String literal = unquoteSqlString(
+                                        sql.substring(p + 1, literalEnd - 1));
+                                int q = skipWhitespace(sql, literalEnd);
+                                if (q + 1 < n && sql.charAt(q) == ':' && sql.charAt(q + 1) == ':') {
+                                    q = skipWhitespace(sql, q + 2);
+                                    if (sql.regionMatches(true, q, "pg_catalog.", 0, 11)) {
+                                        q += 11;
+                                    }
+                                    if (sql.regionMatches(true, q, "regclass", 0, 8)) {
+                                        q = skipWhitespace(sql, q + 8);
+                                    } else {
+                                        q = -1;
+                                    }
+                                }
+                                if (q >= 0 && q < n && sql.charAt(q) == ')') {
+                                    out.append("NEXT VALUE FOR ")
+                                            .append(toSqlIdentifier(literal));
+                                    i = q + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static int skipSingleQuoted(String sql, int start) {
+        int i = start + 1;
+        int n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i++);
+            if (c == '\'') {
+                if (i < n && sql.charAt(i) == '\'') {
+                    i++;
+                } else {
+                    return i;
+                }
+            } else if (c == '\\' && i < n) {
+                i++;
+            }
+        }
+        return i;
+    }
+
+    private static int skipDoubleQuoted(String sql, int start) {
+        int i = start + 1;
+        int n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i++);
+            if (c == '"') {
+                if (i < n && sql.charAt(i) == '"') {
+                    i++;
+                } else {
+                    return i;
+                }
+            }
+        }
+        return i;
+    }
+
+    private static String readDollarTagAt(String sql, int dollarIndex) {
+        int j = dollarIndex + 1;
+        while (j < sql.length()) {
+            char c = sql.charAt(j);
+            if (Character.isLetterOrDigit(c) || c == '_') {
+                j++;
+            } else {
+                break;
+            }
+        }
+        if (j >= sql.length() || sql.charAt(j) != '$') {
+            return null;
+        }
+        if (j > dollarIndex + 1) {
+            char first = sql.charAt(dollarIndex + 1);
+            if (!(Character.isLetter(first) || first == '_')) {
+                return null;
+            }
+        }
+        return sql.substring(dollarIndex, j + 1);
+    }
+
+    private static int findTopLevelKeyword(String sql, int start, int end, String keyword) {
+        int depth = 0;
+        int i = start;
+        while (i < end) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                i = skipSingleQuoted(sql, i);
+                continue;
+            }
+            if (c == '"') {
+                i = skipDoubleQuoted(sql, i);
+                continue;
+            }
+            if (c == '-' && i + 1 < end && sql.charAt(i + 1) == '-') {
+                int nl = sql.indexOf('\n', i);
+                i = nl < 0 || nl >= end ? end : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < end && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                i = close < 0 || close + 2 > end ? end : close + 2;
+                continue;
+            }
+            if (c == '$') {
+                String tag = readDollarTagAt(sql, i);
+                if (tag != null) {
+                    int close = sql.indexOf(tag, i + tag.length());
+                    i = close < 0 || close + tag.length() > end ? end
+                            : close + tag.length();
+                    continue;
+                }
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
                 if (depth > 0) {
                     depth--;
                 }
-            } else if (depth == 0 && (c == 'W' || c == 'w') && i + 5 <= sql.length()
-                    && sql.regionMatches(true, i, "WHERE", 0, 5)
-                    && (i == 0 || !isIdentifierChar(sql.charAt(i - 1)))
-                    && (i + 5 == sql.length() || !isIdentifierChar(sql.charAt(i + 5)))) {
+            } else if (depth == 0 && (c == keyword.charAt(0)
+                    || c == Character.toLowerCase(keyword.charAt(0)))
+                    && i + keyword.length() <= end
+                    && sql.regionMatches(true, i, keyword, 0, keyword.length())
+                    && (i == start || !isIdentifierChar(sql.charAt(i - 1)))
+                    && (i + keyword.length() == end
+                            || !isIdentifierChar(sql.charAt(i + keyword.length())))) {
                 return i;
             }
+            i++;
         }
         return -1;
+    }
+
+    private static int findFirstTopLevelChar(String sql, int start, int end, char target) {
+        int depth = 0;
+        int i = start;
+        while (i < end) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                i = skipSingleQuoted(sql, i);
+                continue;
+            }
+            if (c == '"') {
+                i = skipDoubleQuoted(sql, i);
+                continue;
+            }
+            if (c == '-' && i + 1 < end && sql.charAt(i + 1) == '-') {
+                int nl = sql.indexOf('\n', i);
+                i = nl < 0 || nl >= end ? end : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < end && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                i = close < 0 || close + 2 > end ? end : close + 2;
+                continue;
+            }
+            if (c == target && depth == 0) {
+                return i;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')' && depth > 0) {
+                depth--;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int findMatchingParen(String sql, int open) {
+        int depth = 0;
+        int i = open;
+        int n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                i = skipSingleQuoted(sql, i);
+                continue;
+            }
+            if (c == '"') {
+                i = skipDoubleQuoted(sql, i);
+                continue;
+            }
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int nl = sql.indexOf('\n', i);
+                i = nl < 0 ? n : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                i = close < 0 ? n : close + 2;
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int skipWhitespace(String sql, int pos) {
+        while (pos < sql.length() && Character.isWhitespace(sql.charAt(pos))) {
+            pos++;
+        }
+        return pos;
+    }
+
+    private static String transformOutsideQuotes(String sql,
+            java.util.function.UnaryOperator<String> transformer) {
+        StringBuilder out = new StringBuilder(sql.length());
+        StringBuilder normal = new StringBuilder();
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                if (normal.length() > 0) {
+                    out.append(transformer.apply(normal.toString()));
+                    normal.setLength(0);
+                }
+                int end = skipSingleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+            } else if (c == '"') {
+                if (normal.length() > 0) {
+                    out.append(transformer.apply(normal.toString()));
+                    normal.setLength(0);
+                }
+                int end = skipDoubleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+            } else if (c == '$') {
+                String tag = readDollarTagAt(sql, i);
+                if (tag != null) {
+                    if (normal.length() > 0) {
+                        out.append(transformer.apply(normal.toString()));
+                        normal.setLength(0);
+                    }
+                    int close = sql.indexOf(tag, i + tag.length());
+                    int end = close < 0 ? n : close + tag.length();
+                    out.append(sql, i, end);
+                    i = end;
+                } else {
+                    normal.append(c);
+                    i++;
+                }
+            } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                if (normal.length() > 0) {
+                    out.append(transformer.apply(normal.toString()));
+                    normal.setLength(0);
+                }
+                int nl = sql.indexOf('\n', i);
+                int end = nl < 0 ? n : nl;
+                out.append(sql, i, end);
+                i = end;
+            } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                if (normal.length() > 0) {
+                    out.append(transformer.apply(normal.toString()));
+                    normal.setLength(0);
+                }
+                int close = sql.indexOf("*/", i + 2);
+                int end = close < 0 ? n : close + 2;
+                out.append(sql, i, end);
+                i = end;
+            } else {
+                normal.append(c);
+                i++;
+            }
+        }
+        if (normal.length() > 0) {
+            out.append(transformer.apply(normal.toString()));
+        }
+        return out.toString();
+    }
+
+    private static List<String> tokenizeTopLevel(String sql) {
+        List<String> tokens = new ArrayList<>();
+        String stripped = stripQuotedContents(sql);
+        int n = stripped.length();
+        int i = 0;
+        while (i < n) {
+            char c = stripped.charAt(i);
+            if (Character.isLetter(c) || c == '_') {
+                int start = i;
+                while (i < n) {
+                    char ch = stripped.charAt(i);
+                    if (Character.isLetterOrDigit(ch) || ch == '_') {
+                        i++;
+                    } else {
+                        break;
+                    }
+                }
+                tokens.add(stripped.substring(start, i));
+            } else {
+                i++;
+            }
+        }
+        return tokens;
+    }
+
+    private static String stripQuotedContents(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'' || c == '"') {
+                int end = c == '\'' ? skipSingleQuoted(sql, i) : skipDoubleQuoted(sql, i);
+                out.append(' ');
+                i = end;
+            } else if (c == '$') {
+                String tag = readDollarTagAt(sql, i);
+                if (tag != null) {
+                    int close = sql.indexOf(tag, i + tag.length());
+                    int end = close < 0 ? n : close + tag.length();
+                    out.append(' ');
+                    i = end;
+                } else {
+                    out.append(c);
+                    i++;
+                }
+            } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int nl = sql.indexOf('\n', i);
+                i = nl < 0 ? n : nl;
+                out.append(' ');
+            } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                i = close < 0 ? n : close + 2;
+                out.append(' ');
+            } else {
+                out.append(c);
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    private static String firstLine(String sql) {
+        int nl = sql.indexOf('\n');
+        String s = nl < 0 ? sql : sql.substring(0, nl);
+        return s.length() > 160 ? s.substring(0, 160) + "..." : s;
     }
 
     private void executeSql(String sql) {
         try {
             StatementBase command = (StatementBase) session.prepareStatement(sql);
             session.checkDdlAllowed(command);
-            if (command.isQuery()) {
-                command.queryNoCache(0);
-            } else {
-                command.update();
-            }
-            if (session.isAutoCommit()) {
-                session.commit();
-            }
+            executeCommand(command);
         } catch (DbException e) {
             throw e.addSQL(sql);
         }
+    }
+
+    private void executeCommand(StatementBase command) {
+        if (command.isQuery()) {
+            command.queryNoCache(0);
+        } else {
+            executeUpdateWithRetry(command);
+        }
+        if (session.isAutoCommit()) {
+            session.commit();
+        }
+    }
+
+    private int executeUpdateWithRetry(StatementBase command) {
+        int timeout = session.getLockTimeout();
+        if (timeout <= 0) {
+            timeout = 2000;
+        }
+        long deadline = System.currentTimeMillis() + timeout;
+        int spins = 0;
+        while (true) {
+            int result = command.update();
+            if (result >= 0) {
+                return result;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                throw DbException.get(ErrorCode.LOCK_TIMEOUT_1, command.getSQL(),
+                        "DDL lock contention during PostgreSQL dump import");
+            }
+            checkCanceled();
+            pumpSchedulerForWait();
+            if ((spins++ & 15) == 0) {
+                Thread.yield();
+            } else {
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
+                }
+            }
+        }
+    }
+
+    private void pumpSchedulerForWait() {
+        Scheduler scheduler = session.getScheduler();
+        if (scheduler instanceof InternalSchedulerBase) {
+            ((InternalSchedulerBase) scheduler).executeNextStatementExcluding(session);
+        } else if (scheduler != null) {
+            scheduler.executeNextStatement();
+        }
+        if (scheduler instanceof SchedulerBase) {
+            ((SchedulerBase) scheduler).runPeriodicTasksNow();
+        }
+    }
+
+    private void waitForIndexBuilds() {
+        if (!session.isAutoCommit()) {
+            // Inside an explicit transaction the async rebuilders cannot finalize
+            // against uncommitted writer changes and may hand the index to pending
+            // reconcile; skip the synchronous wait/gate check here. After COMMIT the
+            // regular scheduler/building-index visibility guarantees take over.
+            return;
+        }
+        try {
+            ArrayList<SchemaObject> objects = session.getDatabase()
+                    .getAllSchemaObjectsForDdl(session);
+            if (objects != null) {
+                for (SchemaObject obj : objects) {
+                    if (obj instanceof Index) {
+                        Index index = (Index) obj;
+                        if (index.isBuilding() && !index.isClosed() && !index.isInvalid()) {
+                            buildingIndexes.add(index);
+                        }
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            logger.warn("Unable to enumerate building indexes after PostgreSQL dump import", e);
+            return;
+        }
+        if (buildingIndexes.isEmpty()) {
+            return;
+        }
+        int spins = 0;
+        while (true) {
+            boolean building = false;
+            for (Index index : buildingIndexes) {
+                if (index.isBuilding() && !index.isClosed() && !index.isInvalid()) {
+                    building = true;
+                    break;
+                }
+            }
+            if (!building) {
+                break;
+            }
+            checkCanceled();
+            pumpSchedulerForWait();
+            if ((spins++ & 15) == 0) {
+                Thread.yield();
+            } else {
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
+                }
+            }
+        }
+        for (Index index : buildingIndexes) {
+            Table table = index.getTable();
+            if (table != null) {
+                table.checkIndexAccessGate();
+            }
+        }
+        buildingIndexes.clear();
     }
 
     private void executeSetval(String sql) {
@@ -266,9 +1069,15 @@ public class RestorePgDump extends ManipulationStatement {
         long value = Long.parseLong(m.group(2));
         boolean isCalled = m.group(3) == null || Boolean.parseBoolean(m.group(3));
         Sequence sequence = resolveSequence(seqLiteral);
-        long increment = sequence.getIncrement(session);
-        long next = isCalled ? value + increment : value;
-        executeSql("ALTER SEQUENCE " + toSqlIdentifier(seqLiteral) + " RESTART WITH " + next);
+        AlterSequence command = new AlterSequence(session, sequence.getSchema());
+        command.setSequence(sequence);
+        command.setSetval(value, isCalled);
+        try {
+            session.checkDdlAllowed(command);
+            executeCommand(command);
+        } catch (DbException e) {
+            throw e.addSQL(sql);
+        }
     }
 
     private Sequence resolveSequence(String literal) {
@@ -316,9 +1125,28 @@ public class RestorePgDump extends ManipulationStatement {
         if (!options.isEmpty()) {
             createSequence += " " + options;
         }
-        executeSql(createSequence);
-        executeSql("ALTER TABLE " + tableName + " ALTER COLUMN " + columnName
-                + " SET DEFAULT NEXT VALUE FOR " + sequenceName);
+        String setDefault = "ALTER TABLE " + tableName + " ALTER COLUMN " + columnName
+                + " SET DEFAULT NEXT VALUE FOR " + sequenceName;
+        if (!session.isAutoCommit()) {
+            executeSql(createSequence);
+            executeSql(setDefault);
+            return;
+        }
+        try {
+            StatementBase command1 = (StatementBase) session.prepareStatement(createSequence);
+            session.checkDdlAllowed(command1);
+            executeUpdateWithRetry(command1);
+            StatementBase command2 = (StatementBase) session.prepareStatement(setDefault);
+            session.checkDdlAllowed(command2);
+            executeUpdateWithRetry(command2);
+            session.commit();
+        } catch (DbException e) {
+            try {
+                session.rollback();
+            } catch (Throwable ignore) {
+            }
+            throw e.addSQL(sql);
+        }
     }
 
     private void executeCopy(ParsedStatement statement, PgDumpParser parser) {
@@ -356,7 +1184,7 @@ public class RestorePgDump extends ManipulationStatement {
         if (spec.headerLines > 0) {
             copy.setHeaderLines(spec.headerLines);
         }
-        copy.setInputReader(parser.copyDataReader());
+        copy.setInputReader(parser.copyDataReader(spec.csv));
         copy.update();
         if (session.isAutoCommit()) {
             session.commit();
@@ -431,26 +1259,9 @@ public class RestorePgDump extends ManipulationStatement {
             if (i > 0) {
                 sb.append('.');
             }
-            String p = parts.get(i);
-            if (isSimpleIdentifier(p)) {
-                sb.append(p);
-            } else {
-                sb.append('"').append(p.replace("\"", "\"\"")).append('"');
-            }
+            sb.append(SQLParserBase.quoteIdentifier(parts.get(i)));
         }
         return sb.toString();
-    }
-
-    private static boolean isSimpleIdentifier(String s) {
-        if (s.isEmpty() || !(Character.isLetter(s.charAt(0)) || s.charAt(0) == '_')) {
-            return false;
-        }
-        for (int i = 1; i < s.length(); i++) {
-            if (!isIdentifierChar(s.charAt(i))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static final class CopySpec {
@@ -548,6 +1359,10 @@ public class RestorePgDump extends ManipulationStatement {
                 }
                 c.expect(')');
             }
+            c.skipWhitespace();
+            if (c.peek() != -1) {
+                throw DbException.getSyntaxError(sql, c.pos);
+            }
             return spec;
         }
     }
@@ -622,6 +1437,12 @@ public class RestorePgDump extends ManipulationStatement {
 
         String readString() {
             skipWhitespace();
+            boolean escapeString = false;
+            if ((peek() == 'E' || peek() == 'e') && pos + 1 < s.length()
+                    && s.charAt(pos + 1) == '\'') {
+                escapeString = true;
+                pos++;
+            }
             if (peek() != '\'') {
                 String w = readWord();
                 if (w.isEmpty()) {
@@ -633,7 +1454,35 @@ public class RestorePgDump extends ManipulationStatement {
             StringBuilder sb = new StringBuilder();
             while (pos < s.length()) {
                 char c = s.charAt(pos++);
-                if (c == '\'') {
+                if (c == '\\' && escapeString && pos < s.length()) {
+                    char e = s.charAt(pos++);
+                    switch (e) {
+                    case 'b':
+                        sb.append('\b');
+                        break;
+                    case 'f':
+                        sb.append('\f');
+                        break;
+                    case 'n':
+                        sb.append('\n');
+                        break;
+                    case 'r':
+                        sb.append('\r');
+                        break;
+                    case 't':
+                        sb.append('\t');
+                        break;
+                    case 'v':
+                        sb.append('\u000b');
+                        break;
+                    case '\\':
+                        sb.append('\\');
+                        break;
+                    default:
+                        sb.append(e);
+                        break;
+                    }
+                } else if (c == '\'') {
                     if (peek() == '\'') {
                         sb.append('\'');
                         pos++;
@@ -704,11 +1553,7 @@ public class RestorePgDump extends ManipulationStatement {
                 if (sb.length() > 0) {
                     sb.append('.');
                 }
-                if (isSimpleIdentifier(part)) {
-                    sb.append(part);
-                } else {
-                    sb.append('"').append(part.replace("\"", "\"\"")).append('"');
-                }
+                sb.append(SQLParserBase.quoteIdentifier(part));
                 skipWhitespace();
                 if (!readIf('.')) {
                     break;
@@ -735,10 +1580,49 @@ public class RestorePgDump extends ManipulationStatement {
         }
     }
 
+    private static final class CharStream {
+        private final Reader reader;
+        private final ArrayDeque<Integer> pushback = new ArrayDeque<>();
+        int lineNo;
+
+        CharStream(Reader reader) throws IOException {
+            this.reader = reader;
+            int c = reader.read();
+            if (c >= 0 && c != '\uFEFF') {
+                pushback.push(Integer.valueOf(c));
+            }
+        }
+
+        int read() throws IOException {
+            int c = pushback.isEmpty() ? reader.read() : pushback.pop().intValue();
+            if (c == '\n') {
+                lineNo++;
+            }
+            return c;
+        }
+
+        int peek() throws IOException {
+            int c = read();
+            if (c >= 0) {
+                unread(c);
+            }
+            return c;
+        }
+
+        void unread(int c) {
+            if (c < 0) {
+                return;
+            }
+            if (c == '\n') {
+                lineNo--;
+            }
+            pushback.push(Integer.valueOf(c));
+        }
+    }
+
     private static final class PgDumpParser {
-        private final BufferedReader reader;
+        private final CharStream cs;
         private final StringBuilder statement = new StringBuilder();
-        private int lineNo;
         private int statementLine;
         private boolean hasContent;
         private boolean singleQuote;
@@ -746,141 +1630,274 @@ public class RestorePgDump extends ManipulationStatement {
         private boolean escapeSingleQuote;
         private String dollarTag;
         private int blockCommentDepth;
+        private boolean atLineStart = true;
 
-        PgDumpParser(BufferedReader reader) {
-            this.reader = reader;
-        }
-
-        private String readLine() throws IOException {
-            String line = reader.readLine();
-            if (line != null) {
-                lineNo++;
-            }
-            return line;
+        PgDumpParser(Reader reader) throws IOException {
+            this.cs = new CharStream(reader);
         }
 
         ParsedStatement next() throws IOException {
             while (true) {
-                String line = readLine();
-                if (line == null) {
+                int ci = cs.read();
+                if (ci < 0) {
                     if (hasContent) {
                         String sql = statement.toString().trim();
-                        statement.setLength(0);
-                        hasContent = false;
-                        if (!sql.isEmpty()) {
-                            return new ParsedStatement(sql, statementLine,
-                                    isCopyFromStdin(sql));
-                        }
-                    }
-                    return null;
-                }
-                if (!hasContent && !singleQuote && !doubleQuote && dollarTag == null
-                        && blockCommentDepth == 0) {
-                    String trimmed = line.trim();
-                    if (trimmed.isEmpty() || trimmed.startsWith("--") || trimmed.startsWith("\\")) {
-                        continue;
-                    }
-                }
-                for (int i = 0; i < line.length(); i++) {
-                    char c = line.charAt(i);
-                    if (blockCommentDepth > 0) {
-                        if (c == '/' && i + 1 < line.length() && line.charAt(i + 1) == '*') {
-                            blockCommentDepth++;
-                            i++;
-                        } else if (c == '*' && i + 1 < line.length()
-                                && line.charAt(i + 1) == '/') {
-                            blockCommentDepth--;
-                            i++;
-                        }
-                        continue;
-                    }
-                    if (dollarTag != null) {
-                        if (c == '$' && line.startsWith(dollarTag, i)) {
-                            statement.append(dollarTag);
-                            hasContent = true;
-                            i += dollarTag.length() - 1;
-                            dollarTag = null;
-                        } else {
-                            statement.append(c);
-                        }
-                        continue;
-                    }
-                    if (singleQuote) {
-                        statement.append(c);
-                        if (escapeSingleQuote && c == '\\') {
-                            if (i + 1 < line.length()) {
-                                statement.append(line.charAt(++i));
-                            }
-                        } else if (c == '\'') {
-                            if (i + 1 < line.length() && line.charAt(i + 1) == '\'') {
-                                statement.append(line.charAt(++i));
-                            } else {
-                                singleQuote = false;
-                            }
-                        }
-                        continue;
-                    }
-                    if (doubleQuote) {
-                        statement.append(c);
-                        if (c == '"') {
-                            if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
-                                statement.append(line.charAt(++i));
-                            } else {
-                                doubleQuote = false;
-                            }
-                        }
-                        continue;
-                    }
-                    if (c == '-' && i + 1 < line.length() && line.charAt(i + 1) == '-') {
-                        break;
-                    }
-                    if (c == '/' && i + 1 < line.length() && line.charAt(i + 1) == '*') {
-                        blockCommentDepth = 1;
-                        i++;
-                        statement.append(' ');
-                        continue;
-                    }
-                    if (c == '\'') {
-                        singleQuote = true;
-                        escapeSingleQuote = isEscapeStringPrefix(line, i);
-                        statement.append(c);
-                        markContent();
-                        continue;
-                    }
-                    if (c == '"') {
-                        doubleQuote = true;
-                        statement.append(c);
-                        markContent();
-                        continue;
-                    }
-                    if (c == '$') {
-                        String tag = readDollarTag(line, i);
-                        if (tag != null) {
-                            dollarTag = tag;
-                            statement.append(tag);
-                            hasContent = true;
-                            i += tag.length() - 1;
-                            continue;
-                        }
-                    }
-                    if (c == ';') {
-                        String sql = statement.toString().trim();
-                        int lineStart = statementLine;
+                        int line = statementLine;
                         statement.setLength(0);
                         hasContent = false;
                         statementLine = 0;
                         if (!sql.isEmpty()) {
-                            return new ParsedStatement(sql, lineStart, isCopyFromStdin(sql));
+                            return new ParsedStatement(sql, line, isCopyFromStdin(sql));
                         }
+                    }
+                    return null;
+                }
+                char c = (char) ci;
+                if (blockCommentDepth > 0) {
+                    if (c == '/' && cs.peek() == '*') {
+                        cs.read();
+                        blockCommentDepth++;
+                    } else if (c == '*' && cs.peek() == '/') {
+                        cs.read();
+                        blockCommentDepth--;
+                    } else if (c == '\n') {
+                        atLineStart = true;
+                    }
+                    continue;
+                }
+                if (dollarTag != null) {
+                    if (c == '$' && matchesDollarTag()) {
+                        append(dollarTag);
+                        atLineStart = false;
+                        dollarTag = null;
+                    } else {
+                        append(c);
+                        if (c == '\n') {
+                            atLineStart = true;
+                        }
+                    }
+                    continue;
+                }
+                if (singleQuote) {
+                    append(c);
+                    if (escapeSingleQuote && c == '\\') {
+                        int n = cs.read();
+                        if (n >= 0) {
+                            append((char) n);
+                        }
+                    } else if (c == '\'') {
+                        if (cs.peek() == '\'') {
+                            append((char) cs.read());
+                        } else {
+                            singleQuote = false;
+                        }
+                    }
+                    if (c == '\n') {
+                        atLineStart = true;
+                    }
+                    continue;
+                }
+                if (doubleQuote) {
+                    append(c);
+                    if (c == '"') {
+                        if (cs.peek() == '"') {
+                            append((char) cs.read());
+                        } else {
+                            doubleQuote = false;
+                        }
+                    }
+                    if (c == '\n') {
+                        atLineStart = true;
+                    }
+                    continue;
+                }
+                if (!hasContent && atLineStart) {
+                    if (c == '\\') {
+                        skipLine();
+                        statement.setLength(0);
+                        atLineStart = true;
                         continue;
                     }
-                    statement.append(c);
-                    if (!Character.isWhitespace(c)) {
-                        markContent();
+                    if (c == '-' && cs.peek() == '-') {
+                        cs.read();
+                        skipLine();
+                        statement.setLength(0);
+                        atLineStart = true;
+                        continue;
                     }
                 }
-                if (hasContent) {
-                    statement.append('\n');
+                if (c == '\n') {
+                    if (hasContent) {
+                        append(c);
+                    }
+                    atLineStart = true;
+                    continue;
+                }
+                if (Character.isWhitespace(c)) {
+                    if (hasContent) {
+                        append(c);
+                    }
+                    continue;
+                }
+                atLineStart = false;
+                if (c == '-' && cs.peek() == '-') {
+                    cs.read();
+                    skipLine();
+                    if (hasContent) {
+                        append(' ');
+                    }
+                    continue;
+                }
+                if (c == '/' && cs.peek() == '*') {
+                    cs.read();
+                    blockCommentDepth = 1;
+                    if (hasContent) {
+                        append(' ');
+                    }
+                    continue;
+                }
+                if (c == '\'') {
+                    singleQuote = true;
+                    escapeSingleQuote = isEscapeStringPrefix();
+                    append(c);
+                    markContent();
+                    continue;
+                }
+                if (c == '"') {
+                    doubleQuote = true;
+                    append(c);
+                    markContent();
+                    continue;
+                }
+                if (c == '$') {
+                    String tag = tryDollarTag();
+                    if (tag != null) {
+                        dollarTag = tag;
+                        append(tag);
+                        markContent();
+                        continue;
+                    }
+                }
+                if (c == ';') {
+                    String sql = statement.toString().trim();
+                    int line = statementLine;
+                    statement.setLength(0);
+                    hasContent = false;
+                    statementLine = 0;
+                    if (!sql.isEmpty()) {
+                        boolean copy = isCopyFromStdin(sql);
+                        if (copy) {
+                            // pg_dump puts COPY header on its own line; data starts on the next line.
+                            skipLine();
+                            atLineStart = true;
+                        }
+                        return new ParsedStatement(sql, line, copy);
+                    }
+                    continue;
+                }
+                append(c);
+                markContent();
+            }
+        }
+
+        private void append(char c) {
+            if (statement.length() >= MAX_STATEMENT_CHARS) {
+                throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, "PostgreSQL dump statement",
+                        "statement exceeds " + MAX_STATEMENT_CHARS + " characters");
+            }
+            statement.append(c);
+        }
+
+        private void append(String s) {
+            if (statement.length() + s.length() > MAX_STATEMENT_CHARS) {
+                throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, "PostgreSQL dump statement",
+                        "statement exceeds " + MAX_STATEMENT_CHARS + " characters");
+            }
+            statement.append(s);
+        }
+
+        private void skipLine() throws IOException {
+            while (true) {
+                int c = cs.read();
+                if (c < 0) {
+                    return;
+                }
+                if (c == '\n') {
+                    return;
+                }
+            }
+        }
+
+        private boolean isEscapeStringPrefix() {
+            int len = statement.length();
+            if (len == 0) {
+                return false;
+            }
+            char last = statement.charAt(len - 1);
+            if (last != 'E' && last != 'e') {
+                return false;
+            }
+            return len == 1 || !isIdentifierChar(statement.charAt(len - 2));
+        }
+
+        private boolean matchesDollarTag() throws IOException {
+            for (int i = 1; i < dollarTag.length(); i++) {
+                int c = cs.read();
+                if (c < 0 || c != dollarTag.charAt(i)) {
+                    StringBuilder consumed = new StringBuilder();
+                    if (c >= 0) {
+                        consumed.append((char) c);
+                    }
+                    for (int j = i - 1; j >= 1; j--) {
+                        consumed.append(dollarTag.charAt(j));
+                    }
+                    for (int j = consumed.length() - 1; j >= 0; j--) {
+                        cs.unread(consumed.charAt(j));
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private String tryDollarTag() throws IOException {
+            if (!statement.isEmpty()
+                    && isIdentifierChar(statement.charAt(statement.length() - 1))) {
+                return null;
+            }
+            int c = cs.read();
+            if (c < 0) {
+                return null;
+            }
+            if (c == '$') {
+                return "$$";
+            }
+            if (!(Character.isLetter(c) || c == '_')) {
+                cs.unread(c);
+                return null;
+            }
+            StringBuilder tag = new StringBuilder("$");
+            tag.append((char) c);
+            while (true) {
+                c = cs.read();
+                if (c < 0) {
+                    for (int i = tag.length() - 1; i >= 1; i--) {
+                        cs.unread(tag.charAt(i));
+                    }
+                    return null;
+                }
+                if (c == '$') {
+                    tag.append('$');
+                    return tag.toString();
+                }
+                if (Character.isLetterOrDigit(c) || c == '_') {
+                    tag.append((char) c);
+                } else {
+                    cs.unread(c);
+                    for (int i = tag.length() - 1; i >= 1; i--) {
+                        cs.unread(tag.charAt(i));
+                    }
+                    return null;
                 }
             }
         }
@@ -888,82 +1905,107 @@ public class RestorePgDump extends ManipulationStatement {
         private void markContent() {
             if (!hasContent) {
                 hasContent = true;
-                statementLine = lineNo;
+                statementLine = cs.lineNo;
             }
-        }
-
-        private static boolean isEscapeStringPrefix(String line, int quoteIndex) {
-            if (quoteIndex == 0) {
-                return false;
-            }
-            char c = line.charAt(quoteIndex - 1);
-            if (c != 'E' && c != 'e') {
-                return false;
-            }
-            return quoteIndex == 1 || !isIdentifierChar(line.charAt(quoteIndex - 2));
-        }
-
-        private static String readDollarTag(String line, int dollarIndex) {
-            int j = dollarIndex + 1;
-            while (j < line.length()) {
-                char c = line.charAt(j);
-                if (Character.isLetterOrDigit(c) || c == '_') {
-                    j++;
-                } else {
-                    break;
-                }
-            }
-            if (j >= line.length() || line.charAt(j) != '$') {
-                return null;
-            }
-            if (j > dollarIndex + 1) {
-                char first = line.charAt(dollarIndex + 1);
-                if (!(Character.isLetter(first) || first == '_')) {
-                    return null;
-                }
-            }
-            return line.substring(dollarIndex, j + 1);
         }
 
         private static boolean isCopyFromStdin(String sql) {
-            String upper = StringUtils.toUpperEnglish(sql);
-            return upper.startsWith("COPY ") && upper.contains(" FROM STDIN");
+            List<String> tokens = tokenizeTopLevel(sql);
+            if (tokens.isEmpty() || !"COPY".equalsIgnoreCase(tokens.get(0))) {
+                return false;
+            }
+            for (int i = 1; i + 1 < tokens.size(); i++) {
+                if ("FROM".equalsIgnoreCase(tokens.get(i))
+                        && "STDIN".equalsIgnoreCase(tokens.get(i + 1))) {
+                    return true;
+                }
+            }
+            return false;
         }
 
-        Reader copyDataReader() {
-            return new CopyBlockReader(this);
+        Reader copyDataReader(boolean csv) {
+            return new CopyBlockReader(this, csv);
+        }
+
+        int readRawChar() throws IOException {
+            return cs.read();
+        }
+
+        void unreadRawChar(int c) {
+            cs.unread(c);
         }
     }
 
     private static final class CopyBlockReader extends Reader {
         private final PgDumpParser parser;
-        private String current;
-        private int pos;
+        private final boolean csv;
         private boolean terminated;
+        private boolean atLineStart = true;
+        private boolean inQuotes;
 
-        CopyBlockReader(PgDumpParser parser) {
+        CopyBlockReader(PgDumpParser parser, boolean csv) {
             this.parser = parser;
+            this.csv = csv;
         }
 
-        private boolean refill() throws IOException {
-            if (terminated) {
+        private boolean tryTerminator() throws IOException {
+            if (!atLineStart || (csv && inQuotes)) {
                 return false;
             }
-            while (current == null || pos >= current.length()) {
-                String line = parser.readLine();
-                if (line == null) {
-                    throw new IOException("unterminated COPY data block; missing \\.");
-                }
-                if ("\\.".equals(line)) {
-                    terminated = true;
-                    current = null;
-                    return false;
-                }
-                current = line + "\n";
-                pos = 0;
+            int c = parser.readRawChar();
+            if (c != '\\') {
+                parser.unreadRawChar(c);
+                return false;
+            }
+            int c2 = parser.readRawChar();
+            if (c2 != '.') {
+                parser.unreadRawChar(c2);
+                parser.unreadRawChar(c);
+                return false;
+            }
+            int c3 = parser.readRawChar();
+            if (c3 == '\n') {
+                terminated = true;
                 return true;
             }
-            return true;
+            if (c3 == '\r') {
+                int c4 = parser.readRawChar();
+                if (c4 >= 0 && c4 != '\n') {
+                    parser.unreadRawChar(c4);
+                }
+                terminated = true;
+                return true;
+            }
+            if (c3 < 0) {
+                terminated = true;
+                return true;
+            }
+            parser.unreadRawChar(c3);
+            parser.unreadRawChar(c2);
+            parser.unreadRawChar(c);
+            return false;
+        }
+
+        private int readSingle() throws IOException {
+            if (terminated) {
+                return -1;
+            }
+            if (tryTerminator()) {
+                return -1;
+            }
+            int c = parser.readRawChar();
+            if (c < 0) {
+                throw new IOException("unterminated COPY data block; missing \\.");
+            }
+            if (csv && c == '"') {
+                inQuotes = !inQuotes;
+            }
+            if (c == '\n' || c == '\r') {
+                atLineStart = true;
+            } else {
+                atLineStart = false;
+            }
+            return c;
         }
 
         @Override
@@ -971,13 +2013,15 @@ public class RestorePgDump extends ManipulationStatement {
             if (len == 0) {
                 return 0;
             }
-            if (!refill()) {
-                return -1;
+            int count = 0;
+            while (count < len) {
+                int c = readSingle();
+                if (c < 0) {
+                    break;
+                }
+                cbuf[off + count++] = (char) c;
             }
-            int n = Math.min(len, current.length() - pos);
-            current.getChars(pos, pos + n, cbuf, off);
-            pos += n;
-            return n;
+            return count == 0 ? -1 : count;
         }
 
         @Override

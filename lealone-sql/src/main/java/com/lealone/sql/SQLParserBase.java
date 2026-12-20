@@ -1318,6 +1318,15 @@ public class SQLParserBase implements SQLParser {
             command.setColumns(columns);
         }
         readIf("DIRECT"); // 兼容H2
+        if (readIf("OVERRIDING")) {
+            // PostgreSQL identity columns: INSERT ... OVERRIDING SYSTEM/USER VALUE
+            if (readIf("SYSTEM")) {
+                read("VALUE");
+            } else {
+                read("USER");
+                read("VALUE");
+            }
+        }
         if (readIf("DEFAULT")) {
             read("VALUES");
             Expression[] expr = {};
@@ -5735,9 +5744,14 @@ public class SQLParserBase implements SQLParser {
         command.setSequenceName(sequenceName);
         while (true) {
             if (readIf("AS")) {
-                // PostgreSQL sequence data type; Lealone sequences are BIGINT based.
-                if (!(readIf("BIGINT") || readIf("INTEGER") || readIf("INT") || readIf("INT8")
-                        || readIf("INT4") || readIf("INT2") || readIf("SMALLINT"))) {
+                // PostgreSQL sequence data type; bounds are applied unless explicitly given.
+                if (readIf("BIGINT") || readIf("INT8")) {
+                    command.setDataType(CreateSequence.TYPE_BIGINT);
+                } else if (readIf("INTEGER") || readIf("INT") || readIf("INT4")) {
+                    command.setDataType(CreateSequence.TYPE_INTEGER);
+                } else if (readIf("SMALLINT") || readIf("INT2")) {
+                    command.setDataType(CreateSequence.TYPE_SMALLINT);
+                } else {
                     throw getSyntaxError();
                 }
             } else if (readIf("START")) {
