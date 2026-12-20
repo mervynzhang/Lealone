@@ -260,7 +260,21 @@ public abstract class SchedulerBase implements Scheduler {
             return;
         }
         runMiscTasks();
-        runPeriodicTasks();
+        // Waiting restore code needs prompt progress from index builders even
+        // when the normal 100ms periodic delay has not elapsed yet.
+        if (periodicTasks.isEmpty()) {
+            return;
+        }
+        AsyncPeriodicTask task = periodicTasks.getHead();
+        while (task != null) {
+            try {
+                task.resetLast();
+                task.run();
+            } catch (Throwable t) {
+                handleException("Failed to run periodic task: " + task, t);
+            }
+            task = task.next;
+        }
     }
 
     protected void runPeriodicTasks() {

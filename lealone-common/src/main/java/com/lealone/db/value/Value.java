@@ -33,6 +33,7 @@ import com.lealone.db.Constants;
 import com.lealone.db.SysProperties;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.result.SimpleResultSet;
+import com.lealone.db.scheduler.SchedulerThread;
 
 /**
  * This is the base class for all value classes.
@@ -40,20 +41,36 @@ import com.lealone.db.result.SimpleResultSet;
  */
 public abstract class Value implements Comparable<Value> {
 
-    private static final ThreadLocal<Boolean> PG_BYTEA_MODE = new ThreadLocal<>();
+    private static final ThreadLocal<Object> PG_BYTEA_OWNER = new ThreadLocal<>();
 
-    public static boolean setPgByteaMode(boolean enabled) {
-        boolean old = Boolean.TRUE.equals(PG_BYTEA_MODE.get());
+    public static Object setPgByteaMode(boolean enabled, Object owner) {
+        Object old = PG_BYTEA_OWNER.get();
         if (enabled) {
-            PG_BYTEA_MODE.set(Boolean.TRUE);
-        } else if (old) {
-            PG_BYTEA_MODE.remove();
+            PG_BYTEA_OWNER.set(owner != null ? owner : Boolean.TRUE);
+        } else {
+            PG_BYTEA_OWNER.remove();
         }
         return old;
     }
 
+    public static void restorePgByteaMode(Object oldOwner) {
+        if (oldOwner == null) {
+            PG_BYTEA_OWNER.remove();
+        } else {
+            PG_BYTEA_OWNER.set(oldOwner);
+        }
+    }
+
     public static boolean isPgByteaMode() {
-        return Boolean.TRUE.equals(PG_BYTEA_MODE.get());
+        Object owner = PG_BYTEA_OWNER.get();
+        if (owner == null) {
+            return false;
+        }
+        // On a shared scheduler thread another session's command may be
+        // executed while RESTORE is in progress; only the owning session gets
+        // PostgreSQL bytea semantics.
+        Object current = SchedulerThread.currentSession();
+        return current == null || current == owner;
     }
 
     /**
@@ -1100,9 +1117,11 @@ public abstract class Value implements Comparable<Value> {
                 if (c <= 0x7f) {
                     out.write(c);
                 } else {
-                    byte[] utf8 = String.valueOf(c)
+                    int cp = s.codePointAt(i);
+                    byte[] utf8 = new String(Character.toChars(cp))
                             .getBytes(java.nio.charset.StandardCharsets.UTF_8);
                     out.write(utf8, 0, utf8.length);
+                    i += Character.charCount(cp) - 1;
                 }
                 continue;
             }
