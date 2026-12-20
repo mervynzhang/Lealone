@@ -2793,14 +2793,20 @@ public class ServerSession extends SessionBase implements InternalSession {
         switch (sessionStatus) {
         case WAITING:
             if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt) {
-                DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
-                if (timeoutListener != null)
+                if (timeoutListener != null) {
+                    DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
                     timeoutListener.onTimeout(yieldableCommand, e);
-                if (sharedTransactionParent != null) {
-                    retryForLockTimeout();
+                    if (sharedTransactionParent != null) {
+                        retryForLockTimeout();
+                    } else {
+                        cancelAt = 0;
+                        rollback(true);
+                    }
                 } else {
-                    cancelAt = 0;
-                    rollback(true);
+                    // Embedded scheduler has no network timeout listener:
+                    // wake the waiting command non-destructively so the owning
+                    // thread observes cancelAt and fails with 57014.
+                    retryForLockTimeout();
                 }
             } else if (checkTimeout) {
                 DbException e = buildLockTimeoutError();
