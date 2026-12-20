@@ -101,7 +101,7 @@ public class RestorePgDump extends ManipulationStatement {
                     + "(?:\\s*\\.\\s*" + IDENT_PATTERN + ")*)\\s+ALTER\\s+(?:COLUMN\\s+)?"
                     + IDENT_PATTERN + "\\s+SET\\s+(?:STORAGE|COMPRESSION)\\b.*$");
     private static final Pattern CAST_TEXT = Pattern
-            .compile("(?i)(::\\s*)(?:PG_CATALOG\\.)?TEXT\\b");
+            .compile("(?i)(::\\s*)(?:PG_CATALOG\\s*\\.\\s*)?TEXT\\b");
     private static final Pattern CAST_AS_TEXT = Pattern
             .compile("(?is)(\\bCAST\\s*\\([^()]*\\bAS\\s+(?:PG_CATALOG\\.)?)TEXT(\\s*\\))");
     private static final Pattern ALTER_TYPE_TEXT = Pattern.compile(
@@ -541,7 +541,7 @@ public class RestorePgDump extends ManipulationStatement {
             if (containsIgnoreCase(out, "nextval")) {
                 out = replaceNextvalCalls(out);
             }
-            if (containsIgnoreCase(out, "::text") || containsIgnoreCase(out, "::pg_catalog.text")) {
+            if (out.indexOf("::") >= 0 && containsIgnoreCase(out, "text")) {
                 out = transformOutsideQuotes(out,
                         chunk -> CAST_TEXT.matcher(chunk).replaceAll("$1VARCHAR"));
             }
@@ -740,7 +740,7 @@ public class RestorePgDump extends ManipulationStatement {
                 continue;
             }
             SqlToken prev = toks.get(i - 1);
-            if (prev.punct != ')' && !prev.word) {
+            if (prev.punct == '.') {
                 continue;
             }
             if (prev.word && ("COLUMN".equalsIgnoreCase(prev.text)
@@ -999,9 +999,7 @@ public class RestorePgDump extends ManipulationStatement {
                 newBody.append(',');
             }
             String item = items.get(i);
-            if (!isTableConstraintItem(item)) {
-                item = stripColumnCollate(item);
-            }
+            item = stripColumnCollate(item);
             newBody.append(rewriteColumnDefinitionTextType(item));
         }
         return sql.substring(0, open + 1) + newBody + sql.substring(close);
@@ -1028,7 +1026,9 @@ public class RestorePgDump extends ManipulationStatement {
 
     private static boolean isCollateExpressionKeyword(String word) {
         return "IS".equalsIgnoreCase(word) || "IN".equalsIgnoreCase(word)
-                || "LIKE".equalsIgnoreCase(word) || "NOT".equalsIgnoreCase(word)
+                || "LIKE".equalsIgnoreCase(word) || "ILIKE".equalsIgnoreCase(word)
+                || "RLIKE".equalsIgnoreCase(word) || "REGEXP".equalsIgnoreCase(word)
+                || "GLOB".equalsIgnoreCase(word) || "NOT".equalsIgnoreCase(word)
                 || "BETWEEN".equalsIgnoreCase(word) || "AND".equalsIgnoreCase(word)
                 || "OR".equalsIgnoreCase(word) || "ISNULL".equalsIgnoreCase(word)
                 || "NOTNULL".equalsIgnoreCase(word) || "SIMILAR".equalsIgnoreCase(word)
@@ -1045,7 +1045,8 @@ public class RestorePgDump extends ManipulationStatement {
         if (!isIdentifierToken(next)) {
             return false;
         }
-        if (next.word && isCollateExpressionKeyword(next.text)) {
+        if (next.word && ("COLLATE".equalsIgnoreCase(next.text)
+                || isCollateExpressionKeyword(next.text))) {
             return false;
         }
         return true;
@@ -1056,8 +1057,10 @@ public class RestorePgDump extends ManipulationStatement {
         if (toks.size() < 3) {
             return item;
         }
+        boolean columnDef = !isTableConstraintItem(item);
         int depth = 0;
         boolean constraintSeen = false;
+        List<int[]> removes = new ArrayList<>();
         for (int i = 1; i < toks.size(); i++) {
             SqlToken t = toks.get(i);
             if (t.punct == '(') {
@@ -1070,56 +1073,58 @@ public class RestorePgDump extends ManipulationStatement {
                 }
                 continue;
             }
-            if (depth != 0) {
-                if (t.word && "COLLATE".equalsIgnoreCase(t.text)
-                        && isCollateClauseAt(toks, i)) {
-                    int endTok = i;
-                    int j = i + 1;
-                    if (j < toks.size() && isIdentifierToken(toks.get(j))) {
-                        endTok = j;
-                        j++;
-                        while (j + 1 < toks.size() && toks.get(j).punct == '.'
-                                && isIdentifierToken(toks.get(j + 1))) {
-                            endTok = j + 1;
-                            j += 2;
-                        }
-                    }
-                    logger.warn("PostgreSQL expression COLLATE clause ignored during import: {}",
-                            firstLine(item.trim()));
-                    return item.substring(0, t.start) + item.substring(toks.get(endTok).end);
-                }
-                continue;
-            }
-            if (t.word && ("DEFAULT".equalsIgnoreCase(t.text) || "CHECK".equalsIgnoreCase(t.text)
-                    || "UNIQUE".equalsIgnoreCase(t.text) || "PRIMARY".equalsIgnoreCase(t.text)
-                    || "REFERENCES".equalsIgnoreCase(t.text)
-                    || "CONSTRAINT".equalsIgnoreCase(t.text)
-                    || "GENERATED".equalsIgnoreCase(t.text) || "NOT".equalsIgnoreCase(t.text)
-                    || "NULL".equalsIgnoreCase(t.text))) {
+            if (depth == 0 && t.word && columnDef
+                    && ("DEFAULT".equalsIgnoreCase(t.text) || "CHECK".equalsIgnoreCase(t.text)
+                            || "UNIQUE".equalsIgnoreCase(t.text)
+                            || "PRIMARY".equalsIgnoreCase(t.text)
+                            || "REFERENCES".equalsIgnoreCase(t.text)
+                            || "CONSTRAINT".equalsIgnoreCase(t.text)
+                            || "GENERATED".equalsIgnoreCase(t.text)
+                            || "NOT".equalsIgnoreCase(t.text) || "NULL".equalsIgnoreCase(t.text))) {
                 constraintSeen = true;
                 continue;
             }
-            if (t.word && "COLLATE".equalsIgnoreCase(t.text)) {
-                if (constraintSeen || !isCollateClauseAt(toks, i)) {
-                    return item;
-                }
-                int endTok = i;
-                int j = i + 1;
-                if (j < toks.size() && isIdentifierToken(toks.get(j))) {
-                    endTok = j;
-                    j++;
-                    while (j + 1 < toks.size() && toks.get(j).punct == '.'
-                            && isIdentifierToken(toks.get(j + 1))) {
-                        endTok = j + 1;
-                        j += 2;
-                    }
-                }
-                logger.warn("PostgreSQL column COLLATE clause ignored during import: {}",
-                        firstLine(item.trim()));
-                return item.substring(0, t.start) + item.substring(toks.get(endTok).end);
+            if (!t.word || !"COLLATE".equalsIgnoreCase(t.text)
+                    || !isCollateClauseAt(toks, i)) {
+                continue;
             }
+            if (depth == 0 && columnDef && constraintSeen) {
+                continue;
+            }
+            SqlToken prev = toks.get(i - 1);
+            if (prev.word && ("CONSTRAINT".equalsIgnoreCase(prev.text)
+                    || "COLUMN".equalsIgnoreCase(prev.text) || "ADD".equalsIgnoreCase(prev.text)
+                    || "DROP".equalsIgnoreCase(prev.text) || "RENAME".equalsIgnoreCase(prev.text)
+                    || "ALTER".equalsIgnoreCase(prev.text) || "TABLE".equalsIgnoreCase(prev.text)
+                    || "TO".equalsIgnoreCase(prev.text) || "EXISTS".equalsIgnoreCase(prev.text)
+                    || "IF".equalsIgnoreCase(prev.text))) {
+                continue;
+            }
+            int endTok = i;
+            int j = i + 1;
+            if (j < toks.size() && isIdentifierToken(toks.get(j))) {
+                endTok = j;
+                j++;
+                while (j + 1 < toks.size() && toks.get(j).punct == '.'
+                        && isIdentifierToken(toks.get(j + 1))) {
+                    endTok = j + 1;
+                    j += 2;
+                }
+            }
+            removes.add(new int[] { t.start, toks.get(endTok).end });
+            i = endTok;
         }
-        return item;
+        if (removes.isEmpty()) {
+            return item;
+        }
+        logger.warn("PostgreSQL COLLATE clause ignored during import: {}",
+                firstLine(item.trim()));
+        removes.sort((a, b) -> Integer.compare(b[0], a[0]));
+        String result = item;
+        for (int[] r : removes) {
+            result = result.substring(0, r[0]) + result.substring(r[1]);
+        }
+        return result;
     }
 
     private static String rewriteColumnDefinitionTextType(String item) {
