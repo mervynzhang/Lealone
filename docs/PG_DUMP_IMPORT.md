@@ -50,6 +50,8 @@ pg_restore -f dump.sql backup.dump
   （`ON DELETE SET NULL (col)`/`SET DEFAULT (col)`）会报受控不支持错误；
   列级 `COLLATE` 与索引列 `COLLATE`/opclass 会剥离并告警（索引唯一性保留），
   列名/约束名 `COLLATE`/`deferrable` 等标识符不受影响；
+- CHECK/查询表达式中支持 `ILIKE`；pg_dump 输出的 `~~`/`~~*`/`!~~`/`!~~*`/`~`/`!~`
+  运算符会重写为 `LIKE`/`ILIKE`/`REGEXP`/`NOT ...`（`~*`/`!~*` 大小写不敏感正则不支持）；
 - `ALTER SEQUENCE ... RESTART WITH`；
 - `pg_catalog.setval(seq, value, is_called)` 按 PostgreSQL 语义恢复序列状态：
   支持 `is_called=false/true`、序列边界（MAXVALUE/MINVALUE）耗尽、CYCLE 回绕、
@@ -138,8 +140,8 @@ pg_restore -f dump.sql backup.dump
 - `numeric` 的 `NaN`/`Infinity`/`-Infinity`、`interval`、数组类型（`int[]`/`text[]`）、
   domain/enum/composite type、分区表（`PARTITION BY` / `ATTACH PARTITION`）、
   `CREATE VIEW`/`CREATE FUNCTION`/`CREATE TRIGGER`/`CREATE RULE`、
-  行级安全（`CREATE POLICY`/`ENABLE ROW LEVEL SECURITY`）等对象语义不支持或会
-  报受控/语法错误；导入前应筛选/转换；`ALTER COLUMN ... SET STORAGE/COMPRESSION`
+  行级安全（`CREATE POLICY`/`ENABLE ROW LEVEL SECURITY`）、大小写不敏感正则
+  `~*`/`!~*` 等对象/表达式语义不支持或会报受控/语法错误；导入前应筛选/转换；`ALTER COLUMN ... SET STORAGE/COMPRESSION`
   跳过（不迁移存储参数），`CREATE UNLOGGED TABLE` 降级为普通表；
   非部分唯一表达式/opclass 索引无法安全降级时会报不支持错误，避免静默丢失唯一约束；
 - `char(n)` 的尾随空格补齐语义与 PostgreSQL 不完全一致；
