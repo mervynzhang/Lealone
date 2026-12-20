@@ -83,6 +83,7 @@ public class Copy extends ManipulationStatement {
     private boolean forceArray;
     private boolean forceArraySet;
     private boolean formatSet;
+    private Reader inputReader;
 
     public Copy(ServerSession session) {
         super(session);
@@ -106,6 +107,10 @@ public class Copy extends ManipulationStatement {
 
     public void setFileName(String fileName) {
         this.fileName = fileName;
+    }
+
+    public void setInputReader(Reader inputReader) {
+        this.inputReader = inputReader;
     }
 
     public void setFormat(int format) {
@@ -214,13 +219,17 @@ public class Copy extends ManipulationStatement {
     }
 
     private void validateOptions() {
-        if (fileName == null || fileName.length() == 0) {
+        if (inputReader != null) {
+            if (to) {
+                throw DbException.getUnsupportedException("COPY TO reader is not supported");
+            }
+        } else if (fileName == null || fileName.length() == 0) {
             throw DbException.getInvalidValueException("COPY file name", fileName);
         }
-        if (to && "STDOUT".equalsIgnoreCase(fileName)) {
+        if (to && fileName != null && "STDOUT".equalsIgnoreCase(fileName)) {
             throw DbException.getUnsupportedException("COPY TO STDOUT is not supported");
         }
-        if (!to && "STDIN".equalsIgnoreCase(fileName)) {
+        if (!to && fileName != null && "STDIN".equalsIgnoreCase(fileName)) {
             throw DbException.getUnsupportedException("COPY FROM STDIN is not supported");
         }
         if (format == FORMAT_JSON) {
@@ -545,14 +554,18 @@ public class Copy extends ManipulationStatement {
     }
 
     private int copyFrom() {
-        Path file = resolveCopyPath(fileName, false);
         Column[] targetColumns = columns != null ? columns : table.getColumns();
         char delim = getDelimiter();
         String nullStr = getNullString();
         boolean ignore = onError == ON_ERROR_IGNORE;
-        Insert insert = new Insert(session);
-        insert.setTable(table);
-        insert.setColumns(targetColumns);
+        if (inputReader != null) {
+            try (CopyCharReader reader = new CopyCharReader(inputReader, 8192)) {
+                return copyFromReader(reader, targetColumns, delim, nullStr, ignore);
+            } catch (IOException e) {
+                throw DbException.convertIOException(e, fileName);
+            }
+        }
+        Path file = resolveCopyPath(fileName, false);
         FileIdentity expectedFile;
         DirIdentity expectedDir;
         try {
@@ -581,22 +594,29 @@ public class Copy extends ManipulationStatement {
             }
             try (CopyCharReader reader = new CopyCharReader(new InputStreamReader(
                     Channels.newInputStream(channel), StandardCharsets.UTF_8), 8192)) {
-                RowSource source;
-                if (format == FORMAT_CSV) {
-                    source = new CsvRowSource(
-                            new CsvRowReader(reader, delim, nullStr,
-                                    maxFieldCount(targetColumns.length)),
-                            targetColumns);
-                } else {
-                    source = new TextRowSource(reader, targetColumns, delim, nullStr);
-                }
-                CopyFromYieldable yieldable = new CopyFromYieldable(insert, table, targetColumns,
-                        source, ignore);
-                return syncExecute(yieldable);
+                return copyFromReader(reader, targetColumns, delim, nullStr, ignore);
             }
         } catch (IOException e) {
             throw DbException.convertIOException(e, fileName);
         }
+    }
+
+    private int copyFromReader(CopyCharReader reader, Column[] targetColumns, char delim,
+            String nullStr, boolean ignore) throws IOException {
+        Insert insert = new Insert(session);
+        insert.setTable(table);
+        insert.setColumns(targetColumns);
+        RowSource source;
+        if (format == FORMAT_CSV) {
+            source = new CsvRowSource(
+                    new CsvRowReader(reader, delim, nullStr, maxFieldCount(targetColumns.length)),
+                    targetColumns);
+        } else {
+            source = new TextRowSource(reader, targetColumns, delim, nullStr);
+        }
+        CopyFromYieldable yieldable = new CopyFromYieldable(insert, table, targetColumns, source,
+                ignore);
+        return syncExecute(yieldable);
     }
 
     private final class TextRowSource implements RowSource {
@@ -691,6 +711,9 @@ public class Copy extends ManipulationStatement {
             if (field == null) {
                 row[i] = ValueExpression.getNull();
                 continue;
+            }
+            if (targetColumns[i].getType() == Value.BYTES && field.startsWith("\\x")) {
+                field = field.substring(2);
             }
             ValueString value = ValueString.get(field);
             if (onError == ON_ERROR_SET_NULL) {

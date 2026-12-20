@@ -159,6 +159,7 @@ public class Sequence extends SchemaObjectBase {
         this.persistOutOfBounds = source.persistOutOfBounds;
         this.exhaustedFrontier = source.exhaustedFrontier;
         this.hasExhaustedFrontier = source.hasExhaustedFrontier;
+        setComment(source.getComment());
     }
 
     public Sequence copy() {

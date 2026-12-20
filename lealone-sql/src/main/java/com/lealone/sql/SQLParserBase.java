@@ -144,6 +144,7 @@ import com.lealone.sql.dml.Insert;
 import com.lealone.sql.dml.Merge;
 import com.lealone.sql.dml.NoOperation;
 import com.lealone.sql.dml.Restore;
+import com.lealone.sql.dml.RestorePgDump;
 import com.lealone.sql.dml.RunScript;
 import com.lealone.sql.dml.SetDatabase;
 import com.lealone.sql.dml.SetSession;
@@ -634,12 +635,20 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected StatementBase parseRestore() {
-        Restore command = new Restore(session);
-        read("FROM");
-        command.setFileName(readString());
-        read("TO");
-        command.setTargetDir(readString());
-        return command;
+        if (readIf("FROM")) {
+            if (readIf("POSTGRESQL")) {
+                read("DUMP");
+                RestorePgDump command = new RestorePgDump(session);
+                command.setFileName(readString());
+                return command;
+            }
+            Restore command = new Restore(session);
+            command.setFileName(readString());
+            read("TO");
+            command.setTargetDir(readString());
+            return command;
+        }
+        throw getSyntaxError();
     }
 
     protected StatementBase parseAnalyze() {
@@ -5074,6 +5083,15 @@ public class SQLParserBase implements SQLParser {
             readPositiveInt();
             read(")");
         }
+        if (dataType.type == Value.TIME || dataType.type == Value.TIMESTAMP) {
+            if (readIf("WITH")) {
+                read("TIME");
+                read("ZONE");
+            } else if (readIf("WITHOUT")) {
+                read("TIME");
+                read("ZONE");
+            }
+        }
         if (readIf("FOR")) {
             read("BIT");
             read("DATA");
@@ -5220,10 +5238,24 @@ public class SQLParserBase implements SQLParser {
             command.setUnique(unique);
             command.setIndexName(indexName);
             command.setComment(readCommentIf());
+            boolean usingBeforeColumns = false;
+            if (readIf("USING")) {
+                usingBeforeColumns = true;
+                if (hash) {
+                    throw getSyntaxError();
+                }
+                if (readIf("BTREE")) {
+                    // default
+                } else if (readIf("HASH")) {
+                    hash = true;
+                } else {
+                    throw getSyntaxError();
+                }
+            }
             read("(");
             command.setIndexColumns(parseIndexColumnList());
 
-            if (readIf("USING")) {
+            if (!usingBeforeColumns && readIf("USING")) {
                 if (hash) {
                     throw getSyntaxError();
                 }
@@ -5702,7 +5734,13 @@ public class SQLParserBase implements SQLParser {
         command.setIfNotExists(ifNotExists);
         command.setSequenceName(sequenceName);
         while (true) {
-            if (readIf("START")) {
+            if (readIf("AS")) {
+                // PostgreSQL sequence data type; Lealone sequences are BIGINT based.
+                if (!(readIf("BIGINT") || readIf("INTEGER") || readIf("INT") || readIf("INT8")
+                        || readIf("INT4") || readIf("INT2") || readIf("SMALLINT"))) {
+                    throw getSyntaxError();
+                }
+            } else if (readIf("START")) {
                 readIf("WITH");
                 command.setStartWith(readExpression());
             } else if (readIf("INCREMENT")) {
@@ -6717,6 +6755,7 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected StatementBase parseAlterTable() {
+        readIf("ONLY"); // PostgreSQL ALTER TABLE ONLY compatibility
         Table table = readDdlTableOrView();
         if (readIf("ADD")) {
             StatementBase command = parseAlterTableAddConstraintIf(table.getName(), table.getSchema());
