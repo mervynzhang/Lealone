@@ -28,9 +28,12 @@ import com.lealone.db.Database;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.index.Index;
+import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.scheduler.InternalSchedulerBase;
 import com.lealone.db.scheduler.Scheduler;
 import com.lealone.db.scheduler.SchedulerBase;
+import com.lealone.db.scheduler.SchedulerThread;
+import com.lealone.db.session.SessionStatus;
 import com.lealone.db.schema.Schema;
 import com.lealone.db.schema.SchemaObject;
 import com.lealone.db.schema.Sequence;
@@ -55,6 +58,7 @@ public class RestorePgDump extends ManipulationStatement {
     private static final Logger logger = LoggerFactory.getLogger(RestorePgDump.class);
 
     private static final int MAX_STATEMENT_CHARS = 16 * 1024 * 1024;
+    private static final long INDEX_BUILD_WAIT_TIMEOUT_MILLIS = 30 * 60 * 1000L;
 
     private static final Pattern SET_CONFIG = Pattern
             .compile("(?is)^SELECT\\s+(?:PG_CATALOG\\.)?SET_CONFIG\\s*\\(.*");
@@ -65,10 +69,24 @@ public class RestorePgDump extends ManipulationStatement {
     private static final Pattern CREATE_SCHEMA = Pattern
             .compile("(?is)^CREATE\\s+SCHEMA\\s+(?!IF\\s+NOT\\s+EXISTS\\b)(.*)$");
     private static final Pattern TIME_WITH_TZ = Pattern
-            .compile("(?i)\\btime\\s+with\\s+time\\s+zone\\b");
-    private static final Pattern TEXT_TYPE = Pattern.compile("(?i)\\btext\\b");
+            .compile("(?i)\\btime(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+with\\s+time\\s+zone\\b");
     private static final Pattern DEFERRABLE_CLAUSE = Pattern.compile(
             "(?i)\\s+(?:NOT\\s+)?DEFERRABLE(?:\\s+INITIALLY\\s+(?:DEFERRED|IMMEDIATE))?");
+    private static final String IDENT_PATTERN = "(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)";
+    private static final String QUALIFIED_IDENT_PATTERN = IDENT_PATTERN
+            + "(?:\\s*\\.\\s*" + IDENT_PATTERN + ")*";
+    private static final Pattern OWNER_TO = Pattern.compile(
+            "(?is)^ALTER\\s+(?:TABLE|SCHEMA|SEQUENCE|INDEX|VIEW|TYPE|DOMAIN|FUNCTION|PROCEDURE|AGGREGATE|TRIGGER|DATABASE|TABLESPACE|EXTENSION|FOREIGN\\s+TABLE|SERVER|PUBLICATION|SUBSCRIPTION|LANGUAGE|COLLATION|CONVERSION|OPERATOR|STATISTICS)\\s+(?:ONLY\\s+)?"
+                    + QUALIFIED_IDENT_PATTERN + "\\s+OWNER\\s+TO\\s+"
+                    + QUALIFIED_IDENT_PATTERN + "\\s*$");
+    private static final Pattern CAST_TEXT = Pattern
+            .compile("(?i)(::\\s*(?:PG_CATALOG\\.)?)TEXT\\b");
+    private static final Pattern CAST_AS_TEXT = Pattern
+            .compile("(?i)(\\bAS\\s+(?:PG_CATALOG\\.)?)TEXT(\\s*\\))");
+    private static final Pattern ALTER_TYPE_TEXT = Pattern
+            .compile("(?i)(\\bTYPE\\s+(?:PG_CATALOG\\.)?)TEXT\\b");
+    private static final Pattern ADD_COLUMN_TEXT = Pattern.compile(
+            "(?i)(\\bADD\\s+(?:COLUMN\\s+)?)(\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$]*)(\\s+)TEXT\\b");
 
     private String fileName;
     private int statementCount;
@@ -76,6 +94,7 @@ public class RestorePgDump extends ManipulationStatement {
     private final Set<Index> buildingIndexes = java.util.Collections
             .newSetFromMap(new IdentityHashMap<Index, Boolean>());
     private final List<String> deferredSequenceComments = new ArrayList<>();
+    private final Set<String> skippedMaterializedViews = new HashSet<>();
 
     public RestorePgDump(ServerSession session) {
         super(session);
@@ -105,6 +124,7 @@ public class RestorePgDump extends ManipulationStatement {
         ignoredCount = 0;
         buildingIndexes.clear();
         deferredSequenceComments.clear();
+        skippedMaterializedViews.clear();
         Path path = Paths.get(fileName).toAbsolutePath().normalize();
         if (!Files.isRegularFile(path)) {
             throw DbException.get(ErrorCode.FILE_NOT_FOUND_1, fileName);
@@ -155,7 +175,7 @@ public class RestorePgDump extends ManipulationStatement {
             ignoredCount++;
             return;
         }
-        if (isOwnerTo(tokens) || isOwnedBy(tokens)) {
+        if (OWNER_TO.matcher(trimmed).matches() || isOwnedBy(tokens)) {
             ignoredCount++;
             return;
         }
@@ -165,6 +185,7 @@ public class RestorePgDump extends ManipulationStatement {
             return;
         }
         if (isMaterializedView(tokens)) {
+            recordMaterializedView(trimmed);
             logger.warn("PostgreSQL materialized view statement ignored during import: {}",
                     firstLine(trimmed));
             ignoredCount++;
@@ -172,6 +193,12 @@ public class RestorePgDump extends ManipulationStatement {
         }
         if (isExtensionStatement(tokens)) {
             logger.warn("PostgreSQL extension statement ignored during import: {}",
+                    firstLine(trimmed));
+            ignoredCount++;
+            return;
+        }
+        if (isCommentOnIndex(tokens) && !commentOnIndexExists(trimmed)) {
+            logger.warn("PostgreSQL comment on missing constraint index ignored: {}",
                     firstLine(trimmed));
             ignoredCount++;
             return;
@@ -237,9 +264,55 @@ public class RestorePgDump extends ManipulationStatement {
                 && "VIEW".equalsIgnoreCase(tokens.get(2))) {
             return true;
         }
-        return tokens.size() >= 3 && "REFRESH".equalsIgnoreCase(tokens.get(0))
+        if (tokens.size() >= 3 && "REFRESH".equalsIgnoreCase(tokens.get(0))
                 && "MATERIALIZED".equalsIgnoreCase(tokens.get(1))
-                && "VIEW".equalsIgnoreCase(tokens.get(2));
+                && "VIEW".equalsIgnoreCase(tokens.get(2))) {
+            return true;
+        }
+        return tokens.size() >= 4 && "COMMENT".equalsIgnoreCase(tokens.get(0))
+                && "ON".equalsIgnoreCase(tokens.get(1))
+                && "MATERIALIZED".equalsIgnoreCase(tokens.get(2))
+                && "VIEW".equalsIgnoreCase(tokens.get(3));
+    }
+
+    private static boolean isCommentOnIndex(List<String> tokens) {
+        return tokens.size() >= 3 && "COMMENT".equalsIgnoreCase(tokens.get(0))
+                && "ON".equalsIgnoreCase(tokens.get(1))
+                && "INDEX".equalsIgnoreCase(tokens.get(2));
+    }
+
+    private void recordMaterializedView(String sql) {
+        if (!startsWithWord(sql, "CREATE MATERIALIZED VIEW")) {
+            return;
+        }
+        try {
+            Cursor c = new Cursor(sql);
+            c.readWord(); // CREATE
+            c.readWord(); // MATERIALIZED
+            c.readWord(); // VIEW
+            c.skipWhitespace();
+            if (c.readIfWord("IF")) {
+                c.readWord(); // NOT
+                c.readWord(); // EXISTS
+            }
+            List<String> parts = c.readQualifiedIdentifierParts();
+            if (!parts.isEmpty()) {
+                skippedMaterializedViews.add(joinIdentifierParts(parts));
+                skippedMaterializedViews.add(parts.get(parts.size() - 1));
+            }
+        } catch (RuntimeException ignore) {
+        }
+    }
+
+    private static String joinIdentifierParts(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) {
+                sb.append('.');
+            }
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
     }
 
     private static boolean isSequenceComment(List<String> tokens) {
@@ -256,33 +329,6 @@ public class RestorePgDump extends ManipulationStatement {
         return tokens.size() >= 3 && "COMMENT".equalsIgnoreCase(tokens.get(0))
                 && "ON".equalsIgnoreCase(tokens.get(1))
                 && "EXTENSION".equalsIgnoreCase(tokens.get(2));
-    }
-
-    private static boolean isOwnerTo(List<String> tokens) {
-        if (tokens.size() < 5 || !"ALTER".equalsIgnoreCase(tokens.get(0))) {
-            return false;
-        }
-        int n = tokens.size();
-        int ownerPos = -1;
-        for (int i = 2; i + 1 < n; i++) {
-            if ("OWNER".equalsIgnoreCase(tokens.get(i))
-                    && "TO".equalsIgnoreCase(tokens.get(i + 1))) {
-                ownerPos = i;
-            }
-        }
-        if (ownerPos < 0) {
-            return false;
-        }
-        // The only tokens allowed after OWNER TO are the role (possibly schema-qualified).
-        if (n - (ownerPos + 2) > 2) {
-            return false;
-        }
-        String before = tokens.get(ownerPos - 1);
-        if ("COLUMN".equalsIgnoreCase(before) || "RENAME".equalsIgnoreCase(before)
-                || "DEFAULT".equalsIgnoreCase(before)) {
-            return false;
-        }
-        return true;
     }
 
     private static boolean isOwnedBy(List<String> tokens) {
@@ -307,12 +353,13 @@ public class RestorePgDump extends ManipulationStatement {
         boolean tableDdl = startsWithWord(sql, "CREATE TABLE") || startsWithWord(sql, "ALTER TABLE");
         sql = transformOutsideQuotes(sql, chunk -> {
             String out = TIME_WITH_TZ.matcher(chunk).replaceAll("VARCHAR");
-            out = TEXT_TYPE.matcher(out).replaceAll("VARCHAR");
             if (tableDdl) {
                 out = DEFERRABLE_CLAUSE.matcher(out).replaceAll("");
             }
             return out;
         });
+        sql = rewriteTextTypes(sql);
+        sql = replaceNamedDollarQuotes(sql);
         List<String> tokens = tokenizeTopLevel(sql);
         if (isCreateIndex(tokens)) {
             sql = translateCreateIndex(sql, tokens);
@@ -332,6 +379,106 @@ public class RestorePgDump extends ManipulationStatement {
         }
         return trimmed.length() == phrase.length()
                 || !isIdentifierChar(trimmed.charAt(phrase.length()));
+    }
+
+    private static String rewriteTextTypes(String sql) {
+        String result = transformOutsideQuotes(sql, chunk -> {
+            String out = CAST_AS_TEXT.matcher(chunk).replaceAll("$1VARCHAR$2");
+            out = CAST_TEXT.matcher(out).replaceAll("$1VARCHAR");
+            out = ALTER_TYPE_TEXT.matcher(out).replaceAll("$1VARCHAR");
+            out = ADD_COLUMN_TEXT.matcher(out).replaceAll("$1$2$3VARCHAR");
+            return out;
+        });
+        if (startsWithWord(result, "CREATE TABLE")) {
+            result = rewriteCreateTableTextTypes(result);
+        } else if (startsWithWord(sql, "CREATE TABLE")) {
+            // Header phrase itself unaffected by cast rewrites; handled above.
+        }
+        return result;
+    }
+
+    private static String rewriteCreateTableTextTypes(String sql) {
+        int open = findFirstTopLevelChar(sql, 0, sql.length(), '(');
+        if (open < 0) {
+            return sql;
+        }
+        int close = findMatchingParen(sql, open);
+        if (close < 0) {
+            return sql;
+        }
+        String body = sql.substring(open + 1, close);
+        List<String> items = splitTopLevelCommas(body);
+        StringBuilder newBody = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) {
+                newBody.append(',');
+            }
+            newBody.append(rewriteColumnDefinitionTextType(items.get(i)));
+        }
+        return sql.substring(0, open + 1) + newBody + sql.substring(close);
+    }
+
+    private static String rewriteColumnDefinitionTextType(String item) {
+        int n = item.length();
+        int pos = 0;
+        while (pos < n && Character.isWhitespace(item.charAt(pos))) {
+            pos++;
+        }
+        int firstTokenStart = pos;
+        if (pos >= n) {
+            return item;
+        }
+        if (item.charAt(pos) == '"') {
+            pos = skipIdentifier(item, pos);
+            if (pos < 0) {
+                return item;
+            }
+        } else {
+            while (pos < n && isIdentifierChar(item.charAt(pos))) {
+                pos++;
+            }
+            if (pos == firstTokenStart) {
+                return item;
+            }
+            String first = item.substring(firstTokenStart, pos);
+            if ("CONSTRAINT".equalsIgnoreCase(first) || "PRIMARY".equalsIgnoreCase(first)
+                    || "UNIQUE".equalsIgnoreCase(first) || "CHECK".equalsIgnoreCase(first)
+                    || "FOREIGN".equalsIgnoreCase(first) || "EXCLUDE".equalsIgnoreCase(first)
+                    || "LIKE".equalsIgnoreCase(first)) {
+                return item;
+            }
+        }
+        while (pos < n && Character.isWhitespace(item.charAt(pos))) {
+            pos++;
+        }
+        int typeStart = pos;
+        while (pos < n && isIdentifierChar(item.charAt(pos))) {
+            pos++;
+        }
+        if (pos > typeStart && "text".equalsIgnoreCase(item.substring(typeStart, pos))) {
+            return item.substring(0, typeStart) + "VARCHAR" + item.substring(pos);
+        }
+        return item;
+    }
+
+    private boolean commentOnIndexExists(String sql) {
+        int idx = findTopLevelKeyword(sql, 0, sql.length(), "INDEX");
+        if (idx < 0) {
+            return true;
+        }
+        try {
+            Cursor c = new Cursor(sql.substring(idx + 5));
+            List<String> parts = c.readQualifiedIdentifierParts();
+            if (parts.isEmpty()) {
+                return true;
+            }
+            String name = parts.get(parts.size() - 1);
+            Schema schema = resolveSchema(parts.size() > 1 ? parts.get(parts.size() - 2) : null);
+            return schema.findIndex(session, name) != null
+                    || schema.findIndex(session, StringUtils.toUpperEnglish(name)) != null;
+        } catch (RuntimeException e) {
+            return true;
+        }
     }
 
     private static boolean isCreateIndex(List<String> tokens) {
@@ -357,6 +504,11 @@ public class RestorePgDump extends ManipulationStatement {
         int close = findMatchingParen(sql, open);
         if (close < 0) {
             return sql;
+        }
+        if (isIndexOnSkippedMaterializedView(sql, on)) {
+            logger.warn("PostgreSQL index on skipped materialized view ignored during import: {}",
+                    firstLine(sql));
+            return null;
         }
         int using = findTopLevelKeyword(sql, on + 2, open, "USING");
         if (using >= 0) {
@@ -394,6 +546,7 @@ public class RestorePgDump extends ManipulationStatement {
                     firstLine(sql));
             rest = rest.substring(0, include) + rest.substring(ipClose + 1);
         }
+        rest = stripIndexReloptions(rest, sql);
         int where = findTopLevelKeyword(rest, 0, rest.length(), "WHERE");
         if (where >= 0) {
             if (unique) {
@@ -406,6 +559,63 @@ public class RestorePgDump extends ManipulationStatement {
             rest = rest.substring(0, where);
         }
         return (prefix + rest).trim();
+    }
+
+    private boolean isIndexOnSkippedMaterializedView(String sql, int on) {
+        if (skippedMaterializedViews.isEmpty()) {
+            return false;
+        }
+        try {
+            Cursor c = new Cursor(sql.substring(on + 2));
+            c.skipWhitespace();
+            c.readIfWord("ONLY");
+            List<String> parts = c.readQualifiedIdentifierParts();
+            if (parts.isEmpty()) {
+                return false;
+            }
+            return skippedMaterializedViews.contains(joinIdentifierParts(parts))
+                    || skippedMaterializedViews.contains(parts.get(parts.size() - 1));
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static String stripIndexReloptions(String rest, String sql) {
+        int with = findTopLevelKeyword(rest, 0, rest.length(), "WITH");
+        if (with >= 0) {
+            int p = findFirstTopLevelChar(rest, with + 4, rest.length(), '(');
+            if (p >= 0) {
+                int close = findMatchingParen(rest, p);
+                if (close > p) {
+                    logger.warn("PostgreSQL index storage parameters ignored during import: {}",
+                            firstLine(sql));
+                    rest = rest.substring(0, with) + rest.substring(close + 1);
+                }
+            }
+        }
+        int ts = findTopLevelKeyword(rest, 0, rest.length(), "TABLESPACE");
+        if (ts >= 0) {
+            int p = skipWhitespace(rest, ts + 10);
+            if (p < rest.length() && rest.charAt(p) == '"') {
+                int end = skipDoubleQuoted(rest, p);
+                if (end > p) {
+                    logger.warn("PostgreSQL index TABLESPACE ignored during import: {}",
+                            firstLine(sql));
+                    rest = rest.substring(0, ts) + rest.substring(end);
+                }
+            } else {
+                int end = p;
+                while (end < rest.length() && isIdentifierChar(rest.charAt(end))) {
+                    end++;
+                }
+                if (end > p) {
+                    logger.warn("PostgreSQL index TABLESPACE ignored during import: {}",
+                            firstLine(sql));
+                    rest = rest.substring(0, ts) + rest.substring(end);
+                }
+            }
+        }
+        return rest;
     }
 
     private static boolean areSimpleIndexColumns(String keyColumns) {
@@ -477,47 +687,102 @@ public class RestorePgDump extends ManipulationStatement {
         List<String> items = new ArrayList<>();
         int start = 0;
         int depth = 0;
-        boolean single = false;
-        boolean dbl = false;
-        for (int i = 0; i < text.length(); i++) {
+        int i = 0;
+        int n = text.length();
+        while (i < n) {
             char c = text.charAt(i);
-            if (single) {
-                if (c == '\'') {
-                    if (i + 1 < text.length() && text.charAt(i + 1) == '\'') {
-                        i++;
-                    } else {
-                        single = false;
-                    }
-                } else if (c == '\\' && i + 1 < text.length()) {
-                    i++;
-                }
-                continue;
-            }
-            if (dbl) {
-                if (c == '"') {
-                    if (i + 1 < text.length() && text.charAt(i + 1) == '"') {
-                        i++;
-                    } else {
-                        dbl = false;
-                    }
-                }
-                continue;
-            }
             if (c == '\'') {
-                single = true;
-            } else if (c == '"') {
-                dbl = true;
-            } else if (c == '(') {
+                i = skipSingleQuoted(text, i);
+                continue;
+            }
+            if (c == '"') {
+                i = skipDoubleQuoted(text, i);
+                continue;
+            }
+            if (c == '-' && i + 1 < n && text.charAt(i + 1) == '-') {
+                int nl = text.indexOf('\n', i);
+                i = nl < 0 ? n : nl + 1;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && text.charAt(i + 1) == '*') {
+                int close = text.indexOf("*/", i + 2);
+                i = close < 0 ? n : close + 2;
+                continue;
+            }
+            if (c == '$') {
+                String tag = readDollarTagAt(text, i);
+                if (tag != null) {
+                    int close = text.indexOf(tag, i + tag.length());
+                    i = close < 0 ? n : close + tag.length();
+                    continue;
+                }
+            }
+            if (c == '(') {
                 depth++;
             } else if (c == ')') {
-                depth--;
+                if (depth > 0) {
+                    depth--;
+                }
             } else if (c == ',' && depth == 0) {
                 items.add(text.substring(start, i));
                 start = i + 1;
             }
+            i++;
         }
         items.add(text.substring(start));
         return items;
+    }
+
+    private static String replaceNamedDollarQuotes(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                int end = skipSingleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '"') {
+                int end = skipDoubleQuoted(sql, i);
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int end = sql.indexOf('\n', i);
+                if (end < 0) {
+                    end = n;
+                }
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                int end = close < 0 ? n : close + 2;
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '$') {
+                String tag = readDollarTagAt(sql, i);
+                if (tag != null && tag.length() > 2) {
+                    int close = sql.indexOf(tag, i + tag.length());
+                    if (close >= 0) {
+                        String content = sql.substring(i + tag.length(), close);
+                        out.append('\'').append(content.replace("'", "''")).append('\'');
+                        i = close + tag.length();
+                        continue;
+                    }
+                }
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
     }
 
     private static String replaceNextvalCalls(String sql) {
@@ -610,6 +875,8 @@ public class RestorePgDump extends ManipulationStatement {
     }
 
     private static int skipSingleQuoted(String sql, int start) {
+        boolean escapeString = start > 0 && (sql.charAt(start - 1) == 'E' || sql.charAt(start - 1) == 'e')
+                && (start == 1 || !isIdentifierChar(sql.charAt(start - 2)));
         int i = start + 1;
         int n = sql.length();
         while (i < n) {
@@ -620,7 +887,7 @@ public class RestorePgDump extends ManipulationStatement {
                 } else {
                     return i;
                 }
-            } else if (c == '\\' && i < n) {
+            } else if (c == '\\' && escapeString && i < n) {
                 i++;
             }
         }
@@ -644,6 +911,9 @@ public class RestorePgDump extends ManipulationStatement {
     }
 
     private static String readDollarTagAt(String sql, int dollarIndex) {
+        if (dollarIndex > 0 && isIdentifierChar(sql.charAt(dollarIndex - 1))) {
+            return null;
+        }
         int j = dollarIndex + 1;
         while (j < sql.length()) {
             char c = sql.charAt(j);
@@ -962,7 +1232,21 @@ public class RestorePgDump extends ManipulationStatement {
         long deadline = System.currentTimeMillis() + timeout;
         int spins = 0;
         while (true) {
-            int result = command.update();
+            int result;
+            try {
+                result = command.update();
+            } catch (RuntimeException e) {
+                if (e == DbObjectLock.LOCKED_EXCEPTION) {
+                    resetSessionStatusForRetry();
+                    result = -1;
+                } else if (e instanceof DbException
+                        && ((DbException) e).getErrorCode() == ErrorCode.LOCK_TIMEOUT_1) {
+                    throw DbException.get(ErrorCode.LOCK_TIMEOUT_1, command.getSQL(),
+                            "DDL lock contention during PostgreSQL dump import");
+                } else {
+                    throw e;
+                }
+            }
             if (result >= 0) {
                 return result;
             }
@@ -985,7 +1269,25 @@ public class RestorePgDump extends ManipulationStatement {
         }
     }
 
+    private void resetSessionStatusForRetry() {
+        try {
+            SessionStatus status = session.getStatus();
+            if (status == SessionStatus.STATEMENT_YIELDED
+                    || status == SessionStatus.WAITING) {
+                session.setStatus(SessionStatus.STATEMENT_RUNNING);
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
     private void pumpSchedulerForWait() {
+        // Only a thread that is itself the scheduler thread may pump scheduler
+        // tasks synchronously. In embedded mode the synchronous JDBC caller
+        // runs concurrently with EmbeddedScheduler's own thread; pumping from
+        // the caller would execute the same periodic task/cursor concurrently.
+        if (!SchedulerThread.isScheduler()) {
+            return;
+        }
         Scheduler scheduler = session.getScheduler();
         if (scheduler instanceof InternalSchedulerBase) {
             ((InternalSchedulerBase) scheduler).executeNextStatementExcluding(session);
@@ -1019,12 +1321,13 @@ public class RestorePgDump extends ManipulationStatement {
                 }
             }
         } catch (RuntimeException e) {
-            logger.warn("Unable to enumerate building indexes after PostgreSQL dump import", e);
-            return;
+            throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                    "Unable to verify imported indexes: " + e.getMessage());
         }
         if (buildingIndexes.isEmpty()) {
             return;
         }
+        long deadline = System.currentTimeMillis() + INDEX_BUILD_WAIT_TIMEOUT_MILLIS;
         int spins = 0;
         while (true) {
             boolean building = false;
@@ -1038,6 +1341,10 @@ public class RestorePgDump extends ManipulationStatement {
                 break;
             }
             checkCanceled();
+            if (System.currentTimeMillis() >= deadline) {
+                throw DbException.get(ErrorCode.LOCK_TIMEOUT_1, "PostgreSQL dump index build",
+                        "timed out waiting for imported indexes to finish building");
+            }
             pumpSchedulerForWait();
             if ((spins++ & 15) == 0) {
                 Thread.yield();
@@ -1052,9 +1359,12 @@ public class RestorePgDump extends ManipulationStatement {
         }
         for (Index index : buildingIndexes) {
             Table table = index.getTable();
-            if (table != null) {
-                table.checkIndexAccessGate();
+            if (index.isInvalid() || index.isClosed() || table == null
+                    || !table.getIndexes().contains(index)) {
+                throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                        "Imported index build failed: " + index.getName());
             }
+            table.checkIndexAccessGate();
         }
         buildingIndexes.clear();
     }
@@ -1066,7 +1376,12 @@ public class RestorePgDump extends ManipulationStatement {
             return;
         }
         String seqLiteral = unquoteSqlString(m.group(1));
-        long value = Long.parseLong(m.group(2));
+        long value;
+        try {
+            value = Long.parseLong(m.group(2));
+        } catch (NumberFormatException e) {
+            throw DbException.getInvalidValueException("setval value", m.group(2));
+        }
         boolean isCalled = m.group(3) == null || Boolean.parseBoolean(m.group(3));
         Sequence sequence = resolveSequence(seqLiteral);
         AlterSequence command = new AlterSequence(session, sequence.getSchema());
@@ -1583,7 +1898,7 @@ public class RestorePgDump extends ManipulationStatement {
     private static final class CharStream {
         private final Reader reader;
         private final ArrayDeque<Integer> pushback = new ArrayDeque<>();
-        int lineNo;
+        int lineNo = 1;
 
         CharStream(Reader reader) throws IOException {
             this.reader = reader;

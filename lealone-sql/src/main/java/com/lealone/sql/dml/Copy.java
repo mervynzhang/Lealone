@@ -712,9 +712,6 @@ public class Copy extends ManipulationStatement {
                 row[i] = ValueExpression.getNull();
                 continue;
             }
-            if (targetColumns[i].getType() == Value.BYTES && field.startsWith("\\x")) {
-                field = field.substring(2);
-            }
             ValueString value = ValueString.get(field);
             if (onError == ON_ERROR_SET_NULL) {
                 try {
