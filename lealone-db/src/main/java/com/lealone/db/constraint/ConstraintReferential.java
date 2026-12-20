@@ -442,7 +442,9 @@ public class ConstraintReferential extends Constraint {
                 int i = deleteAction == CASCADE ? 0 : columns.length;
                 PreparedSQLStatement deleteCommand = getDelete(session);
                 setWhere(deleteCommand, i, oldRow);
-                updateWithSkipCheck(deleteCommand);
+                validateSetDefaultValues(session, oldRow, null,
+                        deleteAction == SET_DEFAULT ? SET_DEFAULT : deleteAction);
+                updateWithSkipCheck(deleteCommand, true);
             }
         } else {
             // this is an update
@@ -459,18 +461,46 @@ public class ConstraintReferential extends Constraint {
                     }
                 }
                 setWhere(updateCommand, columns.length, oldRow);
-                updateWithSkipCheck(updateCommand);
+                validateSetDefaultValues(session, oldRow, newRow, updateAction);
+                updateWithSkipCheck(updateCommand, true);
             }
         }
     }
 
-    private void updateWithSkipCheck(PreparedSQLStatement prep) {
+    private void validateSetDefaultValues(ServerSession session, Row oldParent, Row newParent,
+            int action) {
+        if (action != SET_DEFAULT) {
+            return;
+        }
+        Row check = refTable.getTemplateRow();
+        for (int i = 0, len = columns.length; i < len; i++) {
+            IExpression expr = columns[i].column.getDefaultExpression();
+            if (expr == null) {
+                throw DbException.get(ErrorCode.NO_DEFAULT_SET_1, columns[i].column.getName());
+            }
+            Value v = expr.getValue(session);
+            if (v == ValueNull.INSTANCE) {
+                return;
+            }
+            Column refCol = refColumns[i].column;
+            check.setValue(refCol.getColumnId(), refCol.convert(v));
+        }
+        if (newParent != null && refIndex.compareRows(newParent, check) == 0) {
+            return;
+        }
+        if (!existsRow(session, refIndex, check, oldParent)) {
+            throw DbException.get(ErrorCode.REFERENTIAL_INTEGRITY_VIOLATED_PARENT_MISSING_1,
+                    getShortDescription(refIndex, check));
+        }
+    }
+
+    private void updateWithSkipCheck(PreparedSQLStatement prep, boolean skip) {
         // TODO constraints: maybe delay the update or support delayed checks
         // (until commit)
         try {
             // TODO multithreaded kernel: this works only if nobody else updates
             // this or the ref table at the same time
-            skipOwnTable = true;
+            skipOwnTable = skip;
             prep.update();
         } finally {
             skipOwnTable = false;

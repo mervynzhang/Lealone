@@ -148,6 +148,7 @@ public class IndexRebuilder implements Runnable {
                     : -1L;
             if (!synchronous) {
                 task = new AsyncPeriodicTask(0, 100, this);
+                task.setPrompt(true);
                 session.getScheduler().addPeriodicTask(task);
             }
         } catch (RuntimeException e) {

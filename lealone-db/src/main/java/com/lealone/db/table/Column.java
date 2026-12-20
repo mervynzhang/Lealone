@@ -196,8 +196,12 @@ public class Column {
         } catch (DbException e) {
             if (e.getErrorCode() == ErrorCode.DATA_CONVERSION_ERROR_1) {
                 String target = (table == null ? "" : table.getName() + ": ") + getCreateSQL();
+                String valueSql = DbException.isErrorSqlLimitActive()
+                        && v.getType() == Value.STRING
+                                ? DbException.limitErrorMessage(v.getString())
+                                : v.getSQL();
                 throw DbException.get(ErrorCode.DATA_CONVERSION_ERROR_1,
-                        v.getSQL() + " (" + target + ")");
+                        valueSql + " (" + target + ")");
             }
             throw e;
         }
