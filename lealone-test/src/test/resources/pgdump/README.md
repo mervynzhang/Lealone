@@ -8,6 +8,9 @@ PostgreSQL 15, 16 and 17 Docker images using `setup.sql`:
 - `pg17.sql`: PostgreSQL 17.1 plain dump
 - `pg16_inserts.sql`: PostgreSQL 16.15 `--format=plain --inserts`
 - `pg16_column_inserts.sql`: PostgreSQL 16.15 `--format=plain --column-inserts`
+- `pg16_bytea_escape_copy.sql`, `pg16_bytea_escape_inserts.sql`: PostgreSQL 16.15
+  plain COPY / INSERT dumps with `bytea_output=escape` (pure ASCII, octal escapes,
+  backslash cases, empty bytea, SQL NULL)
 
 They cover schemas, tables, serial/identity (BY DEFAULT and ALWAYS) sequences,
 defaults (including bytea `\x...` literals), COPY text data (NULLs, backslash

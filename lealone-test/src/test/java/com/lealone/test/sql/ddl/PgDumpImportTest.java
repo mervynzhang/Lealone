@@ -198,6 +198,13 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             assertQueryEquals(3L, "SELECT COUNT(*) FROM app.types_test");
             executeUpdate("COMMIT");
             assertQueryEquals(3L, "SELECT COUNT(*) FROM app.types_test");
+            assertQueryEquals(6L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE TABLE_NAME='TYPES_TEST'");
+            assertQueryEquals(100L, "SELECT NEXT VALUE FOR app.custom_seq");
+            assertQueryEquals("type coverage table",
+                    "SELECT REMARKS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='TYPES_TEST'");
+            assertQueryEquals(1L,
+                    "SELECT COUNT(*) FROM app.types_test WHERE name='alpha'");
         } finally {
             cleanup();
         }
@@ -211,6 +218,11 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                             + "AND TABLE_NAME='TYPES_TEST'");
             assertQueryEquals(0L,
                     "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SCHEMAS WHERE SCHEMA_NAME='APP'");
+            assertQueryEquals(0L,
+                    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='PUB_ITEMS'");
+            assertQueryEquals(0L,
+                    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SEQUENCES "
+                            + "WHERE SEQUENCE_NAME IN ('CUSTOM_SEQ','PUB_ITEMS_ID_SEQ')");
         } finally {
             cleanup();
         }
@@ -245,6 +257,140 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                 other.close();
             } catch (Throwable ignore) {
             }
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void importsByteaEscapeFixtures() throws Exception {
+        for (String resource : new String[] { "pg16_bytea_escape_copy.sql",
+                "pg16_bytea_escape_inserts.sql" }) {
+            cleanup();
+            try {
+                Path dump = resourcePath(resource);
+                int count = executeUpdate(
+                        "RESTORE FROM POSTGRESQL DUMP '" + sqlPath(dump) + "'");
+                assertTrue(count > 0);
+                assertQueryEquals(10L, "SELECT COUNT(*) FROM app.bytea_cases");
+                assertArrayEquals(hex("616263"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=1"));
+                assertArrayEquals(hex("6465616462656566"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=2"));
+                assertArrayEquals(hex("00ff10"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=3"));
+                assertArrayEquals(hex("5c78"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=4"));
+                assertArrayEquals(hex("6162635c646566"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=5"));
+                assertArrayEquals(new byte[0], queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=6"));
+                assertArrayEquals(hex("68656c6c6f20776f726c64"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=7"));
+                assertArrayEquals(hex("00"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=8"));
+                assertArrayEquals(hex("30313233343536373839414243444546"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=9"));
+                assertArrayEquals(hex("6e756c6c"), queryBytes(
+                        "SELECT b FROM app.bytea_cases WHERE id=10"));
+            } finally {
+                cleanup();
+            }
+        }
+    }
+
+    @Test
+    public void importsTextIdentifiersBackslashDefaultsAndRenameOwner() throws Exception {
+        Path file = Files.createTempFile("pgdump-textid-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.text(id INT);\n"
+                            + "CREATE TABLE app.tx_t(id INT, text TEXT, "
+                            + "b TEXT DEFAULT 'C:\\'::TEXT, note TEXT);\n"
+                            + "INSERT INTO app.tx_t(id, text) VALUES (1, 'hello');\n"
+                            + "CREATE INDEX tx_t_note_idx ON app.tx_t(note);\n"
+                            + "INSERT INTO app.tx_t(id, text, note) VALUES (2, 'x', 'text');\n"
+                            + "CREATE TABLE app.rename(id INT);\n"
+                            + "ALTER TABLE app.rename OWNER TO postgres;\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+            assertTrue(count > 0);
+            assertQueryEquals(3L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
+                    + "WHERE TABLE_SCHEMA='APP' AND TABLE_NAME IN ('TEXT','TX_T','RENAME')");
+            assertEquals("hello", queryString("SELECT text FROM app.tx_t WHERE id=1"));
+            assertEquals("C:\\",
+                    queryString("SELECT b FROM app.tx_t WHERE id=1"));
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='TX_T_NOTE_IDX'");
+            executeUpdate("INSERT INTO app.rename VALUES (1)");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM app.rename");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void importsIndexReloptionsAndSkipsMaterializedViewObjects() throws Exception {
+        Path file = Files.createTempFile("pgdump-mv-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.ff_t(id INT, a INT);\n"
+                            + "CREATE INDEX ff_a_idx ON app.ff_t(a) WITH (fillfactor='70');\n"
+                            + "CREATE TABLE app.mv_base(id INT);\n"
+                            + "CREATE MATERIALIZED VIEW app.mv AS SELECT id FROM app.mv_base WITH NO DATA;\n"
+                            + "REFRESH MATERIALIZED VIEW app.mv;\n"
+                            + "COMMENT ON MATERIALIZED VIEW app.mv IS 'mv comment';\n"
+                            + "CREATE INDEX mv_idx ON app.mv(id);\n"
+                            + "CREATE TABLE app.parent(id INT, code VARCHAR(10), "
+                            + "CONSTRAINT parent_code_key UNIQUE(code));\n"
+                            + "COMMENT ON INDEX app.parent_code_key IS 'code index';\n"
+                            + "CREATE TABLE app.pi(id INT, k VARCHAR(20), active BOOLEAN);\n"
+                            + "INSERT INTO app.pi VALUES (1,'x',false),(2,'x',false);\n"
+                            + "CREATE UNIQUE INDEX pi_k_active ON app.pi(k) WHERE (active);\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+            assertTrue(count > 0);
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='FF_A_IDX'");
+            assertQueryEquals(0L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
+                    + "WHERE TABLE_NAME='MV'");
+            executeUpdate("INSERT INTO app.parent VALUES (1, 'c1')");
+            assertSqlFails("INSERT INTO app.parent VALUES (2, 'c1')");
+            assertQueryEquals(0L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='PI_K_ACTIVE'");
+            assertQueryEquals(2L, "SELECT COUNT(*) FROM app.pi WHERE k='x'");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void importsNamedDollarQuotesAndTimePrecision() throws Exception {
+        Path file = Files.createTempFile("pgdump-named-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.dq(id INT, c TEXT);\n"
+                            + "COMMENT ON TABLE app.dq IS $tag$hello; nextval('x'::regclass) world$tag$;\n"
+                            + "CREATE TABLE app.tz(id INT, t TIME(3) WITH TIME ZONE, "
+                            + "t2 TIME(2) WITH TIME ZONE);\n"
+                            + "INSERT INTO app.tz VALUES (1, '10:00:00.123+02', '11:22:33.45-03');\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+            assertTrue(count > 0);
+            assertEquals("hello; nextval('x'::regclass) world",
+                    queryString("SELECT REMARKS FROM INFORMATION_SCHEMA.TABLES "
+                            + "WHERE TABLE_NAME='DQ'"));
+            assertEquals("10:00:00.123+02", queryString("SELECT t FROM app.tz WHERE id=1"));
+            assertEquals("11:22:33.45-03", queryString("SELECT t2 FROM app.tz WHERE id=1"));
+        } finally {
             cleanup();
             Files.deleteIfExists(file);
         }
@@ -436,6 +582,16 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         dropQuietly("DROP TABLE IF EXISTS pgdump_lock_t1");
         dropQuietly("DROP TABLE IF EXISTS pgdump_lock_t2");
         dropQuietly("DROP TABLE IF EXISTS public.pub_items");
+        dropQuietly("DROP TABLE IF EXISTS app.bytea_cases");
+        dropQuietly("DROP TABLE IF EXISTS app.tx_t");
+        dropQuietly("DROP TABLE IF EXISTS app.\"TEXT\"");
+        dropQuietly("DROP TABLE IF EXISTS app.\"RENAME\"");
+        dropQuietly("DROP TABLE IF EXISTS app.ff_t");
+        dropQuietly("DROP TABLE IF EXISTS app.mv_base");
+        dropQuietly("DROP TABLE IF EXISTS app.parent");
+        dropQuietly("DROP TABLE IF EXISTS app.pi");
+        dropQuietly("DROP TABLE IF EXISTS app.dq");
+        dropQuietly("DROP TABLE IF EXISTS app.tz");
         dropQuietly("DROP SEQUENCE IF EXISTS app.custom_seq");
         dropQuietly("DROP SEQUENCE IF EXISTS app.types_test_id_seq");
         dropQuietly("DROP SEQUENCE IF EXISTS app.identity_always_id_seq");
@@ -469,6 +625,14 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             assertTrue("no row for " + sql, rs.next());
             return rs.getBytes(1);
         }
+    }
+
+    private static byte[] hex(String s) {
+        byte[] bytes = new byte[s.length() / 2];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
     }
 
     private static Path resourcePath(String name) throws Exception {
