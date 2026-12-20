@@ -2031,9 +2031,43 @@ public class RestorePgDump extends ManipulationStatement {
         out = out.replace("!~~", " NOT LIKE ");
         out = out.replace("~~*", " ILIKE ");
         out = out.replace("~~", " LIKE ");
-        out = out.replace("!~ ", " NOT REGEXP ");
-        out = out.replace("~ ", " REGEXP ");
+        if (out.indexOf("~") >= 0) {
+            StringBuilder buff = new StringBuilder(out.length() + 16);
+            char prev = 0;
+            for (int i = 0; i < out.length(); i++) {
+                char ch = out.charAt(i);
+                if (ch == '!' && i + 2 < out.length() && out.charAt(i + 1) == '~'
+                        && out.charAt(i + 2) == ' ' && isBinaryTildePrev(prev)) {
+                    buff.append(" NOT REGEXP ");
+                    i += 2;
+                    prev = ' ';
+                    continue;
+                }
+                if (ch == '~' && i + 1 < out.length() && out.charAt(i + 1) == ' '
+                        && isBinaryTildePrev(prev)) {
+                    buff.append(" REGEXP ");
+                    i++;
+                    prev = ' ';
+                    continue;
+                }
+                buff.append(ch);
+                if (!Character.isWhitespace(ch)) {
+                    prev = ch;
+                }
+            }
+            return buff.toString();
+        }
         return out;
+    }
+
+    private static boolean isBinaryTildePrev(char prev) {
+        if (prev == 0 || Character.isWhitespace(prev)) {
+            return false;
+        }
+        return prev != '(' && prev != ',' && prev != '=' && prev != '<' && prev != '>'
+                && prev != '+' && prev != '-' && prev != '*' && prev != '/' && prev != '%'
+                && prev != '|' && prev != '&' && prev != '!' && prev != '~' && prev != ':'
+                && prev != '[';
     }
 
     private static String transformOutsideQuotes(String sql,
