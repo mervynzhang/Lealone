@@ -178,6 +178,7 @@ public class RestorePgDump extends ManipulationStatement {
             ParsedStatement statement;
             int lastLine = 0;
             String lastSql = "";
+            long lastCancelCheckNanos = 0;
             while (true) {
                 try {
                     statement = parser.next();
@@ -193,6 +194,12 @@ public class RestorePgDump extends ManipulationStatement {
                 }
                 lastLine = statement.line;
                 lastSql = statement.sql;
+                long now = System.nanoTime();
+                if ((statementCount & 127) == 0
+                        || now - lastCancelCheckNanos >= 20_000_000L) {
+                    checkCanceledAndPump();
+                    lastCancelCheckNanos = System.nanoTime();
+                }
                 try {
                     if (statement.copy) {
                         executeCopy(statement, parser);
@@ -202,9 +209,6 @@ public class RestorePgDump extends ManipulationStatement {
                 } catch (DbException e) {
                     throw e.replaceSQL("-- PostgreSQL dump line " + statement.line + ": "
                             + truncateSql(statement.sql));
-                }
-                if ((statementCount & 127) == 0) {
-                    checkCanceledAndPump();
                 }
             }
             for (DeferredComment comment : deferredSequenceComments) {
@@ -250,7 +254,6 @@ public class RestorePgDump extends ManipulationStatement {
     }
 
     private void checkCanceledAndPump() {
-        checkCanceled();
         if (SchedulerThread.isScheduler()) {
             InternalScheduler scheduler = session.getScheduler();
             if (scheduler != null) {
@@ -259,6 +262,7 @@ public class RestorePgDump extends ManipulationStatement {
                 scheduler.yieldIfNeeded(null);
             }
         }
+        checkCanceled();
     }
 
     private void executeStatement(String sql, int line) {
@@ -541,6 +545,9 @@ public class RestorePgDump extends ManipulationStatement {
                 out = transformOutsideQuotes(out,
                         chunk -> CAST_TEXT.matcher(chunk).replaceAll("$1VARCHAR"));
             }
+            if (containsIgnoreCase(out, "cast") && containsIgnoreCase(out, "text")) {
+                out = rewriteTokenTextTypes(out);
+            }
             return out;
         }
         Matcher schemaMatcher = CREATE_SCHEMA.matcher(sql);
@@ -728,7 +735,8 @@ public class RestorePgDump extends ManipulationStatement {
         List<int[]> removes = new ArrayList<>();
         for (int i = 1; i < toks.size(); i++) {
             SqlToken t = toks.get(i);
-            if (!t.word || !"COLLATE".equalsIgnoreCase(t.text)) {
+            if (!t.word || !"COLLATE".equalsIgnoreCase(t.text)
+                    || !isCollateClauseAt(toks, i)) {
                 continue;
             }
             SqlToken prev = toks.get(i - 1);
@@ -1018,6 +1026,31 @@ public class RestorePgDump extends ManipulationStatement {
                 || "LIKE".equalsIgnoreCase(word);
     }
 
+    private static boolean isCollateExpressionKeyword(String word) {
+        return "IS".equalsIgnoreCase(word) || "IN".equalsIgnoreCase(word)
+                || "LIKE".equalsIgnoreCase(word) || "NOT".equalsIgnoreCase(word)
+                || "BETWEEN".equalsIgnoreCase(word) || "AND".equalsIgnoreCase(word)
+                || "OR".equalsIgnoreCase(word) || "ISNULL".equalsIgnoreCase(word)
+                || "NOTNULL".equalsIgnoreCase(word) || "SIMILAR".equalsIgnoreCase(word)
+                || "ESCAPE".equalsIgnoreCase(word) || "NULL".equalsIgnoreCase(word)
+                || "TRUE".equalsIgnoreCase(word) || "FALSE".equalsIgnoreCase(word);
+    }
+
+    private static boolean isCollateClauseAt(List<SqlToken> toks, int i) {
+        int j = i + 1;
+        if (j >= toks.size()) {
+            return false;
+        }
+        SqlToken next = toks.get(j);
+        if (!isIdentifierToken(next)) {
+            return false;
+        }
+        if (next.word && isCollateExpressionKeyword(next.text)) {
+            return false;
+        }
+        return true;
+    }
+
     private static String stripColumnCollate(String item) {
         List<SqlToken> toks = lexSqlTokens(item);
         if (toks.size() < 3) {
@@ -1038,6 +1071,23 @@ public class RestorePgDump extends ManipulationStatement {
                 continue;
             }
             if (depth != 0) {
+                if (t.word && "COLLATE".equalsIgnoreCase(t.text)
+                        && isCollateClauseAt(toks, i)) {
+                    int endTok = i;
+                    int j = i + 1;
+                    if (j < toks.size() && isIdentifierToken(toks.get(j))) {
+                        endTok = j;
+                        j++;
+                        while (j + 1 < toks.size() && toks.get(j).punct == '.'
+                                && isIdentifierToken(toks.get(j + 1))) {
+                            endTok = j + 1;
+                            j += 2;
+                        }
+                    }
+                    logger.warn("PostgreSQL expression COLLATE clause ignored during import: {}",
+                            firstLine(item.trim()));
+                    return item.substring(0, t.start) + item.substring(toks.get(endTok).end);
+                }
                 continue;
             }
             if (t.word && ("DEFAULT".equalsIgnoreCase(t.text) || "CHECK".equalsIgnoreCase(t.text)
@@ -1050,7 +1100,7 @@ public class RestorePgDump extends ManipulationStatement {
                 continue;
             }
             if (t.word && "COLLATE".equalsIgnoreCase(t.text)) {
-                if (constraintSeen) {
+                if (constraintSeen || !isCollateClauseAt(toks, i)) {
                     return item;
                 }
                 int endTok = i;
@@ -2936,34 +2986,34 @@ public class RestorePgDump extends ManipulationStatement {
             }
         }
 
+        private static final int EFFECTIVE_MAX_STATEMENT_CHARS = maxStatementChars();
+
         private static int maxStatementChars() {
             long maxMemory = Runtime.getRuntime().maxMemory();
-            if (maxMemory > 0 && maxMemory < 256L * 1024 * 1024) {
-                long limit = maxMemory / 20;
-                if (limit < 1024 * 1024) {
-                    limit = 1024 * 1024;
-                } else if (limit > MAX_STATEMENT_CHARS) {
-                    limit = MAX_STATEMENT_CHARS;
-                }
-                return (int) limit;
+            if (maxMemory <= 0) {
+                return MAX_STATEMENT_CHARS;
             }
-            return MAX_STATEMENT_CHARS;
+            long limit = maxMemory / 64;
+            if (limit < 1024 * 1024) {
+                limit = 1024 * 1024;
+            } else if (limit > MAX_STATEMENT_CHARS) {
+                limit = MAX_STATEMENT_CHARS;
+            }
+            return (int) limit;
         }
 
         private void append(char c) {
-            int max = maxStatementChars();
-            if (statement.length() >= max) {
+            if (statement.length() >= EFFECTIVE_MAX_STATEMENT_CHARS) {
                 throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, "PostgreSQL dump statement",
-                        "statement exceeds " + max + " characters");
+                        "statement exceeds " + EFFECTIVE_MAX_STATEMENT_CHARS + " characters");
             }
             statement.append(c);
         }
 
         private void append(String s) {
-            int max = maxStatementChars();
-            if (statement.length() + s.length() > max) {
+            if (statement.length() + s.length() > EFFECTIVE_MAX_STATEMENT_CHARS) {
                 throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, "PostgreSQL dump statement",
-                        "statement exceeds " + max + " characters");
+                        "statement exceeds " + EFFECTIVE_MAX_STATEMENT_CHARS + " characters");
             }
             statement.append(s);
         }

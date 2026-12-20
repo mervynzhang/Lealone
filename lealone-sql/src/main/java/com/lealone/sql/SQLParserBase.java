@@ -325,6 +325,15 @@ public class SQLParserBase implements SQLParser {
                 s = parse(sql, false);
             } catch (DbException e) {
                 if (e.getErrorCode() == ErrorCode.SYNTAX_ERROR_1) {
+                    // Drop the failed fast-parse partial AST before allocating
+                    // fresh parse buffers for the detailed error pass.
+                    currentStatement = null;
+                    currentSelect = null;
+                    parameters = null;
+                    indexedParameterList = null;
+                    createView = null;
+                    originalSQL = null;
+                    sqlCommand = null;
                     // now, get the detailed exception
                     s = parse(sql, true);
                 } else {

@@ -296,6 +296,20 @@ public class Copy extends ManipulationStatement {
     // ---------------- file path validation ----------------
 
     private static final int MAX_COPY_ROW_CHARS = 16 * 1024 * 1024;
+
+    private static int maxCopyRowChars() {
+        long maxMemory = Runtime.getRuntime().maxMemory();
+        if (maxMemory <= 0) {
+            return MAX_COPY_ROW_CHARS;
+        }
+        long limit = maxMemory / 64;
+        if (limit < 1024 * 1024) {
+            limit = 1024 * 1024;
+        } else if (limit > MAX_COPY_ROW_CHARS) {
+            limit = MAX_COPY_ROW_CHARS;
+        }
+        return (int) limit;
+    }
     private static final String[] COPY_DIR_PROPERTIES = { "lealone.copy.dir",
             "lealone.copy.base.dir", "lealone.copy.root", "lealone.copy.directory" };
 
@@ -1064,6 +1078,7 @@ public class Copy extends ManipulationStatement {
         StringBuilder sb = new StringBuilder();
         boolean any = false;
         int c;
+        int maxRowChars = maxCopyRowChars();
         while ((c = reader.read()) != -1) {
             any = true;
             if (c == '\n') {
@@ -1075,9 +1090,9 @@ public class Copy extends ManipulationStatement {
                 }
                 break;
             }
-            if (sb.length() >= MAX_COPY_ROW_CHARS) {
+            if (sb.length() >= maxRowChars) {
                 throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, "COPY input row",
-                        "row exceeds " + MAX_COPY_ROW_CHARS + " characters");
+                        "row exceeds " + maxRowChars + " characters");
             }
             sb.append((char) c);
         }
@@ -1249,14 +1264,15 @@ public class Copy extends ManipulationStatement {
             boolean fieldQuoted = false;
             boolean sawAnything = false;
             int rowChars = 0;
+            int maxRowChars = maxCopyRowChars();
             while (true) {
                 int ci = reader.read();
                 if (ci == -1) {
                     break;
                 }
-                if (++rowChars > MAX_COPY_ROW_CHARS) {
+                if (++rowChars > maxRowChars) {
                     throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, "COPY input row",
-                            "row exceeds " + MAX_COPY_ROW_CHARS + " characters");
+                            "row exceeds " + maxRowChars + " characters");
                 }
                 char c = (char) ci;
                 if (inQuotes) {
