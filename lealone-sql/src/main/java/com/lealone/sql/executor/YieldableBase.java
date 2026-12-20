@@ -318,6 +318,7 @@ public abstract class YieldableBase<T> implements Yieldable<T> {
                 start();
                 started = true;
             }
+            session.checkCanceled();
 
             session.getDatabase().checkPowerOff();
             reacquireReleasedLayoutLeases();
@@ -432,8 +433,14 @@ public abstract class YieldableBase<T> implements Yieldable<T> {
             asyncHandler.handle(asyncResult);
             asyncResult = null; // 不需要再回调了
             stop();
+            if (!commandStarted) {
+                session.endYieldableCommandIfMatch(this);
+            }
         } else {
             stop();
+            if (!commandStarted) {
+                session.endYieldableCommandIfMatch(this);
+            }
             throw e;
         }
     }

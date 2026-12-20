@@ -50,6 +50,7 @@ public class CompareLike extends Condition {
     private Pattern patternRegexp;
 
     private boolean ignoreCase;
+    private boolean ilike;
     private boolean fastCompare;
     private boolean invalidPattern;
 
@@ -66,6 +67,11 @@ public class CompareLike extends Condition {
         this.left = left;
         this.right = right;
         this.escape = escape;
+    }
+
+    public void setIgnoreCase(boolean ignoreCase) {
+        this.ignoreCase = ignoreCase;
+        this.ilike = ignoreCase;
     }
 
     public Expression getLeft() {
@@ -93,7 +99,7 @@ public class CompareLike extends Condition {
             right.getSQL(sql);
         } else {
             left.getSQL(sql);
-            sql.append(" LIKE ");
+            sql.append(ilike ? " ILIKE " : " LIKE ");
             right.getSQL(sql);
             if (escape != null) {
                 sql.append(" ESCAPE ");
@@ -107,7 +113,7 @@ public class CompareLike extends Condition {
     public Expression optimize(ServerSession session) {
         left = left.optimize(session);
         right = right.optimize(session);
-        if (left.getType() == Value.STRING_IGNORECASE) {
+        if (ilike || left.getType() == Value.STRING_IGNORECASE) {
             ignoreCase = true;
         }
         if (left.isValueSet()) {
@@ -138,11 +144,7 @@ public class CompareLike extends Condition {
             if (invalidPattern) {
                 return ValueExpression.getNull();
             }
-            if ("%".equals(p)) {
-                // optimization for X LIKE '%': convert to X IS NOT NULL
-                return new Comparison(session, Comparison.IS_NOT_NULL, left, null).optimize(session);
-            }
-            if (isFullMatch()) {
+            if (isFullMatch() && (!ignoreCase || left.getType() == Value.STRING_IGNORECASE)) {
                 // optimization for X LIKE 'Hello': convert to X = 'Hello'
                 Value value = ValueString.get(patternString);
                 Expression expr = ValueExpression.get(value);
@@ -173,7 +175,7 @@ public class CompareLike extends Condition {
 
     @Override
     public void createIndexConditions(ServerSession session, TableFilter filter) {
-        if (regexp) {
+        if (regexp || ignoreCase) {
             return;
         }
         if (!(left instanceof ExpressionColumn)) {

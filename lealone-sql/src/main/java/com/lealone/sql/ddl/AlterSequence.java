@@ -35,6 +35,9 @@ public class AlterSequence extends SchemaStatement {
     private Expression maxValue;
     private Expression cacheSize;
     private Boolean transactional;
+    private boolean setvalSet;
+    private long setvalValue;
+    private boolean setvalCalled;
 
     public AlterSequence(ServerSession session, Schema schema) {
         super(session, schema);
@@ -83,6 +86,12 @@ public class AlterSequence extends SchemaStatement {
 
     public void setTransactional(boolean transactional) {
         this.transactional = transactional;
+    }
+
+    public void setSetval(long value, boolean called) {
+        this.setvalSet = true;
+        this.setvalValue = value;
+        this.setvalCalled = called;
     }
 
     @Override
@@ -139,6 +148,9 @@ public class AlterSequence extends SchemaStatement {
             Long max = getLong(maxValue);
             Long inc = getLong(increment);
             target.modify(startValue, min, max, inc);
+        }
+        if (setvalSet) {
+            target.applySetval(setvalValue, setvalCalled);
         }
     }
 

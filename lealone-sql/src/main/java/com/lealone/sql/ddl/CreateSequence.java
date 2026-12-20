@@ -34,6 +34,10 @@ public class CreateSequence extends SchemaStatement {
     private Expression cacheSize;
     private boolean belongsToTable;
     private boolean transactional;
+    public static final int TYPE_BIGINT = 0;
+    public static final int TYPE_INTEGER = 1;
+    public static final int TYPE_SMALLINT = 2;
+    private int dataType = TYPE_BIGINT;
 
     public CreateSequence(ServerSession session, Schema schema) {
         super(session, schema);
@@ -84,6 +88,10 @@ public class CreateSequence extends SchemaStatement {
         this.transactional = transactional;
     }
 
+    public void setDataType(int dataType) {
+        this.dataType = dataType;
+    }
+
     @Override
     public int update() {
         DbObjectLock lock = schema.tryExclusiveLock(DbObjectType.SEQUENCE, session);
@@ -102,11 +110,48 @@ public class CreateSequence extends SchemaStatement {
         Long cache = getLong(cacheSize);
         Long min = getLong(minValue);
         Long max = getLong(maxValue);
+        if (dataType != TYPE_BIGINT) {
+            long incrementBy = inc != null ? inc.longValue() : 1L;
+            if (min == null) {
+                min = Long.valueOf(defaultMinValue(dataType, incrementBy));
+            }
+            if (max == null) {
+                max = Long.valueOf(defaultMaxValue(dataType, incrementBy));
+            }
+        }
         Sequence sequence = new Sequence(schema, id, sequenceName, startValue, inc, cache, min, max,
                 cycle, belongsToTable);
         sequence.setTransactional(transactional);
         schema.add(session, sequence, lock);
         return 0;
+    }
+
+    private static long defaultMinValue(int dataType, long increment) {
+        if (increment >= 0) {
+            return 1L;
+        }
+        switch (dataType) {
+        case TYPE_SMALLINT:
+            return Short.MIN_VALUE;
+        case TYPE_INTEGER:
+            return Integer.MIN_VALUE;
+        default:
+            return Long.MIN_VALUE;
+        }
+    }
+
+    private static long defaultMaxValue(int dataType, long increment) {
+        if (increment < 0) {
+            return -1L;
+        }
+        switch (dataType) {
+        case TYPE_SMALLINT:
+            return Short.MAX_VALUE;
+        case TYPE_INTEGER:
+            return Integer.MAX_VALUE;
+        default:
+            return Long.MAX_VALUE;
+        }
     }
 
     private Long getLong(Expression expr) {

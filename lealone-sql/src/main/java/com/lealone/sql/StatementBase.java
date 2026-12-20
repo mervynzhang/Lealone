@@ -409,6 +409,7 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
 
     @Override
     public void cancel() {
+        session.cancel();
     }
 
     /**
@@ -590,6 +591,7 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
     protected <K> K syncExecute(YieldableBase<K> yieldable) {
         yieldable.disableYield();
         while (!yieldable.isStopped()) {
+            checkCanceled(yieldable);
             yieldable.run();
             if (yieldable.isStopped()) {
                 break;
@@ -605,6 +607,7 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
                 // page operation 回调，同样不能直接反复 run 造成空转。
                 int spinCount = 0;
                 while (!yieldable.isStopped()) {
+                    checkCanceled(yieldable);
                     status = session.getStatus();
                     boolean stillWaiting = status == SessionStatus.WAITING
                             || status == SessionStatus.STATEMENT_RUNNING
@@ -632,6 +635,19 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
             }
         }
         return yieldable.getResult();
+    }
+
+    private <K> void checkCanceled(YieldableBase<K> yieldable) {
+        if (!yieldable.isCommandStarted()) {
+            return;
+        }
+        try {
+            session.checkCanceled();
+        } catch (DbException e) {
+            // Route cancellation through the yieldable so its command
+            // savepoints/executingStatements are cleaned up before throwing.
+            yieldable.handleException(e);
+        }
     }
 
     private void executeNextStatementExcludingCurrentSession() {

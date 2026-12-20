@@ -144,6 +144,7 @@ import com.lealone.sql.dml.Insert;
 import com.lealone.sql.dml.Merge;
 import com.lealone.sql.dml.NoOperation;
 import com.lealone.sql.dml.Restore;
+import com.lealone.sql.dml.RestorePgDump;
 import com.lealone.sql.dml.RunScript;
 import com.lealone.sql.dml.SetDatabase;
 import com.lealone.sql.dml.SetSession;
@@ -324,6 +325,15 @@ public class SQLParserBase implements SQLParser {
                 s = parse(sql, false);
             } catch (DbException e) {
                 if (e.getErrorCode() == ErrorCode.SYNTAX_ERROR_1) {
+                    // Drop the failed fast-parse partial AST before allocating
+                    // fresh parse buffers for the detailed error pass.
+                    currentStatement = null;
+                    currentSelect = null;
+                    parameters = null;
+                    indexedParameterList = null;
+                    createView = null;
+                    originalSQL = null;
+                    sqlCommand = null;
                     // now, get the detailed exception
                     s = parse(sql, true);
                 } else {
@@ -634,12 +644,20 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected StatementBase parseRestore() {
-        Restore command = new Restore(session);
-        read("FROM");
-        command.setFileName(readString());
-        read("TO");
-        command.setTargetDir(readString());
-        return command;
+        if (readIf("FROM")) {
+            if (readIf("POSTGRESQL")) {
+                read("DUMP");
+                RestorePgDump command = new RestorePgDump(session);
+                command.setFileName(readString());
+                return command;
+            }
+            Restore command = new Restore(session);
+            command.setFileName(readString());
+            read("TO");
+            command.setTargetDir(readString());
+            return command;
+        }
+        throw getSyntaxError();
     }
 
     protected StatementBase parseAnalyze() {
@@ -1309,6 +1327,15 @@ public class SQLParserBase implements SQLParser {
             command.setColumns(columns);
         }
         readIf("DIRECT"); // 兼容H2
+        if (readIf("OVERRIDING")) {
+            // PostgreSQL identity columns: INSERT ... OVERRIDING SYSTEM/USER VALUE
+            if (readIf("SYSTEM")) {
+                read("VALUE");
+            } else {
+                read("USER");
+                read("VALUE");
+            }
+        }
         if (readIf("DEFAULT")) {
             read("VALUES");
             Expression[] expr = {};
@@ -2344,9 +2371,44 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected void setSQL(StatementBase command, String start, int startIndex) {
-        String sql = originalSQL.substring(startIndex, lastParseIndex).trim();
-        if (start != null) {
-            sql = start + " " + sql;
+        int end = lastParseIndex;
+        while (end > startIndex && Character.isWhitespace(originalSQL.charAt(end - 1))) {
+            end--;
+        }
+        String sql;
+        boolean wholeStatement = startIndex == 0 && end >= originalSQL.length() - 1
+                && !originalSQL.isEmpty() && !Character.isWhitespace(originalSQL.charAt(0))
+                && originalSQL.charAt(originalSQL.length() - 1) != ';'
+                && !Character.isWhitespace(originalSQL.charAt(originalSQL.length() - 1));
+        if (start == null && wholeStatement) {
+            sql = originalSQL;
+        } else if (start != null && wholeStatement
+                && originalSQL.regionMatches(true, 0, start, 0, start.length())
+                && start.length() < originalSQL.length()
+                && Character.isWhitespace(originalSQL.charAt(start.length()))) {
+            sql = originalSQL;
+        } else if (start != null && end >= originalSQL.length() - 1
+                && !originalSQL.isEmpty() && !Character.isWhitespace(originalSQL.charAt(0))
+                && originalSQL.charAt(originalSQL.length() - 1) != ';'
+                && !Character.isWhitespace(originalSQL.charAt(originalSQL.length() - 1))
+                && startIndex > 0 && start.length() <= startIndex
+                && originalSQL.regionMatches(true, 0, start, 0, start.length())
+                && start.length() < originalSQL.length()
+                && Character.isWhitespace(originalSQL.charAt(start.length()))) {
+            int p = start.length();
+            while (p < startIndex && Character.isWhitespace(originalSQL.charAt(p))) {
+                p++;
+            }
+            sql = p == startIndex ? originalSQL
+                    : originalSQL.substring(startIndex, end).trim();
+            if (sql != originalSQL && start != null) {
+                sql = start + " " + sql;
+            }
+        } else {
+            sql = originalSQL.substring(startIndex, end).trim();
+            if (start != null) {
+                sql = start + " " + sql;
+            }
         }
         command.setSQL(sql);
     }
@@ -2402,6 +2464,16 @@ public class SQLParserBase implements SQLParser {
                 }
                 recompileAlways = true;
                 r = new CompareLike(database, r, b, esc, false);
+            } else if (readIf("ILIKE")) {
+                Expression b = readConcat();
+                Expression esc = null;
+                if (readIf("ESCAPE")) {
+                    esc = readConcat();
+                }
+                recompileAlways = true;
+                CompareLike like = new CompareLike(database, r, b, esc, false);
+                like.setIgnoreCase(true);
+                r = like;
             } else if (readIf("REGEXP")) {
                 Expression b = readConcat();
                 r = new CompareLike(database, r, b, null, true);
@@ -5074,6 +5146,15 @@ public class SQLParserBase implements SQLParser {
             readPositiveInt();
             read(")");
         }
+        if (dataType.type == Value.TIME || dataType.type == Value.TIMESTAMP) {
+            if (readIf("WITH")) {
+                read("TIME");
+                read("ZONE");
+            } else if (readIf("WITHOUT")) {
+                read("TIME");
+                read("ZONE");
+            }
+        }
         if (readIf("FOR")) {
             read("BIT");
             read("DATA");
@@ -5220,10 +5301,24 @@ public class SQLParserBase implements SQLParser {
             command.setUnique(unique);
             command.setIndexName(indexName);
             command.setComment(readCommentIf());
+            boolean usingBeforeColumns = false;
+            if (readIf("USING")) {
+                usingBeforeColumns = true;
+                if (hash) {
+                    throw getSyntaxError();
+                }
+                if (readIf("BTREE")) {
+                    // default
+                } else if (readIf("HASH")) {
+                    hash = true;
+                } else {
+                    throw getSyntaxError();
+                }
+            }
             read("(");
             command.setIndexColumns(parseIndexColumnList());
 
-            if (readIf("USING")) {
+            if (!usingBeforeColumns && readIf("USING")) {
                 if (hash) {
                     throw getSyntaxError();
                 }
@@ -5702,7 +5797,18 @@ public class SQLParserBase implements SQLParser {
         command.setIfNotExists(ifNotExists);
         command.setSequenceName(sequenceName);
         while (true) {
-            if (readIf("START")) {
+            if (readIf("AS")) {
+                // PostgreSQL sequence data type; bounds are applied unless explicitly given.
+                if (readIf("BIGINT") || readIf("INT8")) {
+                    command.setDataType(CreateSequence.TYPE_BIGINT);
+                } else if (readIf("INTEGER") || readIf("INT") || readIf("INT4")) {
+                    command.setDataType(CreateSequence.TYPE_INTEGER);
+                } else if (readIf("SMALLINT") || readIf("INT2")) {
+                    command.setDataType(CreateSequence.TYPE_SMALLINT);
+                } else {
+                    throw getSyntaxError();
+                }
+            } else if (readIf("START")) {
                 readIf("WITH");
                 command.setStartWith(readExpression());
             } else if (readIf("INCREMENT")) {
@@ -6717,6 +6823,7 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected StatementBase parseAlterTable() {
+        readIf("ONLY"); // PostgreSQL ALTER TABLE ONLY compatibility
         Table table = readDdlTableOrView();
         if (readIf("ADD")) {
             StatementBase command = parseAlterTableAddConstraintIf(table.getName(), table.getSchema());
