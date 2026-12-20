@@ -41,16 +41,9 @@ class SessionPacketHandlers extends PacketHandlers {
             if (running instanceof PreparedSQLStatement
                     && ((PreparedSQLStatement) running).getId() == packet.statementId) {
                 // Running statement: keep caches/objects intact and cancel only
-                // the matching running command.
+                // the matching running command. Idle/unknown statements are a
+                // no-op (closing cached prepared statements breaks reuse).
                 session.cancelStatement(packet.statementId);
-                return null;
-            }
-            PreparedSQLStatement command = (PreparedSQLStatement) session.removeCache(packet.statementId,
-                    true);
-            if (command != null) {
-                // Idle cached statement: closing it must not arm the
-                // session-level cancel flag for a future statement.
-                command.close();
             }
             return null;
         }

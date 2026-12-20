@@ -2792,7 +2792,17 @@ public class ServerSession extends SessionBase implements InternalSession {
         // session处于以下状态时不会被当成候选的对象
         switch (sessionStatus) {
         case WAITING:
-            if (checkTimeout) {
+            if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt) {
+                DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
+                if (timeoutListener != null)
+                    timeoutListener.onTimeout(yieldableCommand, e);
+                if (sharedTransactionParent != null) {
+                    retryForLockTimeout();
+                } else {
+                    cancelAt = 0;
+                    rollback(true);
+                }
+            } else if (checkTimeout) {
                 DbException e = buildLockTimeoutError();
                 if (e != null) {
                     if (timeoutListener != null)
