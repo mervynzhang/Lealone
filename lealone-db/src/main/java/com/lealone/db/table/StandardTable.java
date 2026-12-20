@@ -536,13 +536,20 @@ public class StandardTable extends Table {
             if (index.needRebuild()) {
                 if (getRowCountApproximation() > 0) {
                     boolean synchronousBuild = false;
-                    if (session != null && !session.isAutoCommit()
-                            && index instanceof StandardSecondaryIndex) {
+                    if (session != null && !session.isAutoCommit()) {
                         try {
                             Transaction tx = session.peekTransaction();
                             synchronousBuild = tx != null && !tx.isClosed();
                         } catch (RuntimeException ignore) {
                         }
+                    }
+                    if (synchronousBuild && index instanceof HashIndex
+                            && hasAnyActiveWriteTransaction(null)) {
+                        // Hash index build uses a separate system session and
+                        // cannot see this transaction's uncommitted rows; reject
+                        // explicitly instead of publishing an empty index.
+                        throw DbException.getUnsupportedException(
+                                "CREATE HASH INDEX on non-empty table inside explicit transaction");
                     }
                     new IndexRebuilder(session, this, index, synchronousBuild).rebuild();
                 } else if (index instanceof StandardSecondaryIndex) {
@@ -594,6 +601,7 @@ public class StandardTable extends Table {
             }
         } catch (Throwable ignore) {
         }
+        clearReconcileError(index);
         if (objectId > 0 && database != null) {
             try {
                 database.clearObjectId(objectId, index, objectIdToken);
@@ -1468,14 +1476,10 @@ public class StandardTable extends Table {
 
     @Override
     public void markPendingStandardIndexReconcileFailure(Index index, RuntimeException error) {
-        if (index == null || error == null || index.isClosed() || index.isInvalid()
-                || !indexes.contains(index)) {
+        if (index == null || error == null || index.isClosed() || index.isInvalid()) {
             return;
         }
         synchronized (pendingIndexReconcileLock) {
-            if (!indexes.contains(index)) {
-                return;
-            }
             reconcileErrors.put(index, error);
             pendingIndexReconcile.remove(index);
         }

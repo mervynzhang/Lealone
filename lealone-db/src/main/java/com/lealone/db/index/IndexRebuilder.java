@@ -7,6 +7,7 @@ package com.lealone.db.index;
 
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.trace.TraceModuleType;
@@ -26,6 +27,18 @@ import com.lealone.db.table.Table;
 import com.lealone.transaction.Transaction;
 
 public class IndexRebuilder implements Runnable {
+
+    private static final ThreadLocal<Consumer<Index>> BUILD_OBSERVER = new ThreadLocal<>();
+
+    public static Consumer<Index> setBuildObserver(Consumer<Index> observer) {
+        Consumer<Index> old = BUILD_OBSERVER.get();
+        if (observer == null) {
+            BUILD_OBSERVER.remove();
+        } else {
+            BUILD_OBSERVER.set(observer);
+        }
+        return old;
+    }
 
     private final ServerSession session;
     private final Table table;
@@ -77,6 +90,10 @@ public class IndexRebuilder implements Runnable {
 
     public void rebuild() {
         index.setBuilding(true);
+        Consumer<Index> observer = BUILD_OBSERVER.get();
+        if (observer != null) {
+            observer.accept(index);
+        }
         try {
             if (index instanceof StandardSecondaryIndex && (table.getSchema() == null
                     || !"INFORMATION_SCHEMA".equals(table.getSchema().getName()))) {
@@ -355,7 +372,7 @@ public class IndexRebuilder implements Runnable {
                     if ((++tailCount & 127) == 0) {
                         database.setProgress(DatabaseEventListener.STATE_CREATE_INDEX, n,
                                 MathUtils.convertLongToInt(tailCount), rowCount);
-                        if (session.getScheduler().yieldIfNeeded(null))
+                        if (!synchronous && session.getScheduler().yieldIfNeeded(null))
                             return;
                     }
                 }
@@ -447,6 +464,18 @@ public class IndexRebuilder implements Runnable {
     }
 
     private boolean handleFailure(Throwable e) {
+        if (synchronous) {
+            // Explicit-transaction synchronous builds cannot hand failures to
+            // the pending-reconcile channel (the index is not published yet).
+            // Propagate so CREATE INDEX/ADD CONSTRAINT fails and rolls back.
+            index.setBuilding(false);
+            index.setLastIndexedRowKey(null);
+            failure = e;
+            if (e instanceof DbException) {
+                throw (DbException) e;
+            }
+            throw DbException.convert(e);
+        }
         if (table.isPendingStandardIndexReconcileError(e)) {
             // Another pending index's reconcile error surfaced through
             // getScanIndex(); do not blame/delete this builder's own index.
