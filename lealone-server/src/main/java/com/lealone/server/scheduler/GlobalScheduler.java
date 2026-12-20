@@ -240,7 +240,15 @@ public class GlobalScheduler extends InternalSchedulerBase {
 
     @Override
     public <T> AsyncResult<T> await(AsyncCallback<T> ac, long timeoutMillis) {
-        return executeNextStatement(ac, timeoutMillis);
+        // While a command synchronously awaits a nested query/result on the
+        // scheduler thread, never re-enter its own suspended YieldableCommand.
+        Session excluded = getCurrentSession();
+        addExcludedSession(excluded);
+        try {
+            return executeNextStatement(ac, timeoutMillis);
+        } finally {
+            removeExcludedSession(excluded);
+        }
     }
 
     private static long deadlineNanos(long timeoutMillis) {
@@ -341,8 +349,10 @@ public class GlobalScheduler extends InternalSchedulerBase {
                     }
                 }
             }
+            Session oldSession = getCurrentSession();
+            Session oldThreadSession = SchedulerThread.pushCurrentSession(c.getSession());
             try {
-                currentSession = c.getSession();
+                setCurrentSession(c.getSession());
                 c.run();
 
                 if (ac != null) {
@@ -360,6 +370,9 @@ public class GlobalScheduler extends InternalSchedulerBase {
                     si = si.next;
                 }
                 handleException("Failed to execute statement: " + c, t);
+            } finally {
+                SchedulerThread.restoreCurrentSession(oldThreadSession);
+                setCurrentSession(oldSession);
             }
         }
     }
