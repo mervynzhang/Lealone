@@ -402,18 +402,17 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                     break;
                 }
             }
-            if (lastKey != null) {
-                Row f = table.getTemplateRow();
-                f.setKey(lastKey.longValue() + 1);
-                Index scan = table.getScanIndex(session);
-                Cursor cursor = scan.find(session, f, null);
-                return new SsiBuildingCursor(session, tmCursor, last, cursor);
-            } else if (map.getRawSize() == 0) {
-                // 索引正准备异步创建，但是还没有任何数据时，直接走ScanIndex
+            if (lastKey == null) {
+                // 索引准备异步创建但尚未索引任何基表行；此时 map 里可能已有
+                // 并发 DML 写入的新行，但所有旧行仍在主表中，必须回退完整主表扫描，
+                // 不能只按 map 做 SsiRegularCursor（否则旧行会全部漏掉）。
                 return table.getScanIndex(session).find(session, null, null);
-            } else {
-                return new SsiRegularCursor(session, tmCursor, last);
             }
+            Row f = table.getTemplateRow();
+            f.setKey(lastKey.longValue() + 1);
+            Index scan = table.getScanIndex(session);
+            Cursor cursor = scan.find(session, f, null);
+            return new SsiBuildingCursor(session, tmCursor, last, cursor);
         } else {
             return new SsiRegularCursor(session, map.cursor(min), last);
         }

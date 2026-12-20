@@ -1677,6 +1677,10 @@ public class Database extends DbObjectBase implements DataHandler {
     }
 
     public boolean isObjectGoneForCommit(DbObject obj) {
+        return isObjectGoneForCommit(obj, null);
+    }
+
+    private boolean isObjectGoneForCommit(DbObject obj, ServerSession session) {
         if (obj == null || obj.isInvalid()) {
             return true;
         }
@@ -1689,7 +1693,7 @@ public class Database extends DbObjectBase implements DataHandler {
                 if (s == null || s.getDatabase() == null) {
                     return true;
                 }
-                if (s.isGoneForCommit()) {
+                if (s.isGoneForCommit(session)) {
                     return true;
                 }
                 return !s.isCommittedObject(obj);
@@ -1717,7 +1721,7 @@ public class Database extends DbObjectBase implements DataHandler {
         try {
             if (obj instanceof SchemaObject) {
                 Schema s = ((SchemaObject) obj).getSchema();
-                if (s == null || s.getDatabase() == null || s.isGoneForCommit()
+                if (s == null || s.getDatabase() == null || s.isGoneForCommit(session)
                         || s.isDroppingByOther(session)) {
                     return false;
                 }
@@ -1829,7 +1833,7 @@ public class Database extends DbObjectBase implements DataHandler {
         }
         if (obj instanceof SchemaObject) {
             Schema s = ((SchemaObject) obj).getSchema();
-            if (s == null || s.getDatabase() == null || s.isGoneForCommit()
+            if (s == null || s.getDatabase() == null || s.isGoneForCommit(session)
                     || (session != null && s.isDroppingByOther(session))) {
                 throw objectGoneException(session, obj);
             }
@@ -1855,7 +1859,7 @@ public class Database extends DbObjectBase implements DataHandler {
         if (obj instanceof SchemaObject) {
             Schema s = ((SchemaObject) obj).getSchema();
             String schemaName = s == null || s.getName() == null ? "" : s.getName();
-            if (s == null || s.getDatabase() == null || s.isGoneForCommit()) {
+            if (s == null || s.getDatabase() == null || s.isGoneForCommit(session)) {
                 return DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1, schemaName);
             }
         }
@@ -2164,7 +2168,7 @@ public class Database extends DbObjectBase implements DataHandler {
                     return;
                 }
                 if (isHandlerCommitted(session, snapshotOwner, ar)) {
-                    if (isAddedObjectGoneForCommit(obj)) {
+                    if (isAddedObjectGoneForCommit(obj, session)) {
                         cleanupGoneAddedObject(dbObjects, obj, objId, objType, objSql,
                                 snapshotVersion, snapshotOwner);
                         return;
@@ -2172,7 +2176,7 @@ public class Database extends DbObjectBase implements DataHandler {
                     if (!dbObjects.commitWithResult(snapshotVersion, snapshotOwner)) {
                         dbObjects.addDeferredActions(snapshotVersion, snapshotOwner, null,
                                 () -> clearObjectId(objId, obj, objToken));
-                    } else if (isAddedObjectGoneForCommit(obj)) {
+                    } else if (isAddedObjectGoneForCommit(obj, session)) {
                         cleanupGoneAddedObjectCommitted(dbObjects, obj, objName, objId, objType,
                                 objSql);
                     }
@@ -2195,14 +2199,14 @@ public class Database extends DbObjectBase implements DataHandler {
         return tdo != null && tdo.containsCommittedIdentity(obj);
     }
 
-    private boolean isAddedObjectGoneForCommit(DbObject obj) {
+    private boolean isAddedObjectGoneForCommit(DbObject obj, ServerSession session) {
         if (obj == null || obj.isInvalid()) {
             return true;
         }
         if (obj instanceof Right) {
             Right right = (Right) obj;
             DbObject granted = right.getGrantedObject();
-            if (granted != null && isObjectGoneForCommit(granted)) {
+            if (granted != null && isObjectGoneForCommit(granted, session)) {
                 return true;
             }
             Role grantedRole = right.getGrantedRole();
@@ -2221,7 +2225,7 @@ public class Database extends DbObjectBase implements DataHandler {
             if (target == null) {
                 return false;
             }
-            if (isObjectGoneForCommit(target)) {
+            if (isObjectGoneForCommit(target, session)) {
                 return true;
             }
             try {

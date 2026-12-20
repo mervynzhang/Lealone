@@ -648,7 +648,7 @@ public class Schema extends DbObjectBase {
                     return;
                 }
                 if (Database.isHandlerCommitted(session, snapshotOwner, ar)) {
-                    if (isGoneForCommit()) {
+                    if (isGoneForCommit(session)) {
                         // DROP SCHEMA(并发事务)已删除本schema：不能再把对象发布到
                         // schema map；清理资源/storage/LOB并按归属校验删除孤儿meta，
                         // 孤儿行未删除前id保持reserved。
@@ -656,7 +656,7 @@ public class Schema extends DbObjectBase {
                                 snapshotVersion, snapshotOwner, db);
                         freeUniqueName(objName);
                     } else if (dbObjects.commitWithResult(snapshotVersion, snapshotOwner)) {
-                        if (isGoneForCommit()) {
+                        if (isGoneForCommit(session)) {
                             // DROP SCHEMA may commit between the pre-check and commitWithResult.
                             if (objName != null) {
                                 dbObjects.remove(objName);
@@ -686,24 +686,47 @@ public class Schema extends DbObjectBase {
     }
 
     public boolean isGoneForCommit() {
+        return isGoneForCommit(null);
+    }
+
+    public boolean isGoneForCommit(ServerSession session) {
         if (database == null || getName() == null) {
             return true;
         }
         Transaction dropTx = dropTransaction;
         try {
-            if (database.findSchema(null, getName()) != this) {
+            Schema committed = database.findSchema(null, getName());
+            if (committed == this) {
+                // schema仍在committed map中(包括DROP尚未提交/已回滚)：允许正常提交。
+                // 仅在drop事务已经结束时清掉遗留标记。
+                if (dropTx != null && dropTx.isClosed() && dropTransaction == dropTx) {
+                    dropTransaction = null;
+                }
+                return false;
+            }
+            if (committed != null) {
                 // 已提交的删除/重命名：schema不再映射到当前对象。
                 return true;
+            }
+            if (session != null) {
+                // 当前事务新建但尚未发布的 schema 在 committed map 中还不存在；
+                // 只要本事务的 DDL 视图仍能解析到它且没有其他事务正在 DROP，
+                // 它就是合法的新 schema，不能按“已删除”处理。
+                try {
+                    if (!isDroppingByOther(session)
+                            && database.findSchemaForDdl(session, getName()) == this) {
+                        if (dropTx != null && dropTx.isClosed() && dropTransaction == dropTx) {
+                            dropTransaction = null;
+                        }
+                        return false;
+                    }
+                } catch (RuntimeException ignore) {
+                }
             }
         } catch (RuntimeException e) {
             return true;
         }
-        // schema仍在committed map中(包括DROP尚未提交/已回滚)：允许正常提交。
-        // 仅在drop事务已经结束时清掉遗留标记。
-        if (dropTx != null && dropTx.isClosed() && dropTransaction == dropTx) {
-            dropTransaction = null;
-        }
-        return false;
+        return true;
     }
 
     private static String safeCreateSQL(DbObject obj) {
@@ -835,7 +858,7 @@ public class Schema extends DbObjectBase {
                     return;
                 }
                 if (Database.isHandlerCommitted(session, snapshotOwner, ar)) {
-                    if (isGoneForCommit()) {
+                    if (isGoneForCommit(session)) {
                         rollbackDbObjects(dbObjects, snapshotVersion, snapshotOwner, db);
                         if (!obj.isInvalid() && obj.getName() != null) {
                             dbObjects.remove(obj.getName());
@@ -844,7 +867,7 @@ public class Schema extends DbObjectBase {
                         scheduleLateObjectCleanup(obj, dbObjects, db);
                         db.getNextModificationMetaId();
                     } else if (dbObjects.commitWithResult(snapshotVersion, snapshotOwner)) {
-                        if (isGoneForCommit()) {
+                        if (isGoneForCommit(session)) {
                             if (!obj.isInvalid()) {
                                 dbObjects.remove(obj.getName());
                             }
@@ -860,7 +883,7 @@ public class Schema extends DbObjectBase {
                     }
                 } else {
                     rollbackDbObjects(dbObjects, snapshotVersion, snapshotOwner, db);
-                    if (isGoneForCommit()) {
+                    if (isGoneForCommit(session)) {
                         scheduleOrphanMetaRows(db, metaRows);
                         scheduleLateObjectCleanup(obj, dbObjects, db);
                         db.getNextModificationMetaId();
@@ -1196,7 +1219,7 @@ public class Schema extends DbObjectBase {
             return;
         }
         if (database == null || getName() == null || isDroppingByOther(session)
-                || isGoneForCommit()) {
+                || isGoneForCommit(session)) {
             String schemaName = getName();
             throw DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1,
                     schemaName == null ? "" : schemaName);
@@ -1252,7 +1275,7 @@ public class Schema extends DbObjectBase {
             }
             if (Database.isHandlerCommitted(session, handlerOwner != null ? handlerOwner : snapshotOwner,
                     ar)) {
-                if (isGoneForCommit()) {
+                if (isGoneForCommit(session)) {
                     if (!obj.isInvalid()) {
                         obj.rename(oldName);
                     }
@@ -1261,7 +1284,7 @@ public class Schema extends DbObjectBase {
                     freeUniqueName(oldName);
                     freeUniqueName(newName);
                 } else if (dbObjects.commitWithResult(snapshotVersion, snapshotOwner)) {
-                    if (isGoneForCommit()) {
+                    if (isGoneForCommit(session)) {
                         if (!obj.isInvalid()) {
                             obj.rename(oldName);
                         }
