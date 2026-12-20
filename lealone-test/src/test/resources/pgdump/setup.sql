@@ -23,19 +23,30 @@ ALTER TABLE app.types_test ALTER COLUMN seq_id SET DEFAULT nextval('app.custom_s
 ALTER TABLE app.types_test ADD CONSTRAINT types_test_name_check CHECK (name <> '');
 ALTER TABLE app.types_test ADD CONSTRAINT types_test_amount_ck CHECK (amount IS NULL OR amount >= 0);
 CREATE INDEX types_test_name_idx ON app.types_test USING btree (name);
-CREATE UNIQUE INDEX types_test_uid_idx ON app.types_test (uid) WHERE uid IS NOT NULL;
+CREATE UNIQUE INDEX types_test_uid_idx ON app.types_test USING btree (uid);
+CREATE INDEX types_test_partial_idx ON app.types_test (name) WHERE (name <> '');
+CREATE INDEX types_test_expr_idx ON app.types_test (lower((name)::text));
+CREATE INDEX types_test_meta_jsonb_idx ON app.types_test USING gin (meta_jsonb);
+CREATE INDEX types_test_include_idx ON app.types_test (name) INCLUDE (amount);
+CREATE INDEX types_test_note_idx ON app.types_test (note);
 CREATE TABLE app.child (
     id integer PRIMARY KEY,
     parent_id bigint REFERENCES app.types_test(id) ON DELETE CASCADE,
     code varchar(20) UNIQUE,
     val numeric(8,3)
 );
+ALTER TABLE app.child ADD CONSTRAINT child_val_uq UNIQUE (val) DEFERRABLE INITIALLY DEFERRED;
 CREATE TABLE app.nulls (id integer PRIMARY KEY, a integer, b text, c numeric(10,2), d bytea, e jsonb, f timestamp without time zone);
 CREATE TABLE public.pub_items (
     id serial PRIMARY KEY,
     label text NOT NULL,
     created timestamp without time zone DEFAULT timestamp '2024-01-01 00:00:00'
 );
+CREATE TABLE app.text_pk (id text PRIMARY KEY, v integer);
+CREATE TABLE app.identity_always (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label text NOT NULL);
+CREATE TABLE app.bytea_default (id integer PRIMARY KEY, b bytea DEFAULT '\x00'::bytea);
+ALTER TABLE app.types_test ALTER COLUMN name SET STATISTICS 100;
+ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO postgres;
 INSERT INTO app.types_test(seq_id,name,note,amount,ratio,active,payload,meta,meta_jsonb,created_at,updated_at,d,t,uid,"MixedCase") VALUES
  (NULL, 'alpha', NULL, 12.34, 1.5, true, '\x00ff10', '{"a":1}', '{"b":[1,2]}', timestamp '2024-02-03 04:05:06', timestamptz '2024-02-03 04:05:06+08', date '2024-02-03', time '01:02:03', '00000000-0000-0000-0000-000000000001', 'Mixed Value'),
  (NULL, 'beta', E'line1\nline2\ttab\\slash', NULL, -2.25, false, '\xdeadbeef', '{"x":"y"}', 'null', NULL, NULL, NULL, NULL, NULL, NULL),
@@ -43,6 +54,9 @@ INSERT INTO app.types_test(seq_id,name,note,amount,ratio,active,payload,meta,met
 INSERT INTO app.child VALUES (1, 1, 'c1', 1.234), (2, 2, 'c2', NULL);
 INSERT INTO app.nulls VALUES (1,NULL,NULL,NULL,NULL,NULL,NULL),(2,5,'text',10.50,'\x01','{"k":true}', timestamp '2020-01-01 00:00:00');
 INSERT INTO public.pub_items(label) VALUES ('p1'), ('p2');
+INSERT INTO app.text_pk VALUES ('k1', 1), ('k2', 2);
+INSERT INTO app.identity_always(label) VALUES ('ia1'), ('ia2');
+INSERT INTO app.bytea_default(id) VALUES (1), (2);
 COMMENT ON SCHEMA app IS 'application schema';
 COMMENT ON TABLE app.types_test IS 'type coverage table';
 COMMENT ON COLUMN app.types_test.name IS 'display name';

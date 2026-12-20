@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict vkXfQNxXZfdYCFU3pvzOBt52j5pYbeH5KszYlNXBGTxHmE1QuFNHVo2xgczSmZf
+\restrict tBLhtynC7QBEp3rdAT8oeeLA3IukRHrTxnyy188plo5JWGrnQemAy5fE2ywpJu4
 
 -- Dumped from database version 16.15 (Debian 16.15-1.pgdg13+2)
 -- Dumped by pg_dump version 16.15 (Debian 16.15-1.pgdg13+2)
@@ -37,6 +37,18 @@ COMMENT ON SCHEMA app IS 'application schema';
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
+
+--
+-- Name: bytea_default; Type: TABLE; Schema: app; Owner: postgres
+--
+
+CREATE TABLE app.bytea_default (
+    id integer NOT NULL,
+    b bytea DEFAULT '\x00'::bytea
+);
+
+
+ALTER TABLE app.bytea_default OWNER TO postgres;
 
 --
 -- Name: child; Type: TABLE; Schema: app; Owner: postgres
@@ -76,6 +88,7 @@ CREATE TABLE app.types_test (
     CONSTRAINT types_test_amount_ck CHECK (((amount IS NULL) OR (amount >= (0)::numeric))),
     CONSTRAINT types_test_name_check CHECK (((name)::text <> ''::text))
 );
+ALTER TABLE ONLY app.types_test ALTER COLUMN name SET STATISTICS 100;
 
 
 ALTER TABLE app.types_test OWNER TO postgres;
@@ -123,6 +136,32 @@ COMMENT ON SEQUENCE app.custom_seq IS 'custom sequence';
 
 
 --
+-- Name: identity_always; Type: TABLE; Schema: app; Owner: postgres
+--
+
+CREATE TABLE app.identity_always (
+    id bigint NOT NULL,
+    label text NOT NULL
+);
+
+
+ALTER TABLE app.identity_always OWNER TO postgres;
+
+--
+-- Name: identity_always_id_seq; Type: SEQUENCE; Schema: app; Owner: postgres
+--
+
+ALTER TABLE app.identity_always ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME app.identity_always_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: nulls; Type: TABLE; Schema: app; Owner: postgres
 --
 
@@ -138,6 +177,18 @@ CREATE TABLE app.nulls (
 
 
 ALTER TABLE app.nulls OWNER TO postgres;
+
+--
+-- Name: text_pk; Type: TABLE; Schema: app; Owner: postgres
+--
+
+CREATE TABLE app.text_pk (
+    id text NOT NULL,
+    v integer
+);
+
+
+ALTER TABLE app.text_pk OWNER TO postgres;
 
 --
 -- Name: types_test_id_seq; Type: SEQUENCE; Schema: app; Owner: postgres
@@ -210,6 +261,16 @@ ALTER TABLE ONLY public.pub_items ALTER COLUMN id SET DEFAULT nextval('public.pu
 
 
 --
+-- Data for Name: bytea_default; Type: TABLE DATA; Schema: app; Owner: postgres
+--
+
+COPY app.bytea_default (id, b) FROM stdin;
+1	\\x00
+2	\\x00
+\.
+
+
+--
 -- Data for Name: child; Type: TABLE DATA; Schema: app; Owner: postgres
 --
 
@@ -220,12 +281,32 @@ COPY app.child (id, parent_id, code, val) FROM stdin;
 
 
 --
+-- Data for Name: identity_always; Type: TABLE DATA; Schema: app; Owner: postgres
+--
+
+COPY app.identity_always (id, label) FROM stdin;
+1	ia1
+2	ia2
+\.
+
+
+--
 -- Data for Name: nulls; Type: TABLE DATA; Schema: app; Owner: postgres
 --
 
 COPY app.nulls (id, a, b, c, d, e, f) FROM stdin;
 1	\N	\N	\N	\N	\N	\N
 2	5	text	10.50	\\x01	{"k": true}	2020-01-01 00:00:00
+\.
+
+
+--
+-- Data for Name: text_pk; Type: TABLE DATA; Schema: app; Owner: postgres
+--
+
+COPY app.text_pk (id, v) FROM stdin;
+k1	1
+k2	2
 \.
 
 
@@ -258,6 +339,13 @@ SELECT pg_catalog.setval('app.custom_seq', 100, false);
 
 
 --
+-- Name: identity_always_id_seq; Type: SEQUENCE SET; Schema: app; Owner: postgres
+--
+
+SELECT pg_catalog.setval('app.identity_always_id_seq', 2, true);
+
+
+--
 -- Name: types_test_id_seq; Type: SEQUENCE SET; Schema: app; Owner: postgres
 --
 
@@ -269,6 +357,14 @@ SELECT pg_catalog.setval('app.types_test_id_seq', 3, true);
 --
 
 SELECT pg_catalog.setval('public.pub_items_id_seq', 2, true);
+
+
+--
+-- Name: bytea_default bytea_default_pkey; Type: CONSTRAINT; Schema: app; Owner: postgres
+--
+
+ALTER TABLE ONLY app.bytea_default
+    ADD CONSTRAINT bytea_default_pkey PRIMARY KEY (id);
 
 
 --
@@ -288,11 +384,35 @@ ALTER TABLE ONLY app.child
 
 
 --
+-- Name: child child_val_uq; Type: CONSTRAINT; Schema: app; Owner: postgres
+--
+
+ALTER TABLE ONLY app.child
+    ADD CONSTRAINT child_val_uq UNIQUE (val) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: identity_always identity_always_pkey; Type: CONSTRAINT; Schema: app; Owner: postgres
+--
+
+ALTER TABLE ONLY app.identity_always
+    ADD CONSTRAINT identity_always_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: nulls nulls_pkey; Type: CONSTRAINT; Schema: app; Owner: postgres
 --
 
 ALTER TABLE ONLY app.nulls
     ADD CONSTRAINT nulls_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: text_pk text_pk_pkey; Type: CONSTRAINT; Schema: app; Owner: postgres
+--
+
+ALTER TABLE ONLY app.text_pk
+    ADD CONSTRAINT text_pk_pkey PRIMARY KEY (id);
 
 
 --
@@ -312,6 +432,27 @@ ALTER TABLE ONLY public.pub_items
 
 
 --
+-- Name: types_test_expr_idx; Type: INDEX; Schema: app; Owner: postgres
+--
+
+CREATE INDEX types_test_expr_idx ON app.types_test USING btree (lower((name)::text));
+
+
+--
+-- Name: types_test_include_idx; Type: INDEX; Schema: app; Owner: postgres
+--
+
+CREATE INDEX types_test_include_idx ON app.types_test USING btree (name) INCLUDE (amount);
+
+
+--
+-- Name: types_test_meta_jsonb_idx; Type: INDEX; Schema: app; Owner: postgres
+--
+
+CREATE INDEX types_test_meta_jsonb_idx ON app.types_test USING gin (meta_jsonb);
+
+
+--
 -- Name: types_test_name_idx; Type: INDEX; Schema: app; Owner: postgres
 --
 
@@ -326,10 +467,24 @@ COMMENT ON INDEX app.types_test_name_idx IS 'name index';
 
 
 --
+-- Name: types_test_note_idx; Type: INDEX; Schema: app; Owner: postgres
+--
+
+CREATE INDEX types_test_note_idx ON app.types_test USING btree (note);
+
+
+--
+-- Name: types_test_partial_idx; Type: INDEX; Schema: app; Owner: postgres
+--
+
+CREATE INDEX types_test_partial_idx ON app.types_test USING btree (name) WHERE ((name)::text <> ''::text);
+
+
+--
 -- Name: types_test_uid_idx; Type: INDEX; Schema: app; Owner: postgres
 --
 
-CREATE UNIQUE INDEX types_test_uid_idx ON app.types_test USING btree (uid) WHERE (uid IS NOT NULL);
+CREATE UNIQUE INDEX types_test_uid_idx ON app.types_test USING btree (uid);
 
 
 --
@@ -341,8 +496,15 @@ ALTER TABLE ONLY app.child
 
 
 --
+-- Name: DEFAULT PRIVILEGES FOR TABLES; Type: DEFAULT ACL; Schema: app; Owner: postgres
+--
+
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA app GRANT SELECT ON TABLES TO postgres;
+
+
+--
 -- PostgreSQL database dump complete
 --
 
-\unrestrict vkXfQNxXZfdYCFU3pvzOBt52j5pYbeH5KszYlNXBGTxHmE1QuFNHVo2xgczSmZf
+\unrestrict tBLhtynC7QBEp3rdAT8oeeLA3IukRHrTxnyy188plo5JWGrnQemAy5fE2ywpJu4
 
