@@ -5,12 +5,26 @@
  */
 package com.lealone.storage;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.lealone.common.exceptions.DbException;
+import com.lealone.common.util.DataUtils;
 import com.lealone.db.Constants;
 import com.lealone.db.DataBuffer;
 import com.lealone.db.async.AsyncResultHandler;
@@ -311,14 +325,16 @@ public interface StorageMap<K, V> {
 
     //////////////////// 以下是RedoLog相关API ////////////////////////////////
 
-    default void writeRedoLog(ByteBuffer log) {
+    default boolean writeRedoLog(ByteBuffer log) {
+        return false;
     }
 
     default ByteBuffer readRedoLog() {
         return null;
     }
 
-    default void sync() {
+    default boolean sync() {
+        return false;
     }
 
     default int getRedoLogServiceIndex() {
@@ -342,8 +358,223 @@ public interface StorageMap<K, V> {
     default void setLastTransactionId(long lastTransactionId) {
     }
 
+    default long getLastRedoEpoch() {
+        return 0;
+    }
+
+    default void setLastRedoEpoch(long lastRedoEpoch) {
+    }
+
     default boolean validateRedoLog(long lastTransactionId) {
         return true;
+    }
+
+    // 以原子方式持久化(chunkFileName, lastTransactionId, lastRedoEpoch)三元组。
+    // chunk header本身也会原子写入lastRedoEpoch(与lastTransactionId/Fletcher一起)，
+    // 这个元数据保留给旧chunk格式/水位扫描兼容使用。
+    String REDO_EPOCH_META_FILE = "redo_epoch.meta";
+    String REDO_ABORT_SIDECAR_FILE = "redo_abort.markers";
+
+    final class RedoEpochMeta {
+        public final String chunkFileName;
+        public final long lastTransactionId;
+        public final long lastRedoEpoch;
+        // 这张map历史保存覆盖过的(epoch -> maxTransactionId)区间，避免以后再次
+        // 保存到新epoch后，针对旧epoch/旧chunk已删除的校验被fail-closed误判
+        public final Map<Long, Long> epochWatermarks;
+        // 被数量上限合并/淘汰的更早epoch覆盖范围；用于仍引用旧epoch的其他
+        // map redo tail校验，避免历史条目淘汰后把已持久化事务误判为无效。
+        public final long evictedEpochWatermark;
+        public final long evictedMaxTransactionId;
+
+        public RedoEpochMeta(String chunkFileName, long lastTransactionId,
+                long lastRedoEpoch) {
+            this(chunkFileName, lastTransactionId, lastRedoEpoch,
+                    defaultEpochWatermarks(lastRedoEpoch, lastTransactionId), -1, -1);
+        }
+
+        public RedoEpochMeta(String chunkFileName, long lastTransactionId,
+                long lastRedoEpoch, Map<Long, Long> epochWatermarks) {
+            this(chunkFileName, lastTransactionId, lastRedoEpoch, epochWatermarks, -1, -1);
+        }
+
+        public RedoEpochMeta(String chunkFileName, long lastTransactionId,
+                long lastRedoEpoch, Map<Long, Long> epochWatermarks,
+                long evictedEpochWatermark, long evictedMaxTransactionId) {
+            this.chunkFileName = chunkFileName;
+            this.lastTransactionId = lastTransactionId;
+            this.lastRedoEpoch = lastRedoEpoch;
+            this.epochWatermarks = epochWatermarks == null ? Collections.emptyMap()
+                    : Collections.unmodifiableMap(new HashMap<>(epochWatermarks));
+            this.evictedEpochWatermark = evictedEpochWatermark;
+            this.evictedMaxTransactionId = evictedMaxTransactionId;
+        }
+
+        private static Map<Long, Long> defaultEpochWatermarks(long lastRedoEpoch,
+                long lastTransactionId) {
+            if (lastRedoEpoch < 0 || lastTransactionId < 0)
+                return Collections.emptyMap();
+            Map<Long, Long> epochs = new HashMap<>();
+            epochs.put(lastRedoEpoch, lastTransactionId);
+            return epochs;
+        }
+
+        public static RedoEpochMeta read(File mapDir) {
+            if (mapDir == null)
+                return null;
+            File file = new File(mapDir, REDO_EPOCH_META_FILE);
+            if (!file.isFile() || file.length() == 0)
+                return null;
+            String chunk = null;
+            long txId = -1;
+            long epoch = -1;
+            boolean hasTx = false;
+            boolean hasEpoch = false;
+            long evictedEpoch = -1;
+            long evictedMaxTx = -1;
+            Map<Long, Long> epochs = new HashMap<>();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(file), StandardCharsets.US_ASCII))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    int sep = line.indexOf('=');
+                    if (sep <= 0)
+                        continue;
+                    String key = line.substring(0, sep).trim();
+                    String value = line.substring(sep + 1).trim();
+                    if ("chunk".equals(key)) {
+                        chunk = value;
+                    } else if ("transactionId".equals(key)) {
+                        try {
+                            txId = Long.parseLong(value);
+                            hasTx = true;
+                        } catch (NumberFormatException ignore) {
+                        }
+                    } else if ("lastRedoEpoch".equals(key)) {
+                        try {
+                            epoch = Long.parseLong(value);
+                            hasEpoch = true;
+                        } catch (NumberFormatException ignore) {
+                        }
+                    } else if ("epochs".equals(key)) {
+                        for (String entry : value.split(",")) {
+                            int colon = entry.indexOf(':');
+                            if (colon <= 0)
+                                continue;
+                            try {
+                                long e = Long.parseLong(entry.substring(0, colon).trim());
+                                long t = Long.parseLong(entry.substring(colon + 1).trim());
+                                mergeEpochWatermark(epochs, e, t);
+                            } catch (NumberFormatException ignore) {
+                            }
+                        }
+                    } else if ("evicted".equals(key)) {
+                        int colon = value.indexOf(':');
+                        if (colon > 0) {
+                            try {
+                                evictedEpoch = Long.parseLong(value.substring(0, colon).trim());
+                                evictedMaxTx = Long
+                                        .parseLong(value.substring(colon + 1).trim());
+                            } catch (NumberFormatException ignore) {
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                return null;
+            }
+            if (chunk == null || !hasTx || !hasEpoch)
+                return null;
+            mergeEpochWatermark(epochs, epoch, txId);
+            return new RedoEpochMeta(chunk, txId, epoch, epochs, evictedEpoch, evictedMaxTx);
+        }
+
+        public static void write(File mapDir, String chunkFileName, long lastTransactionId,
+                long lastRedoEpoch) throws IOException {
+            write(mapDir, chunkFileName, lastTransactionId, lastRedoEpoch,
+                    defaultEpochWatermarks(lastRedoEpoch, lastTransactionId));
+        }
+
+        public static void write(File mapDir, String chunkFileName, long lastTransactionId,
+                long lastRedoEpoch, Map<Long, Long> epochWatermarks) throws IOException {
+            write(mapDir, chunkFileName, lastTransactionId, lastRedoEpoch, epochWatermarks, -1,
+                    -1);
+        }
+
+        public static void write(File mapDir, String chunkFileName, long lastTransactionId,
+                long lastRedoEpoch, Map<Long, Long> epochWatermarks, long evictedEpochWatermark,
+                long evictedMaxTransactionId) throws IOException {
+            if (mapDir == null || chunkFileName == null)
+                return;
+            if (!mapDir.exists() && !mapDir.mkdirs() && !mapDir.isDirectory())
+                throw new IOException("Failed to create map dir: " + mapDir);
+            Path dir = mapDir.toPath();
+            Path tmp = Files.createTempFile(dir, REDO_EPOCH_META_FILE + ".", ".tmp");
+            try {
+                StringBuilder content = new StringBuilder();
+                content.append("chunk=").append(chunkFileName).append('\n');
+                content.append("transactionId=").append(lastTransactionId).append('\n');
+                content.append("lastRedoEpoch=").append(lastRedoEpoch).append('\n');
+                Map<Long, Long> merged = new HashMap<>();
+                if (epochWatermarks != null)
+                    merged.putAll(epochWatermarks);
+                mergeEpochWatermark(merged, lastRedoEpoch, lastTransactionId);
+                if (!merged.isEmpty()) {
+                    content.append("epochs=");
+                    boolean first = true;
+                    java.util.List<Long> sorted = new java.util.ArrayList<>(merged.keySet());
+                    Collections.sort(sorted);
+                    for (Long e : sorted) {
+                        if (!first)
+                            content.append(',');
+                        content.append(e).append(':').append(merged.get(e));
+                        first = false;
+                    }
+                    content.append('\n');
+                }
+                if (evictedEpochWatermark >= 0 && evictedMaxTransactionId >= 0) {
+                    content.append("evicted=").append(evictedEpochWatermark).append(':')
+                            .append(evictedMaxTransactionId).append('\n');
+                }
+                try (RandomAccessFile raf = new RandomAccessFile(tmp.toFile(), "rw")) {
+                    raf.setLength(0);
+                    raf.write(content.toString().getBytes(StandardCharsets.US_ASCII));
+                    raf.getFD().sync();
+                }
+                Path target = dir.resolve(REDO_EPOCH_META_FILE);
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                syncDirectory(mapDir);
+            } finally {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignore) {
+                }
+            }
+        }
+
+        private static void mergeEpochWatermark(Map<Long, Long> epochs, long epoch, long txId) {
+            if (epoch < 0 || txId < 0)
+                return;
+            Long old = epochs.get(epoch);
+            if (old == null || txId > old)
+                epochs.put(epoch, txId);
+        }
+
+        private static void syncDirectory(File dir) {
+            if (dir == null)
+                return;
+            try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel
+                    .open(dir.toPath(), java.nio.file.StandardOpenOption.READ)) {
+                channel.force(true);
+            } catch (Throwable ignore) {
+            }
+        }
     }
 
     // 只有一个线程访问
@@ -368,16 +599,31 @@ public interface StorageMap<K, V> {
         }
 
         public void sync() {
-            map.sync();
+            if (!map.sync())
+                throw DataUtils.newIllegalStateException(DataUtils.ERROR_CLOSED,
+                        "Redo log was not synced for map {0}", map.getName());
             lastSyncedAt = System.currentTimeMillis();
         }
 
         public int writeRedoLog() {
-            if (log.length() == 0)
+            if (log == null || log.length() == 0)
                 return 0;
             ByteBuffer buffer = log.getAndFlipBuffer();
             int length = buffer.limit();
-            map.writeRedoLog(buffer);
+            boolean written;
+            try {
+                written = map.writeRedoLog(buffer);
+            } catch (Throwable t) {
+                // 未写出时不能保留flip后的position=0状态，否则后续log.length()==0会
+                // 把缓冲区当成空的；清空并让调用方处理失败/fallback
+                log.clear();
+                throw t;
+            }
+            if (!written) {
+                log.clear();
+                throw DataUtils.newIllegalStateException(DataUtils.ERROR_CLOSED,
+                        "Redo log was not written for map {0}", map.getName());
+            }
             log.clear();
             return length;
         }

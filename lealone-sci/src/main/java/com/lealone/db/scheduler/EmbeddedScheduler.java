@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.lealone.common.logging.Logger;
@@ -88,6 +89,10 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
         awaiter.doAwait(loopInterval);
     }
 
+    private void doAwait(long timeoutMillis) {
+        awaiter.doAwait(timeoutMillis);
+    }
+
     // --------------------- 跟 PendingTransaction 相关 ---------------------
     // --------------------- 嵌入式场景可能有多个线程在写，所以需要加synchronized ----
     @Override
@@ -137,7 +142,8 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                     lockedPageOperation = po;
                     break;
                 } else if (result == PageOperationResult.RETRY) {
-                    continue;
+                    lockedPageOperation = po;
+                    break;
                 }
             } catch (Throwable t) {
                 handleException("Failed to run page operation: " + po, t);
@@ -176,9 +182,9 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
             tasks.add(task);
         }
 
-        void runSessionTasks() {
+        void runSessionTasks(boolean skipTasks) {
             checkLockTimeout();
-            if (session.getYieldableCommand() != null) {
+            if (skipTasks || session.getYieldableCommand() != null) {
                 return;
             }
             if (!tasks.isEmpty()) {
@@ -195,13 +201,7 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
         // 超时后只把session标成就绪，让重试这条语句的线程自己抛超时错误，
         // 不能在这里回滚事务或者执行语句，否则会跟执行语句的线程互相破坏状态
         private void checkLockTimeout() {
-            if (session.getStatus() != SessionStatus.WAITING)
-                return;
-            if (session.getYieldableCommand() == null)
-                return;
-            if (session.isLockWaitTimeout()) {
-                session.retryForLockTimeout();
-            }
+            checkExcludedSessionTimeout(session, true);
         }
 
         private void runTask(AsyncTask task) {
@@ -223,7 +223,7 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
         if (sessions.isEmpty())
             return;
         for (EmbeddedSessionInfo si : sessions) {
-            si.runSessionTasks();
+            si.runSessionTasks(isSessionExcluded(si.session));
         }
     }
 
@@ -247,25 +247,71 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
 
     @Override
     public <T> AsyncResult<T> await(AsyncCallback<T> ac, long timeoutMillis) {
-        executeNextStatement(ac);
-        return ac.getAsyncResult();
+        return executeNextStatement(ac, timeoutMillis);
+    }
+
+    private static long deadlineNanos(long timeoutMillis) {
+        if (timeoutMillis <= 0)
+            return Long.MAX_VALUE;
+        long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        if (timeoutNanos <= 0 || timeoutNanos == Long.MAX_VALUE)
+            return Long.MAX_VALUE;
+        long now = System.nanoTime();
+        // 真正的加法溢出检测；溢出的超时按无超时处理，避免得到已经过期的 deadline
+        if (now > Long.MAX_VALUE - timeoutNanos)
+            return Long.MAX_VALUE;
+        return now + timeoutNanos;
+    }
+
+    private static boolean isExpired(long deadlineNanos) {
+        if (deadlineNanos == Long.MAX_VALUE)
+            return false;
+        // deadline 只在不会加法溢出的情况下生成，直接比较即可避免相减溢出
+        return deadlineNanos <= System.nanoTime();
+    }
+
+    private static long remainingWaitMillis(long deadlineNanos, long maxMillis) {
+        // select(0) 会无限阻塞，所以返回值永远不能是 0
+        long max = maxMillis > 0 ? maxMillis : 1L;
+        if (deadlineNanos == Long.MAX_VALUE)
+            return max;
+        long now = System.nanoTime();
+        if (deadlineNanos <= now)
+            return 1L;
+        long remaining;
+        if (now < 0 && deadlineNanos > 0) {
+            remaining = Long.MAX_VALUE;
+        } else {
+            remaining = deadlineNanos - now;
+            if (remaining <= 0)
+                remaining = Long.MAX_VALUE;
+        }
+        long millis = (remaining - 1L) / 1_000_000L + 1L;
+        if (millis <= 0)
+            millis = 1L;
+        long wait = Math.min(max, millis);
+        return wait > 0 ? wait : 1L;
     }
 
     // --------------------- 实现 SQLStatement 相关的代码 ---------------------
 
     @Override
     public void executeNextStatement() {
-        executeNextStatement(null);
+        executeNextStatement(null, -1);
     }
 
-    private void executeNextStatement(AsyncCallback<?> ac) {
+    private <T> AsyncResult<T> executeNextStatement(AsyncCallback<T> ac, long timeoutMillis) {
+        long deadlineNanos = deadlineNanos(timeoutMillis);
         int priority = PreparedSQLStatement.MIN_PRIORITY - 1; // 最小优先级减一，保证能取到最小的
         while (true) {
-            YieldableCommand c;
-            if (nextBestCommand != null) {
-                c = nextBestCommand;
-                nextBestCommand = null;
-            } else {
+            if (ac != null) {
+                AsyncResult<T> ar = ac.getAsyncResult();
+                if (ar != null || isExpired(deadlineNanos))
+                    return ar;
+            }
+            YieldableCommand c = nextBestCommand;
+            nextBestCommand = null;
+            if (c == null || isSessionExcluded(c.getSession())) {
                 c = getNextBestCommand(null, priority, true);
             }
             if (c == null) {
@@ -273,8 +319,10 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                 c = getNextBestCommand(null, priority, true);
             }
             // 同步执行prepareStatement时
-            if (ac != null && ac.getAsyncResult() != null) {
-                return;
+            if (ac != null) {
+                AsyncResult<T> ar = ac.getAsyncResult();
+                if (ar != null || isExpired(deadlineNanos))
+                    return ar;
             }
             if (c == null) {
                 runPageOperationTasks();
@@ -285,10 +333,13 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                 c = getNextBestCommand(null, priority, true);
                 if (c == null) {
                     if (ac != null) {
-                        doAwait();
+                        AsyncResult<T> ar = ac.getAsyncResult();
+                        if (ar != null || isExpired(deadlineNanos))
+                            return ar;
+                        doAwait(remainingWaitMillis(deadlineNanos, loopInterval));
                         continue;
                     } else {
-                        return;
+                        return null;
                     }
                 }
             }
@@ -296,8 +347,10 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                 currentSession = c.getSession();
                 c.run();
 
-                if (ac != null && ac.getAsyncResult() != null) {
-                    return;
+                if (ac != null) {
+                    AsyncResult<T> ar = ac.getAsyncResult();
+                    if (ar != null)
+                        return ar;
                 }
             } catch (Throwable t) {
                 handleException("Failed to execute statement: " + c, t);
@@ -340,8 +393,24 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
         YieldableCommand best = null;
         for (EmbeddedSessionInfo si : sessions) {
             // 执行yieldIfNeeded时，不需要检查当前session
-            if (currentSession == si) {
+            if (currentSession == si.session) {
                 continue;
+            }
+            if (isSessionExcluded(si.session)) {
+                // 不能执行正在 syncExecute 的 session 的外层命令，但仍要检查等锁超时，
+                // 只做非破坏性重试标记，由执行线程自己处理超时/回滚/响应。
+                checkExcludedSessionTimeout(si.session, checkTimeout);
+                continue;
+            }
+            // 非 excluded 的 WAITING session 在 checkTimeout=true 时也要及时标记等锁超时。
+            // 不能直接调用 getYieldableCommand(checkTimeout, null)：ServerSession 的实现会在
+            // 超时后 rollback()，而 EmbeddedScheduler 没有网络超时监听器给调用方返回错误，
+            // 会导致 embedded 调用方一直等不到响应；GlobalScheduler 靠 ServerSessionInfo.onTimeout
+            // 发送错误响应，这里沿用非破坏性的 retryForLockTimeout 标记，让执行线程重试时自己
+            // 抛出超时错误并完成回调。checkTimeout=false(yieldIfNeeded) 时不能做超时标记；
+            // getYieldableCommand(false, null) 仍会执行 wakeUpIfNeeded/重新挂上等待调度器等逻辑。
+            if (checkTimeout) {
+                checkExcludedSessionTimeout(si.session, true);
             }
             YieldableCommand c = si.session.getYieldableCommand(false, null);
             if (c == null)
@@ -352,5 +421,18 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
             }
         }
         return best;
+    }
+
+    // 跟 GlobalScheduler 一样只判断等锁超时并把 session 标成就绪，不触发 timeout listener、
+    // 不在这里回滚事务或结束命令。excluded 和非 excluded 的 WAITING session 都走这里；
+    // syncExecute 直接调用时外层可能没有 YieldableCommand，超时判断只依赖事务/等锁状态。
+    // isLockWaitTimeout 不修改状态，retryForLockTimeout 用 CAS(WAITING -> RETRYING_RETURN_ACK)，
+    // 重复调用是幂等的，且不会重置等锁起点。
+    private static void checkExcludedSessionTimeout(InternalSession session, boolean checkTimeout) {
+        if (session.getStatus() != SessionStatus.WAITING)
+            return;
+        if (checkTimeout && session.isLockWaitTimeout()) {
+            session.retryForLockTimeout();
+        }
     }
 }

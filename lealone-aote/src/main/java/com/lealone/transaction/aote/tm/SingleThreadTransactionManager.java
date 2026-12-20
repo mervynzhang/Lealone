@@ -23,10 +23,11 @@ public class SingleThreadTransactionManager extends TransactionManager {
     }
 
     @Override
-    public AOTransaction removeTransaction(long tid, int bitIndex) {
+    public synchronized AOTransaction removeTransaction(long tid, int bitIndex) {
         AOTransaction t = transactions[bitIndex];
         // 同一个事务可能被重复移除(提交和回滚并发)，不能重复递减，否则计数可能变成负数
         // 槽位可能已被新事务复用，tid 不匹配时不能移除
+        // 检查、清槽位和递减必须原子(加synchronized)，否则两个线程可能都读到同一个t并重复递减
         if (t == null || t.getTransactionId() != tid)
             return null;
         transactions[bitIndex] = null;
@@ -37,7 +38,7 @@ public class SingleThreadTransactionManager extends TransactionManager {
     }
 
     @Override
-    public void addTransaction(AOTransaction t) {
+    public synchronized void addTransaction(AOTransaction t) {
         currentTransactionCount++;
         int index = bf.nextClearBit(0);
         bf.set(index);
@@ -51,7 +52,7 @@ public class SingleThreadTransactionManager extends TransactionManager {
     }
 
     @Override
-    public void currentTransactions(List<AOTransaction> list) {
+    public synchronized void currentTransactions(List<AOTransaction> list) {
         AOTransaction[] transactions = this.transactions;
         for (int i = 0, length = transactions.length; i < length; i++) {
             AOTransaction t = transactions[i];
@@ -61,7 +62,7 @@ public class SingleThreadTransactionManager extends TransactionManager {
     }
 
     @Override
-    public int currentTransactionCount() {
+    public synchronized int currentTransactionCount() {
         return currentTransactionCount;
     }
 }

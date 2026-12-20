@@ -316,14 +316,22 @@ public abstract class StorageBase implements Storage {
         if (!ctx.shouldWrite(entryName, size, crc32))
             return;
         ZipOutputStream out = ctx.getZipOutputStream();
+        long size2 = 0;
+        CRC32 crc2 = new CRC32();
         try (InputStream in = open(mapName, file)) {
             out.putNextEntry(new ZipEntry(entryName));
             byte[] buff = new byte[8192];
             int read;
             while ((read = in.read(buff)) > 0) {
                 out.write(buff, 0, read);
+                crc2.update(buff, 0, read);
+                size2 += read;
             }
             out.closeEntry();
+        }
+        // 第二遍读写之间文件可能被并发修改，必须校验，否则zip内容和manifest的crc/size会不一致
+        if (size2 != size || crc2.getValue() != crc32) {
+            throw new IOException("file changed while creating incremental backup: " + entryName);
         }
         ctx.addEntry(entryName, size, crc32);
     }

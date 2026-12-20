@@ -40,6 +40,15 @@ public interface TransactionEngine extends PluggableEngine {
 
     Transaction beginTransaction(RunMode runMode, int isolationLevel, InternalScheduler scheduler);
 
+    /**
+     * Allocate a new monotonically increasing transaction/commit timestamp id
+     * from the same sequence used by {@link #beginTransaction}. Engines that
+     * cannot provide one return 0; callers must then fall back conservatively.
+     */
+    default long nextTransactionId() {
+        return 0;
+    }
+
     boolean supportsMVCC();
 
     void checkpoint();

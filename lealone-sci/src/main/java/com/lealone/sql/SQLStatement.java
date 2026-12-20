@@ -152,6 +152,21 @@ public interface SQLStatement extends SQLCommand {
     int ALTER_VIEW = 25;
 
     /**
+     * The type of an ALTER TABLE ALTER CONSTRAINT statement.
+     */
+    int ALTER_TABLE_ALTER_CONSTRAINT = 27;
+
+    /**
+     * The type of an ALTER TABLE ALTER COLUMN SET EXPRESSION statement.
+     */
+    int ALTER_TABLE_ALTER_COLUMN_SET_EXPRESSION = 28;
+
+    /**
+     * The type of an ALTER TABLE ALTER COLUMN DROP EXPRESSION statement.
+     */
+    int ALTER_TABLE_ALTER_COLUMN_DROP_EXPRESSION = 29;
+
+    /**
      * The type of a ANALYZE statement.
      */
     int ANALYZE = 26;
@@ -383,6 +398,11 @@ public interface SQLStatement extends SQLCommand {
      */
     int UPDATE = 102;
 
+    /**
+     * The type of a COPY statement.
+     */
+    int COPY = 103;
+
     // transaction commands
 
     /**
@@ -486,6 +506,21 @@ public interface SQLStatement extends SQLCommand {
      * The type of a REPAIR TABLE statement.
      */
     int REPAIR_TABLE = 150;
+
+    /**
+     * The type of a REPACK statement.
+     */
+    int REPACK = 151;
+
+    /**
+     * The type of an ALTER TABLE ADD NOT NULL constraint statement.
+     */
+    int ALTER_TABLE_ADD_CONSTRAINT_NOT_NULL = 152;
+
+    /**
+     * The type of an ALTER TABLE RENAME CONSTRAINT statement.
+     */
+    int ALTER_TABLE_RENAME_CONSTRAINT = 153;
 
     String INTERNAL_SAVEPOINT = "_INTERNAL_SAVEPOINT_";
 }

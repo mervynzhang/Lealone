@@ -6,6 +6,7 @@
 package com.lealone.transaction.aote;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.lealone.agent.SystemOutline;
@@ -28,6 +29,7 @@ import com.lealone.transaction.TransactionMap;
 import com.lealone.transaction.TransactionMapCursor;
 import com.lealone.transaction.aote.TransactionalValue.OldValue;
 import com.lealone.transaction.aote.lock.RowLock;
+import com.lealone.transaction.aote.log.RedoLog;
 import com.lealone.transaction.aote.log.UndoLog;
 import com.lealone.transaction.aote.log.UndoLogRecord;
 
@@ -35,6 +37,7 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
 
     private final AOTransaction transaction;
     private final StorageMap<K, Lockable> map;
+    private final AtomicBoolean engineUnregistered = new AtomicBoolean();
 
     public AOTransactionMap(AOTransaction transaction, StorageMap<K, Lockable> map) {
         this.transaction = transaction;
@@ -224,8 +227,16 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
         // 提前获取map名，一些存储引擎调用完 map.remove()后，再调用map.getName()会返回null
         String mapName = map.getName();
         if (mapName != null) {
+            unregisterFromEngine();
             map.remove();
-            transaction.transactionEngine.removeStorageMap(map);
+        }
+    }
+
+    private void unregisterFromEngine() {
+        AOTransaction engine = transaction;
+        if (engine != null && engine.transactionEngine != null
+                && engineUnregistered.compareAndSet(false, true)) {
+            engine.transactionEngine.removeStorageMap(map);
         }
     }
 
@@ -234,6 +245,7 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
     @Override
     public void clear() {
         map.clear();
+        RedoLog.clearSidecarCompactState(map);
     }
 
     @Override
@@ -263,6 +275,14 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
 
     @Override
     public void close() {
+        if (map.isClosed()) {
+            unregisterFromEngine();
+            return;
+        }
+        // map直接close时BTreeMap会把它从storage.maps移除，StorageBase.close后续
+        // 遍历getMapNames()就看不到它了；必须在这里主动从引擎注销，保证
+        // checkpoint/redoLog/storagePaths引用计数不会泄漏。
+        unregisterFromEngine();
         map.close();
     }
 
@@ -363,6 +383,282 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
         return ((AOTransaction) t).isCommitted(); // 已提交的删除留下的墓碑
     }
 
+    // 这次insert没有真正写入map，释放前面insertLock加上的行锁，
+    // 避免语句等待/重试时在session里累积无效锁；异常路径也必须释放。
+    private void releaseInsertLock(Lockable lockable) {
+        Lock newLock = lockable.getLock();
+        if (newLock != null) {
+            try {
+                if (newLock instanceof RowLock) {
+                    ((RowLock) newLock).removeLock(transaction);
+                    newLock.unlockFast();
+                }
+            } finally {
+                lockable.setLock(null);
+            }
+        }
+    }
+
+    // 被摘掉的旧RowLock不能再指向任何真实存在的Lockable，否则旧事务后续unlock时
+    // 会通过RowLock.unlock把过期的PageLock重新写回lockable(复活stale PageLock)。
+    private static final Lockable NEUTRAL_LOCKABLE = new Lockable() {
+        @Override
+        public void setLockedValue(Object value) {
+        }
+
+        @Override
+        public Object getLockedValue() {
+            return null;
+        }
+
+        @Override
+        public Object copy(Object oldLockedValue, Lock lock) {
+            return null;
+        }
+
+        @Override
+        public Lockable copySelf(Object oldLockedValue) {
+            return null;
+        }
+
+        @Override
+        public Lock getLock() {
+            return null;
+        }
+
+        @Override
+        public void setLock(Lock lock) {
+        }
+
+        @Override
+        public boolean compareAndSetLock(Lock expect, Lock update) {
+            return false;
+        }
+
+        @Override
+        public PageListener getPageListener() {
+            return null;
+        }
+
+        @Override
+        public boolean isNoneLock() {
+            return true;
+        }
+
+        @Override
+        public int getMetaVersion() {
+            return 0;
+        }
+
+        @Override
+        public void setMetaVersion(int mv) {
+        }
+    };
+
+    // 只有仍然活跃且未提交的锁拥有者才值得等待；已提交/已结束事务留下的
+    // 隐藏记录(比如RR快照后的insert)不能再登记等待一个不存在的事务，
+    // 否则会返回永远无法解除的NEED_RETRY。
+    private boolean hasActiveUncommittedOwner(Lockable lockable) {
+        Lock lock = lockable.getLock();
+        if (lock == null)
+            return false;
+        Transaction owner = lock.getTransaction();
+        if (owner == null || owner == transaction || owner == transaction.getParentTransaction())
+            return false;
+        if (owner.isClosed())
+            return false;
+        if (owner instanceof AOTransaction) {
+            AOTransaction t = (AOTransaction) owner;
+            if (t.isClosed() || t.isCommitted())
+                return false;
+        }
+        return true;
+    }
+
+    // 登记等待时拥有者可能刚好提交或回滚，addWaitingTransaction会返回NEED_RETRY。
+    // 这时不能直接当成重复键：重新检查当前map里的记录，只有确认是已提交事务
+    // 留下的隐藏记录(SIGHTLESS，无法通过等待解决)才返回duplicate；如果记录已消失、
+    // 变成墓碑或已对当前事务可见，则让调用方按NEED_RETRY重新判断。
+    private int resolveInvisibleLiveAfterWaitRetry(K key) {
+        Lockable current = map.get(key);
+        if (current == null)
+            return Transaction.OPERATION_NEED_RETRY;
+        if (getValue(key, current) != null)
+            return Transaction.OPERATION_NEED_RETRY;
+        if (current.getLockedValue() == null)
+            return Transaction.OPERATION_NEED_RETRY;
+        if (hasActiveUncommittedOwner(current)) {
+            int result = TransactionalValue.addWaitingTransaction(current, transaction);
+            return result == Transaction.OPERATION_NEED_WAIT ? Transaction.OPERATION_NEED_WAIT
+                    : Transaction.OPERATION_NEED_RETRY;
+        }
+        if (isCommittedHiddenLiveRecord(current))
+            return Transaction.OPERATION_DATA_DUPLICATE;
+        return Transaction.OPERATION_NEED_RETRY;
+    }
+
+    private boolean isCommittedHiddenLiveRecord(Lockable lockable) {
+        if (lockable.getLockedValue() == null)
+            return false;
+        Lock lock = lockable.getLock();
+        if (lock != null) {
+            Transaction owner = lock.getTransaction();
+            if (owner != null) {
+                if (owner == transaction || owner == transaction.getParentTransaction())
+                    return false;
+                if (owner instanceof AOTransaction) {
+                    AOTransaction t = (AOTransaction) owner;
+                    // 活跃或已回滚的拥有者都不算已提交隐藏记录:
+                    // 前者应继续等待/重试，后者的记录应当消失。
+                    if (!t.isCommitted())
+                        return false;
+                } else if (!owner.isClosed()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 复活墓碑时，本次insertLock加的锁原本挂在会被丢弃的新lockable上，
+    // 必须转移到真正存在map里的old对象上，否则old的修改没有事务锁保护，
+    // 同时还要释放旧墓碑上遗留的锁(同事务已有锁则直接复用)。
+    // 返回true表示新lock已经转移到old上，失败清理时需要从old上释放。
+    private boolean attachRevivedLock(Lockable old, Lockable discarded) {
+        Lock newLock = discarded.getLock();
+        Lock oldLock = old.getLock();
+        if (oldLock != null && oldLock.getTransaction() == transaction) {
+            // 同一个事务删除后重新写入同一个key，直接复用old上已有的锁
+            releaseInsertLock(discarded);
+            return false;
+        }
+        if (!(newLock instanceof RowLock)) {
+            releaseInsertLock(discarded);
+            // old已被删除事务提交后一般还留着PageLock或null，这里把锁挂到old上
+            if (newLock != null) {
+                old.setLock(newLock);
+                discarded.setLock(null);
+                return true;
+            }
+            return false;
+        }
+        RowLock rowLock = (RowLock) newLock;
+        PageListener pageListener = oldLock != null ? oldLock.getPageListener() : null;
+        if (pageListener != null)
+            rowLock.setPageListener(pageListener);
+        rowLock.setLockable(old);
+        old.setLock(rowLock);
+        discarded.setLock(null);
+        return true;
+    }
+
+    // 只有复活真正完成后才摘掉被替换的旧RowLock；如果复活中途失败，原lock还保持可用
+    private void detachReplacedLock(Lock oldLock) {
+        if (oldLock instanceof RowLock) {
+            RowLock oldRowLock = (RowLock) oldLock;
+            // 把旧锁从old上摘掉，防止旧事务后续unlock时把新锁覆盖掉；
+            // 指向NEUTRAL_LOCKABLE避免旧锁unlock时把过期PageLock写回丢弃的lockable
+            oldRowLock.setLockable(NEUTRAL_LOCKABLE);
+            oldRowLock.unlockFast();
+        }
+    }
+
+    // 复活墓碑：把old从墓碑状态恢复成newValue/newMetaVersion，并建立对应的undo记录。
+    // undo记录必须在attachRevivedLock和setLockedValue之后创建，KeyValueULR才能在构造时
+    // 捕获到真正的新值和metaVersion(否则redo/commit会把它当成删除)。
+    private void reviveTombstone(K key, Lockable old, Lockable lockable) {
+        long oldRowId = Long.MIN_VALUE;
+        int oldMetaVersion = old.getMetaVersion();
+        Lock originalLock = old.getLock();
+        Object originalLockedValue = old.getLockedValue();
+        // IndexKey删除时隐藏了列值，仅setLockedValue(null)无法恢复原来的payload/deleted状态
+        Lockable originalIndexState = old.isIndexKey() ? old.copySelf(originalLockedValue) : null;
+        Object newValue = lockable.getLockedValue();
+        int metaVersion = lockable.getMetaVersion();
+        boolean keyChanged = false;
+        boolean lockAttached = false;
+        UndoLogRecord revived = null;
+        try {
+            // 唯一索引的 key 不比较 rowId，删除只是打标记，所以复活时要连 rowId 一起换掉，
+            // 否则索引指向的是已经删除的那一行
+            if (old.isIndexKey() && lockable.isIndexKey()) {
+                oldRowId = old.getKey();
+                old.setKey(lockable.getKey());
+                keyChanged = true;
+            }
+            lockAttached = attachRevivedLock(old, lockable);
+            old.setLockedValue(newValue);
+            old.setMetaVersion(metaVersion);
+            // oldValue 仍然传新值，保证提交、redo日志和内存统计的行为不变；
+            // 回滚要恢复成墓碑，使用 revivedFromDelete 标记
+            revived = addUndoLog(key, old, newValue);
+            revived.setRevivedFromDelete(oldRowId, oldMetaVersion);
+            if (lockAttached)
+                detachReplacedLock(originalLock);
+        } catch (Throwable t) {
+            if (revived != null)
+                revived.setUndone(true);
+            try {
+                if (keyChanged)
+                    old.setKey(oldRowId);
+            } catch (Throwable restoreError) {
+            }
+            try {
+                // 清理失败时先把old上的原锁(尤其是PageLock及其PageListener)恢复，
+                // 再释放这次insertLock新增的RowLock，不能直接把old.lock置null
+                Lock currentLock = old.getLock();
+                if (currentLock != originalLock) {
+                    if (currentLock != null) {
+                        if (currentLock instanceof RowLock)
+                            ((RowLock) currentLock).removeLock(transaction);
+                        currentLock.unlockFast();
+                    }
+                    old.setLock(originalLock);
+                }
+                releaseInsertLock(lockable);
+            } catch (Throwable restoreError) {
+            }
+            try {
+                if (originalIndexState != null)
+                    old.setLockedValue(originalIndexState);
+                else
+                    old.setLockedValue(originalLockedValue);
+            } catch (Throwable restoreError) {
+            }
+            try {
+                old.setMetaVersion(oldMetaVersion);
+            } catch (Throwable restoreError) {
+            }
+            if (t instanceof RuntimeException)
+                throw (RuntimeException) t;
+            if (t instanceof Error)
+                throw (Error) t;
+            throw new RuntimeException(t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private V getUpdatedValue(Lockable lockable) {
+        if (lockable instanceof TransactionalValue)
+            return (V) lockable.getLockedValue();
+        return (V) lockable;
+    }
+
+    // 返回旧记录对调用方可见的逻辑值，不能把内部Lockable直接返回给上层；
+    // 索引项会在原位修改，返回副本避免后面revive/update把返回值也改掉。
+    @SuppressWarnings("unchecked")
+    private V getOldUnwrappedValue(K key, Lockable old) {
+        Object v = getValue(key, old);
+        if (v == null)
+            return null;
+        if (old.isIndexKey() && v == old) {
+            Lockable copy = old.copySelf(old.getLockedValue());
+            if (copy != null)
+                return (V) copy;
+        }
+        return (V) v;
+    }
+
     @Override // put和putIfAbsent需要先执行get，而addIfAbsent不需要
     public void addIfAbsent(K key, Lockable lockable, AsyncResultHandler<Integer> handler) {
         add(key, lockable, true, null, handler);
@@ -373,54 +669,165 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
             AsyncResultHandler<Integer> topHandler) {
         DataUtils.checkNotNull(lockable, "lockable");
         transaction.checkNotClosed();
+        // 先同步检查目标key上是否已有其他未提交事务留下的墓碑。
+        // 放在提交page operation之前处理，保证wait/retry结果在调用线程同步回传，
+        // 不会变成异步success回调(调用方可能据此误以为插入成功)。
+        Lockable existing = map.get(key);
+        if (existing != null && existing.getLockedValue() == null && !canRevive(existing)) {
+            int result;
+            try {
+                result = TransactionalValue.addWaitingTransaction(existing, transaction);
+            } catch (Throwable t) {
+                topHandler.handleException(t);
+                return;
+            }
+            topHandler.handleResult(result);
+            return;
+        }
         TransactionalValue.insertLock(lockable, transaction); // 内部有增加行锁
-        lockable.setMetaVersion(getValueType().getMetaVersion());
-        UndoLogRecord r = addUndoLog(key, lockable, null);
-        setInsertRecord(lockable, r);
+        UndoLogRecord r;
+        try {
+            lockable.setMetaVersion(getValueType().getMetaVersion());
+            r = addUndoLog(key, lockable, null);
+            setInsertRecord(lockable, r);
+        } catch (Throwable t) {
+            releaseInsertLock(lockable);
+            topHandler.handleException(t);
+            return;
+        }
+        final UndoLogRecord insertRecord = r;
         AsyncResultHandler<Lockable> handler = ar -> {
             if (ar.isSucceeded()) {
                 Lockable old = ar.getResult();
                 if (old != null) {
                     if (vRef != null)
-                        vRef.set((V) old);
+                        vRef.set(getOldUnwrappedValue(key, old));
                     if (ifAbsent) {
                         // 在提交或回滚时直接忽略即可
-                        r.setUndone(true);
+                        insertRecord.setUndone(true);
                         // 同一个事务，先删除再更新，因为删除记录时只是打了一个删除标记，存储层并没有真实删除
                         if (old.getLockedValue() == null) {
-                            // 墓碑可能是别的事务正在删除中且还没提交，这时不能复活，否则会出现两行同唯一键
+                            // 墓碑可能是别的事务正在删除中且还没提交，这时不能复活，否则会出现两行同唯一键；
+                            // 也不能当成重复键报错(删除事务可能回滚)，先登记等待删除事务，让语句等待/重试
                             if (!canRevive(old)) {
-                                topHandler.handleResult(Transaction.OPERATION_DATA_DUPLICATE);
+                                int result = 0;
+                                Throwable waitError = null;
+                                try {
+                                    result = TransactionalValue.addWaitingTransaction(old, transaction);
+                                } catch (Throwable t) {
+                                    waitError = t;
+                                } finally {
+                                    // 等锁超时等异常也要先释放前面insertLock加上的行锁，
+                                    // 否则无效锁会一直留在session/lockable上
+                                    releaseInsertLock(lockable);
+                                }
+                                if (waitError != null)
+                                    topHandler.handleException(waitError);
+                                else
+                                    topHandler.handleResult(result);
                                 return;
                             }
-                            long oldRowId = Long.MIN_VALUE;
-                            // 唯一索引的 key 不比较 rowId，删除只是打标记，所以复活时要连 rowId 一起换掉，
-                            // 否则索引指向的是已经删除的那一行
-                            if (old.isIndexKey() && lockable.isIndexKey()) {
-                                oldRowId = old.getKey();
-                                old.setKey(lockable.getKey());
+                            try {
+                                reviveTombstone(key, old, lockable);
+                            } catch (Throwable t) {
+                                topHandler.handleException(t);
+                                return;
                             }
-                            old.setLockedValue(lockable.getLockedValue());
-                            // oldValue 仍然传新值，和原来一致，保证提交、redo日志和内存统计的行为不变；
-                            // 回滚要恢复成墓碑，改用 revivedFromDelete 标记(不影响 oldValue 的类型)
-                            addUndoLog(key, old, lockable.getLockedValue())
-                                    .setRevivedFromDelete(oldRowId);
                         } else {
+                            // 记录存在但对当前事务不可见（其他事务未提交的insert或SIGHTLESS快照），
+                            // 需要区分：活跃未提交的锁拥有者要等待；已提交事务留下的隐藏记录
+                            // 无法通过等待解决，按duplicate/conflict返回，避免不可解的NEED_RETRY。
+                            if (getValue(key, old) == null) {
+                                int result = Transaction.OPERATION_DATA_DUPLICATE;
+                                if (hasActiveUncommittedOwner(old)) {
+                                    try {
+                                        result = TransactionalValue.addWaitingTransaction(old,
+                                                transaction);
+                                    } catch (Throwable t) {
+                                        releaseInsertLock(lockable);
+                                        topHandler.handleException(t);
+                                        return;
+                                    }
+                                    if (result != Transaction.OPERATION_NEED_WAIT) {
+                                        // 等待登记时拥有者可能已提交或回滚、锁也可能已释放，
+                                        // 需要重新检查当前记录而不是一律报重复键。
+                                        try {
+                                            result = resolveInvisibleLiveAfterWaitRetry(key);
+                                        } catch (Throwable t) {
+                                            releaseInsertLock(lockable);
+                                            topHandler.handleException(t);
+                                            return;
+                                        }
+                                    }
+                                }
+                                releaseInsertLock(lockable);
+                                topHandler.handleResult(result);
+                                return;
+                            }
+                            // 重复键，新插入的lockable会被丢弃，必须释放它上面加的行锁
+                            releaseInsertLock(lockable);
                             topHandler.handleResult(Transaction.OPERATION_DATA_DUPLICATE);
                             return;
+                        }
+                    } else {
+                        // put使用putIfAbsent写入，old!=null说明map里已经存在记录，新lockable没有写入。
+                        // 不能把它当成no-op只释放锁：墓碑要复活，活记录要按更新处理(必要时等待/重试)。
+                        insertRecord.setUndone(true);
+                        if (old.getLockedValue() == null) {
+                            if (!canRevive(old)) {
+                                int result = 0;
+                                Throwable waitError = null;
+                                try {
+                                    result = TransactionalValue.addWaitingTransaction(old, transaction);
+                                } catch (Throwable t) {
+                                    waitError = t;
+                                } finally {
+                                    releaseInsertLock(lockable);
+                                }
+                                if (waitError != null)
+                                    topHandler.handleException(waitError);
+                                else
+                                    topHandler.handleResult(result);
+                                return;
+                            }
+                            try {
+                                reviveTombstone(key, old, lockable);
+                            } catch (Throwable t) {
+                                topHandler.handleException(t);
+                                return;
+                            }
+                        } else {
+                            releaseInsertLock(lockable);
+                            try {
+                                int ret = tryUpdateOrRemove(key, getUpdatedValue(lockable), old,
+                                        false);
+                                if (ret != Transaction.OPERATION_COMPLETE) {
+                                    topHandler.handleResult(ret);
+                                    return;
+                                }
+                            } catch (Throwable t) {
+                                topHandler.handleException(t);
+                                return;
+                            }
                         }
                     }
                 }
                 topHandler.handleResult(Transaction.OPERATION_COMPLETE);
             } else {
-                r.setUndone(true);
+                insertRecord.setUndone(true);
+                releaseInsertLock(lockable);
                 topHandler.handleException(ar.getCause());
             }
         };
-        if (ifAbsent)
+        try {
+            // put也使用putIfAbsent：put0已经先get过，并发插入时由handler按update/复活处理，
+            // 不能用put直接覆盖map里已有的记录
             map.putIfAbsent(transaction.getSession(), key, lockable, handler);
-        else
-            map.put(transaction.getSession(), key, lockable, handler);
+        } catch (Throwable t) {
+            insertRecord.setUndone(true);
+            releaseInsertLock(lockable);
+            topHandler.handleException(t);
+        }
     }
 
     @Override
@@ -564,13 +971,31 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
             boolean ifAbsent, AtomicReference<V> vRef) {
         // 为了支持可重复读事务，还是要读出旧值
         Lockable lockable = map.get(key);
-        if (lockable != null && !ifAbsent) {
+        if (lockable != null && lockable.getLockedValue() != null && !ifAbsent) {
             tryUpdateOrRemove(key, value, lockable, handler, vRef);
         } else {
             lockable = toLockable(value);
+            // 墓碑(getLockedValue()==null)必须走add/reviveTombstone：
+            // tryUpdateOrRemove会因tryLock对墓碑返回-1而误入NEED_WAIT路径，
+            // 也无法正确复活唯一索引项的rowId/锁/metaVersion。
             add(key, lockable, ifAbsent, vRef, ar -> {
                 if (ar.isSucceeded()) {
-                    handler.handleResult(vRef.get());
+                    Integer result = ar.getResult();
+                    if (result != null && (result == Transaction.OPERATION_NEED_WAIT
+                            || result == Transaction.OPERATION_NEED_RETRY)) {
+                        // wait/retry不能当成插入/更新成功回调，否则调用方会拿到旧值/空值当成功结果
+                        handler.handleException(DataUtils.newIllegalStateException(
+                                DataUtils.ERROR_TRANSACTION_LOCKED, "Entry is locked"));
+                    } else if (result != null
+                            && result == Transaction.OPERATION_DATA_DUPLICATE
+                            && vRef.get() == null) {
+                        // 记录存在但对当前快照不可见(SIGHTLESS)且已提交，旧逻辑返回null
+                        // 会被误当成插入成功；这里按冲突/locked信号通知调用方。
+                        handler.handleException(DataUtils.newIllegalStateException(
+                                DataUtils.ERROR_TRANSACTION_LOCKED, "Entry is locked"));
+                    } else {
+                        handler.handleResult(vRef.get());
+                    }
                 } else {
                     handler.handleException(ar.getCause());
                 }
@@ -634,7 +1059,9 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
     }
 
     private UndoLogRecord addUndoLog(Object key, Lockable lockable, Object oldValue) {
-        return transaction.undoLog.add(map, key, lockable, oldValue);
+        UndoLogRecord r = transaction.undoLog.add(map, key, lockable, oldValue);
+        transaction.onUndoLogAdded();
+        return r;
     }
 
     private static void setInsertRecord(Lockable lockable, UndoLogRecord insertRecord) {
@@ -656,13 +1083,24 @@ public class AOTransactionMap<K, V> implements TransactionMap<K, V> {
             return false;
         insertRecord.setUndone(true);
         rowLock.setInsertRecord(null);
-        markDirtyPage(key, lockable);
         // 必须在列值还在的时候删，置空之后BTree就无法按比较定位这一项了。
-        // 页操作可能还没执行完，此时lockable还没有关联到页，等于什么都没插进去，不用删
-        // (与UndoLogRecord.removeInsertedKey的判空保持一致)。
-        PageListener pageListener = lockable.getPageListener();
-        if (pageListener != null)
-            pageListener.getPageReference().remove(key);
+        // 页操作可能还没执行完，此时lockable还没有关联到页(lock的pageListener为null)，
+        // 等于什么都没插进去，不用标脏页也不用删(与UndoLogRecord.removeInsertedKey的判空保持一致)。
+        PageListener pageListener = rowLock.getPageListener();
+        if (pageListener != null) {
+            // markDirtyPage内部也会解引用pageListener，必须在判空之后再调用
+            Lockable relocated = markDirtyPage(key, lockable);
+            // relocated != null且不是当前lockable，说明key已经指向了另一条记录，不能误删
+            if (relocated == null || relocated == lockable) {
+                PageListener currentListener = rowLock.getPageListener();
+                if (currentListener == null)
+                    currentListener = pageListener;
+                // 二级索引的key就是lockable自身，用自身删除比较稳定；
+                // 行记录仍然按key删除
+                Object removalKey = lockable.isIndexKey() ? lockable : key;
+                currentListener.getPageReference().remove(removalKey);
+            }
+        }
         lockable.setLockedValue(null);
         return true;
     }

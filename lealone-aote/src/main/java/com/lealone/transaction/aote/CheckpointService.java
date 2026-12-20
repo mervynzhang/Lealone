@@ -10,6 +10,7 @@ import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.lealone.common.logging.Logger;
 import com.lealone.common.logging.LoggerFactory;
@@ -38,6 +39,8 @@ public class CheckpointService implements Runnable {
     private long lastSavedAt = System.currentTimeMillis();
     private volatile boolean isClosed;
     private volatile Thread workingThread; // 正在执行刷脏页或fullGc的线程
+    // 串行化所有实际写chunk的checkpoint(sync/async/关闭)，避免多个保存线程并发写同一个map的lastTransactionId
+    private final ReentrantLock checkpointLock = new ReentrantLock();
 
     public CheckpointService(AOTransactionEngine aote, Map<String, String> config,
             LogSyncService logSyncService) {
@@ -67,7 +70,13 @@ public class CheckpointService implements Runnable {
     }
 
     public void removeMap(StorageMap<?, ?> map) {
-        maps.remove(map);
+        // 等待正在进行的checkpoint保存完再摘掉map，避免保存线程随后又覆盖/重置它的lastTransactionId
+        checkpointLock.lock();
+        try {
+            maps.remove(map);
+        } finally {
+            checkpointLock.unlock();
+        }
     }
 
     public void addGcTask(GcTask gcTask) {
@@ -273,7 +282,17 @@ public class CheckpointService implements Runnable {
     }
 
     private void save(boolean force, boolean isClosing) {
+        checkpointLock.lock();
+        try {
+            save0(force, isClosing);
+        } finally {
+            checkpointLock.unlock();
+        }
+    }
+
+    private void save0(boolean force, boolean isClosing) {
         long lastTransactionId = logSyncService.getRedoLog().getLastTransactionId();
+        long redoEpoch = aote != null ? aote.getRedoEpoch() : 0;
         // 保存StorageMap前先执行完还没执行的异步索引操作(比如非唯一索引的批量写)，
         // 否则索引map会保存成不完整的状态，而checkpoint之后redo log里的对应记录会被截断。
         // 如果还有一些索引操作所属的事务没有提交，只能把lastTransactionId限制在它们之前，
@@ -289,8 +308,13 @@ public class CheckpointService implements Runnable {
             logger.error("Skip this checkpoint: failed to run before checkpoint handler", t);
             return;
         }
-        if (pendingTransactionId > 0 && pendingTransactionId < lastTransactionId)
-            lastTransactionId = pendingTransactionId;
+        // pendingTransactionId所属事务的索引操作还没写进map，所以chunk的lastTransactionId
+        // 必须严格小于它；如果等于pendingTransactionId，validateRedoLog会把该事务当成已落盘。
+        if (pendingTransactionId != Long.MAX_VALUE) {
+            long maxSafeTransactionId = pendingTransactionId > 0 ? pendingTransactionId - 1 : 0;
+            if (maxSafeTransactionId < lastTransactionId)
+                lastTransactionId = maxSafeTransactionId;
+        }
         for (Entry<StorageMap<?, ?>, AtomicLong> e : maps.entrySet()) {
             StorageMap<?, ?> map = e.getKey();
             try {
@@ -313,6 +337,7 @@ public class CheckpointService implements Runnable {
                 if (!isClosing && workingThread != null) // SYNC时在调用线程上保存，没有workingThread
                     workingThread.setName("Saving-" + map.getName());
                 map.setLastTransactionId(lastTransactionId);
+                map.setLastRedoEpoch(redoEpoch);
                 try {
                     if (isClosing)
                         map.saveForClosing(Math.max(size, 4096));
@@ -320,6 +345,7 @@ public class CheckpointService implements Runnable {
                         map.save(Math.max(size, 4096));
                 } finally {
                     map.setLastTransactionId(-1);
+                    map.setLastRedoEpoch(0);
                 }
                 if (logger.isDebugEnabled()) {
                     long time = System.currentTimeMillis() - t1;

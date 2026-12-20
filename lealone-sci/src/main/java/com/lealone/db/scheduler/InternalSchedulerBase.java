@@ -8,6 +8,7 @@ package com.lealone.db.scheduler;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
@@ -25,9 +26,34 @@ public abstract class InternalSchedulerBase extends SchedulerBase implements Int
     protected final AtomicReferenceArray<Scheduler> waitingSchedulers;
     protected final AtomicBoolean hasWaitingSchedulers = new AtomicBoolean(false);
 
+    // 正在同步执行嵌套 yieldable 的 session，调度器不能再次执行它们的 yieldableCommand，
+    // 否则会重入外层语句。使用计数以支持同一 session/嵌套 syncExecute 的重复排除。
+    private final ConcurrentHashMap<Session, Integer> excludedSessions = new ConcurrentHashMap<>();
+
     public InternalSchedulerBase(int id, String name, int schedulerCount, Map<String, String> config) {
         super(id, name, schedulerCount, config);
         waitingSchedulers = new AtomicReferenceArray<>(schedulerCount);
+    }
+
+    protected final void addExcludedSession(Session session) {
+        if (session != null) {
+            excludedSessions.merge(session, 1, Integer::sum);
+        }
+    }
+
+    protected final void removeExcludedSession(Session session) {
+        if (session != null) {
+            excludedSessions.computeIfPresent(session,
+                    (k, count) -> count == 1 ? null : count - 1);
+        }
+    }
+
+    protected final boolean isSessionExcluded(Session session) {
+        if (session == null) {
+            return false;
+        }
+        Integer count = excludedSessions.get(session);
+        return count != null && count > 0;
     }
 
     @Override
@@ -253,6 +279,17 @@ public abstract class InternalSchedulerBase extends SchedulerBase implements Int
 
     @Override
     public void executeNextStatement() {
+    }
+
+    // 泵送调度器(执行 page operation / 其他 session)，但跳过指定的当前 session，
+    // 避免嵌套 syncExecute 重入外层 session 上尚未结束的 yieldableCommand。
+    public void executeNextStatementExcluding(Session excludedSession) {
+        addExcludedSession(excludedSession);
+        try {
+            executeNextStatement();
+        } finally {
+            removeExcludedSession(excludedSession);
+        }
     }
 
     @Override

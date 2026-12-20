@@ -30,6 +30,13 @@ public class PageReference implements IPageReference {
     private final BTreeStorage bs;
     private final SchedulerLock schedulerLock = new SchedulerLock();
 
+    // PageOperations splits a page into left/right children in sequence. The
+    // left child still has the source page reference attached, while the right
+    // child is created with a null reference. Carry the source page's
+    // metaVersion to that sibling so a split never resets the physical layout
+    // version of rows moved into either child page.
+    private static final ThreadLocal<Integer> SPLIT_SOURCE_META_VERSION = new ThreadLocal<>();
+
     public PageReference(BTreeStorage bs) {
         this.bs = bs;
         pInfo = new PageInfo();
@@ -45,6 +52,21 @@ public class PageReference implements IPageReference {
     public PageReference(BTreeStorage bs, Page page) {
         this(bs);
         pInfo.page = page;
+        boolean treePage = page != null && (page.isLeaf() || page.isNode());
+        PageReference sourceRef = page != null ? page.getRef() : null;
+        if (sourceRef != null) {
+            int metaVersion = sourceRef.getMetaVersion();
+            pInfo.metaVersion = metaVersion;
+            if (treePage) {
+                SPLIT_SOURCE_META_VERSION.set(Integer.valueOf(metaVersion));
+            }
+        } else if (treePage) {
+            Integer inherited = SPLIT_SOURCE_META_VERSION.get();
+            if (inherited != null) {
+                pInfo.metaVersion = inherited.intValue();
+                SPLIT_SOURCE_META_VERSION.remove();
+            }
+        }
     }
 
     private PageLock createPageLock() {
@@ -219,6 +241,13 @@ public class PageReference implements IPageReference {
     }
 
     public boolean replacePage(PageInfo expect, PageInfo update) {
+        if (update instanceof PageInfo.DataStructureChangedPageInfo) {
+            // Splitted/removed page infos keep the old page object/position for
+            // flushing; they must also retain the old page's physical layout
+            // version so row locks still pointing at this reference do not
+            // lose their version evidence on relocation.
+            update.metaVersion = expect.metaVersion;
+        }
         return pageInfoUpdater.compareAndSet(this, expect, update);
     }
 

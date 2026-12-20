@@ -38,6 +38,11 @@ public class Chunk {
     private static final int BLOCK_SIZE = 4 * 1024;
     private static final int CHUNK_HEADER_SIZE = 2 * BLOCK_SIZE;
 
+    // 追加模式下写新body前先写一个结束标记，避免写body后、更新header前崩溃时，
+    // 恢复阶段把新body的字节当成redo log解析。
+    public static final int REDO_LOG_END_MARKER = -1;
+    public static final int REDO_LOG_END_MARKER_SIZE = 4;
+
     public static long getFilePos(int offset) {
         long filePos = offset + CHUNK_HEADER_SIZE;
         if (filePos < 0) {
@@ -134,8 +139,16 @@ public class Chunk {
         return asStringBuilder().toString();
     }
 
+    // 追加模式下真正写body的位置比当前文件末尾多一个标记的长度；
+    // 页面offset和checkValue都按这个基准计算，写完后重置为0。
+    private int writeOffsetDelta;
+
+    public void setWriteOffsetDelta(int writeOffsetDelta) {
+        this.writeOffsetDelta = writeOffsetDelta;
+    }
+
     public int getOffset() {
-        long size = size();
+        long size = size() + writeOffsetDelta;
         if (size <= CHUNK_HEADER_SIZE)
             return 0;
         long offset = size - CHUNK_HEADER_SIZE;
@@ -278,6 +291,7 @@ public class Chunk {
         removedPageCount = DataUtils.readHexInt(map, "removedPageCount", 0);
 
         lastTransactionId = DataUtils.readHexLong(map, "lastTransactionId", -1);
+        lastRedoEpoch = DataUtils.readHexLong(map, "lastRedoEpoch", -1);
         lastRedoLogPos = DataUtils.readHexLong(map, "lastRedoLogPos", -1);
         lastUnusedChunk = map.get("lastUnusedChunk");
     }
@@ -302,10 +316,46 @@ public class Chunk {
         DataUtils.appendMap(buff, "removedPageCount", removedPageCount);
 
         DataUtils.appendMap(buff, "lastTransactionId", lastTransactionId);
+        DataUtils.appendMap(buff, "lastRedoEpoch", lastRedoEpoch);
         DataUtils.appendMap(buff, "lastRedoLogPos", lastRedoLogPos);
         if (lastUnusedChunk != null)
             DataUtils.appendMap(buff, "lastUnusedChunk", lastUnusedChunk);
         return buff;
+    }
+
+    /**
+     * 读取chunk header里的(lastTransactionId, lastRedoEpoch)，用于不加载完整chunk
+     * 的恢复/水位扫描。返回{-1,-1}表示header损坏或旧格式没有epoch字段。
+     */
+    public static long[] readHeaderRedoWatermark(FileStorage fileStorage) {
+        try {
+            ByteBuffer chunkHeaderBlocks = fileStorage.readFully(0, CHUNK_HEADER_SIZE);
+            byte[] buff = new byte[BLOCK_SIZE];
+            for (int i = 0; i <= BLOCK_SIZE; i += BLOCK_SIZE) {
+                chunkHeaderBlocks.get(buff);
+                try {
+                    String s = new String(buff, 0, BLOCK_SIZE, DataUtils.LATIN).trim();
+                    HashMap<String, String> m = DataUtils.parseMap(s);
+                    int blockSize = DataUtils.readHexInt(m, "blockSize", BLOCK_SIZE);
+                    if (blockSize != BLOCK_SIZE)
+                        continue;
+                    int check = DataUtils.readHexInt(m, "fletcher", 0);
+                    m.remove("fletcher");
+                    s = s.substring(0, s.lastIndexOf("fletcher") - 1);
+                    byte[] bytes = s.getBytes(DataUtils.LATIN);
+                    int checksum = DataUtils.getFletcher32(bytes, bytes.length);
+                    if (check != checksum)
+                        continue;
+                    long lastTransactionId = DataUtils.readHexLong(m, "lastTransactionId", -1);
+                    long lastRedoEpoch = DataUtils.readHexLong(m, "lastRedoEpoch", -1);
+                    return new long[] { lastTransactionId, lastRedoEpoch };
+                } catch (Exception e) {
+                    continue;
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return new long[] { -1, -1 };
     }
 
     // 调用者已经确保线程安全，所以与write相关的方法不需要加synchronized
@@ -313,10 +363,24 @@ public class Chunk {
         writePagePositions(body);
         writeRemovedPages(body, chunkManager);
 
-        // 先写body，最后写chunk header，如果中间崩溃，header里也不会出现指向未写完内容的root page
-        long bodyPos = appendMode ? size() : CHUNK_HEADER_SIZE;
+        // 先写body，最后写chunk header，如果中间崩溃，header里也不会出现指向未写完内容的root page。
+        // 追加模式下body之前先写一个结束标记(负长度)，读取redo log时遇到它即停止，
+        // 因此即使在这里崩溃也不会把后面未提交的body当成redo log记录。
+        long bodyPos;
+        if (appendMode) {
+            long oldSize = size();
+            int markerSize = REDO_LOG_END_MARKER_SIZE;
+            bodyPos = oldSize + markerSize;
+            ByteBuffer marker = ByteBuffer.allocate(markerSize);
+            marker.putInt(REDO_LOG_END_MARKER);
+            marker.flip();
+            fileStorage.writeFully(oldSize, marker);
+        } else {
+            bodyPos = CHUNK_HEADER_SIZE;
+        }
         fileStorage.writeFully(bodyPos, body.getAndFlipBuffer());
         writeHeader();
+        writeOffsetDelta = 0;
         fileStorage.sync();
     }
 
@@ -373,6 +437,17 @@ public class Chunk {
 
     public void setLastTransactionId(long lastTransactionId) {
         this.lastTransactionId = lastTransactionId;
+    }
+
+    // 新格式chunk header原子记录保存时的redo epoch；旧格式header没有该字段时为-1
+    private long lastRedoEpoch = -1;
+
+    public long getLastRedoEpoch() {
+        return lastRedoEpoch;
+    }
+
+    public void setLastRedoEpoch(long lastRedoEpoch) {
+        this.lastRedoEpoch = lastRedoEpoch;
     }
 
     private long lastRedoLogPos = -1;

@@ -17,6 +17,9 @@ import com.lealone.db.lock.Lock;
 import com.lealone.db.lock.LockOwner;
 import com.lealone.db.lock.Lockable;
 import com.lealone.db.lock.LockableBase;
+import com.lealone.db.scheduler.SchedulerThread;
+import com.lealone.db.session.Session;
+import com.lealone.db.session.InternalSession;
 import com.lealone.storage.FormatVersion;
 import com.lealone.storage.StorageMap;
 import com.lealone.storage.type.StorageDataType;
@@ -271,7 +274,19 @@ public class TransactionalValue extends LockableBase {
         Lock lock = lockable.getLock();
         if (lock == null)
             return Transaction.OPERATION_NEED_RETRY;
-        return lock.addWaitingTransaction(lockable, lock.getTransaction(), t.getSession());
+        InternalSession session = t.getSession();
+        try {
+            Session current = InternalSession.getCurrentExecutingSession();
+            if (current == null || current == session) {
+                current = SchedulerThread.currentSession();
+            }
+            if (current instanceof InternalSession && current != session
+                    && ((InternalSession) current).peekTransaction() == t) {
+                session = (InternalSession) current;
+            }
+        } catch (Throwable ignore) {
+        }
+        return lock.addWaitingTransaction(lockable, lock.getTransaction(), session);
     }
 
     public static void commit(boolean isInsert, StorageMap<?, ?> map, Object key, Lockable lockable) {

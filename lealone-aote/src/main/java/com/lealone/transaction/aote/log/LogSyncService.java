@@ -24,7 +24,6 @@ import com.lealone.db.util.Awaiter;
 import com.lealone.transaction.PendingTransaction;
 import com.lealone.transaction.aote.AOTransaction;
 import com.lealone.transaction.aote.CheckpointService;
-import com.lealone.transaction.aote.log.RedoLogRecord.LocalTransactionRLR;
 
 public abstract class LogSyncService extends Thread {
 
@@ -40,6 +39,9 @@ public abstract class LogSyncService extends Thread {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicLong redoLogRecordCount = new AtomicLong();
     private final AtomicLong lastLogId = new AtomicLong();
+    // 入队完成后的发布标记：在注册计数/加入scheduler链表之后递增，
+    // 让service线程读取该volatile字段后能可靠看到新加入的PendingTransaction。
+    private final AtomicLong pendingVersion = new AtomicLong();
 
     private final InternalScheduler[] waitingSchedulers;
     private final RedoLog redoLog;
@@ -90,6 +92,18 @@ public abstract class LogSyncService extends Thread {
 
     public AtomicLong getRedoLogRecordCount() {
         return redoLogRecordCount;
+    }
+
+    public long getPendingVersion() {
+        return pendingVersion.get();
+    }
+
+    private void publishPendingTransaction() {
+        pendingVersion.incrementAndGet();
+    }
+
+    public int getServiceIndex() {
+        return redoLog.getSyncServiceIndex();
     }
 
     public InternalScheduler[] getWaitingSchedulers() {
@@ -193,10 +207,41 @@ public abstract class LogSyncService extends Thread {
         }
     }
 
-    private void wakeUp(InternalScheduler scheduler) {
+    // 入队阶段先把所有相关 service 的计数和 scheduler 注册好，再让 pt 对其他线程可见，
+    // 避免某个 service 先看到 pt 并扣减计数时本 service 的计数还没有增加。
+    private void registerPendingTransaction(InternalScheduler scheduler) {
         waitingSchedulers[scheduler.getId()] = scheduler;
         redoLogRecordCount.getAndIncrement();
-        wakeUp();
+    }
+
+    private void releaseRegistration(PendingTransaction pt) {
+        if (pt.claimServiceAccounting(getServiceIndex())) {
+            decrementRedoLogRecordCount();
+            wakeUp();
+        }
+    }
+
+    /**
+     * Reconcile one failed/synced pending transaction for this service.
+     * Called by the failing service for every service involved in the
+     * transaction so each service decrements its redoLogRecordCount exactly
+     * once and stops waiting for a transaction that will never complete.
+     */
+    public void reconcileFailedTransaction(PendingTransaction pt) {
+        if (pt.claimServiceAccounting(getServiceIndex())) {
+            decrementRedoLogRecordCount();
+            wakeUp();
+        }
+    }
+
+    public boolean decrementRedoLogRecordCount() {
+        while (true) {
+            long c = redoLogRecordCount.get();
+            if (c <= 0)
+                return false;
+            if (redoLogRecordCount.compareAndSet(c, c - 1))
+                return true;
+        }
     }
 
     public abstract void asyncWrite(AOTransaction t, RedoLogRecord r);
@@ -212,21 +257,42 @@ public abstract class LogSyncService extends Thread {
             latch = new CountDownLatch(1);
             scheduler.setLatch(latch);
         }
-        scheduler.addPendingTransaction(pt);
 
         LogSyncService[] logSyncServices = t.transactionEngine.getLogSyncServices();
         UndoLog undoLog = ((RedoLogRecord) pt.getRedoLogRecord()).getUndoLog();
         if (undoLog == null)
             undoLog = t.getUndoLog();
         Set<Integer> serviceIndexs = undoLog.getRedoLogServiceIndexs();
-        for (int i : serviceIndexs) {
-            // 不用写RedoLog的内存表直接返回
-            if (i < 0 && serviceIndexs.size() == 1) {
-                pt.setSynced(true);
-                return;
-            }
-            logSyncServices[i].wakeUp(scheduler);
+        // 不用写RedoLog的内存表直接返回
+        if (serviceIndexs == null || serviceIndexs.isEmpty()
+                || (serviceIndexs.size() == 1 && serviceIndexs.contains(Integer.valueOf(-1)))) {
+            scheduler.addPendingTransaction(pt);
+            pt.setSynced(true);
+            return;
         }
+        LogSyncService[] registered = new LogSyncService[serviceIndexs.size()];
+        int registeredCount = 0;
+        try {
+            for (int i : serviceIndexs) {
+                if (i >= 0) {
+                    LogSyncService service = logSyncServices[i];
+                    service.registerPendingTransaction(scheduler);
+                    registered[registeredCount++] = service;
+                }
+            }
+            // 必须在把pt暴露给调度器/save线程之前标记redo已提交：
+            // 否则并发rollback可能读到redoLogSubmitted=false而漏写abort marker。
+            t.markRedoLogSubmitted();
+            scheduler.addPendingTransaction(pt);
+            for (int i = 0; i < registeredCount; i++)
+                registered[i].publishPendingTransaction();
+        } catch (Throwable e) {
+            for (int i = 0; i < registeredCount; i++)
+                registered[i].releaseRegistration(pt);
+            throw toRuntime(e);
+        }
+        for (int i = 0; i < registeredCount; i++)
+            registered[i].wakeUp();
 
         if (latch != null) {
             scheduler.await();
@@ -288,15 +354,13 @@ public abstract class LogSyncService extends Thread {
 
         @Override
         public void asyncWrite(AOTransaction t, RedoLogRecord r) {
-            if (r instanceof LocalTransactionRLR) {
-                UndoLog ul = ((LocalTransactionRLR) r).getUndoLog();
-                // 重复提交时redo log已经写过，由第一次提交负责回调和fsync，
-                // 否则重复的PendingTransaction完成时会把下一条语句的事务清空
-                if (ul != null && ul.isRedoLogSubmitted())
-                    return;
-                if (ul != null)
-                    ul.setRedoLogSubmitted();
-            }
+            // 兼容LobSave包装层(它的getUndoLog会委托给里面的LocalTransactionRLR)，
+            // 不能只判断r instanceof LocalTransactionRLR，否则LOB事务重复提交仍会跑两次。
+            UndoLog ul = r.getUndoLog();
+            // 重复提交时redo log已经写过，由第一次提交负责回调和fsync，
+            // 否则重复的PendingTransaction完成时会把下一条语句的事务清空
+            if (ul != null && !ul.trySetRedoLogSubmitted())
+                return;
             addPendingTransaction(new PendingTransaction(t, r, nextLogId()), t);
         }
 
@@ -310,9 +374,21 @@ public abstract class LogSyncService extends Thread {
             try {
                 latch.await();
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw DbException.convert(e);
             }
+            // 提交副作用/日志同步失败由fsync线程记录在PendingTransaction上，
+            // 必须传回阻塞等待的提交线程，让它回滚并抛错，不能静默成功。
+            Throwable failure = pt.getError();
+            if (failure != null)
+                throw toRuntime(failure);
         }
+    }
+
+    private static RuntimeException toRuntime(Throwable t) {
+        if (t instanceof RuntimeException)
+            return (RuntimeException) t;
+        return DbException.convert(t);
     }
 
     // 事务不需要等到数据fsync到硬盘就能提前给客户端发回响应消息

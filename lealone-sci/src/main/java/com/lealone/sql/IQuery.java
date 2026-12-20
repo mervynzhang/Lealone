@@ -15,6 +15,14 @@ public interface IQuery {
 
     Result query(int maxRows);
 
+    /**
+     * Execute the query for an internal/nested consumer without reading or populating the
+     * shared result cache. Statements that do not implement result caching just run normally.
+     */
+    default Result queryNoCache(int maxRows) {
+        return query(maxRows);
+    }
+
     String getPlanSQL();
 
     List<? extends CommandParameter> getParameters();

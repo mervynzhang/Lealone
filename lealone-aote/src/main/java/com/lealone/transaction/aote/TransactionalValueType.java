@@ -157,6 +157,11 @@ public class TransactionalValueType implements StorageDataType {
     }
 
     @Override
+    public int getMetaVersion() {
+        return valueType.getMetaVersion();
+    }
+
+    @Override
     public boolean isTransactional() {
         return true;
     }

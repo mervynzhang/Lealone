@@ -709,11 +709,14 @@ public class BTreeMap<K, V> extends StorageMapBase<K, V> {
     }
 
     @Override
-    public void writeRedoLog(ByteBuffer log) {
+    public boolean writeRedoLog(ByteBuffer log) {
         sharedLock.lock();
         try {
-            if (!isClosed())
-                btreeStorage.writeRedoLog(log);
+            if (isClosed())
+                throw DataUtils.newIllegalStateException(DataUtils.ERROR_CLOSED,
+                        "This map is closed");
+            btreeStorage.writeRedoLog(log);
+            return true;
         } finally {
             sharedLock.unlock();
         }
@@ -730,11 +733,19 @@ public class BTreeMap<K, V> extends StorageMapBase<K, V> {
     }
 
     @Override
-    public void sync() {
+    public boolean sync() {
         sharedLock.lock();
         try {
-            if (!isClosed())
-                btreeStorage.sync();
+            if (isClosed())
+                throw DataUtils.newIllegalStateException(DataUtils.ERROR_CLOSED,
+                        "This map is closed");
+            btreeStorage.sync();
+            // 与panic closeImmediately等不经过exclusiveLock的关闭路径并发时，
+            // sync返回前再检查一次，closed后由调用方走sidecar fallback
+            if (isClosed())
+                throw DataUtils.newIllegalStateException(DataUtils.ERROR_CLOSED,
+                        "This map is closed");
+            return true;
         } finally {
             sharedLock.unlock();
         }
@@ -776,8 +787,24 @@ public class BTreeMap<K, V> extends StorageMapBase<K, V> {
         this.lastTransactionId = lastTransactionId;
     }
 
+    private long lastRedoEpoch = 0;
+
+    @Override
+    public long getLastRedoEpoch() {
+        return lastRedoEpoch;
+    }
+
+    @Override
+    public void setLastRedoEpoch(long lastRedoEpoch) {
+        this.lastRedoEpoch = lastRedoEpoch;
+    }
+
     @Override
     public boolean validateRedoLog(long lastTransactionId) {
         return btreeStorage.validateRedoLog(lastTransactionId);
+    }
+
+    public boolean validateRedoLog(long epoch, long lastTransactionId) {
+        return btreeStorage.validateRedoLog(epoch, lastTransactionId);
     }
 }

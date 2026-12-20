@@ -13,6 +13,19 @@ import com.lealone.transaction.Transaction;
 
 public interface InternalSession extends Session {
 
+    ThreadLocal<InternalSession> CURRENT_EXECUTING_SESSION = new ThreadLocal<>();
+
+    static InternalSession getCurrentExecutingSession() {
+        return CURRENT_EXECUTING_SESSION.get();
+    }
+
+    static void setCurrentExecutingSession(InternalSession session) {
+        if (session == null)
+            CURRENT_EXECUTING_SESSION.remove();
+        else
+            CURRENT_EXECUTING_SESSION.set(session);
+    }
+
     public default SessionStatus getStatus() {
         return SessionStatus.TRANSACTION_NOT_START;
     }
@@ -24,6 +37,10 @@ public interface InternalSession extends Session {
     }
 
     default Transaction getTransaction() {
+        return null;
+    }
+
+    default Transaction peekTransaction() {
         return null;
     }
 

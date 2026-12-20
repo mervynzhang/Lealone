@@ -37,16 +37,21 @@ public class UndoLog {
     private StorageMap<?, ?> lastMap; // 在大多数场景下，一个事务只涉及一张表，所以不需要增加到maps字段
     private Set<Integer> redoLogServiceIndexs;
     private int lastLogServiceIndex = -1;
+    private volatile long redoEpoch = Long.MIN_VALUE;
 
     // 同一条语句可能被重复commit，一个事务的redo log只需要提交一次
-    private boolean redoLogSubmitted;
+    private final AtomicBoolean redoLogSubmitted = new AtomicBoolean(false);
 
     public boolean isRedoLogSubmitted() {
-        return redoLogSubmitted;
+        return redoLogSubmitted.get();
     }
 
     public void setRedoLogSubmitted() {
-        redoLogSubmitted = true;
+        redoLogSubmitted.set(true);
+    }
+
+    public boolean trySetRedoLogSubmitted() {
+        return redoLogSubmitted.compareAndSet(false, true);
     }
 
     public UndoLog(AOTransaction t) {
@@ -75,6 +80,19 @@ public class UndoLog {
 
     public long getTransactionId() {
         return t.getTransactionId();
+    }
+
+    public void captureRedoEpoch(long epoch) {
+        this.redoEpoch = epoch;
+    }
+
+    public long getRedoEpoch() {
+        long epoch = redoEpoch;
+        if (epoch == Long.MIN_VALUE) {
+            epoch = t.transactionEngine.getRedoEpoch();
+            redoEpoch = epoch;
+        }
+        return epoch;
     }
 
     public boolean isMultiMaps() {
@@ -168,12 +186,39 @@ public class UndoLog {
     }
 
     public int commit(AOTransactionEngine te) {
+        // 两阶段提交：先预捕获所有记录可回滚状态，再执行可回滚的logical commit。
+        // 页面物理删除/内存统计等不可逆动作延迟到AOTransaction进入COMMITTED
+        // 之后的commitFinalize，避免发布后失败时主表留下无法回滚的半提交状态。
         UndoLogRecord r = first;
+        while (r != null) {
+            r.preCommit(te);
+            r = r.next;
+        }
+        r = first;
         while (r != null) {
             r.commit(te);
             r = r.next;
         }
         return logId;
+    }
+
+    public RuntimeException commitFinalize(AOTransactionEngine te) {
+        RuntimeException firstError = null;
+        UndoLogRecord r = first;
+        while (r != null) {
+            try {
+                r.commitFinalize(te);
+            } catch (Throwable t) {
+                RuntimeException e = t instanceof RuntimeException ? (RuntimeException) t
+                        : new RuntimeException(t);
+                if (firstError == null)
+                    firstError = e;
+                else if (firstError != e)
+                    firstError.addSuppressed(e);
+            }
+            r = r.next;
+        }
+        return firstError;
     }
 
     public void rollbackTo(AOTransactionEngine te, int toLogId) {

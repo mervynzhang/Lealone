@@ -8,6 +8,8 @@ package com.lealone.db.lock;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.lealone.db.session.InternalSession;
+import com.lealone.db.session.Session;
+import com.lealone.db.scheduler.SchedulerThread;
 import com.lealone.storage.page.PageListener;
 import com.lealone.transaction.Transaction;
 
@@ -47,13 +49,28 @@ public abstract class Lock {
     }
 
     public boolean tryLock(Transaction t, Object key, Object oldValue) {
-        InternalSession session = t.getSession();
+        InternalSession ownerSession = t.getSession();
+        InternalSession session = ownerSession;
+        try {
+            Session current = InternalSession.getCurrentExecutingSession();
+            if (current == null || current == ownerSession)
+                current = SchedulerThread.currentSession();
+            if (current instanceof InternalSession && current != ownerSession
+                    && ((InternalSession) current).peekTransaction() == t) {
+                // A trigger/nested session shares the parent transaction; lock
+                // wait state must be recorded on the session actually executing
+                // the statement, while the lock itself belongs to the owner
+                // session's stack.
+                session = (InternalSession) current;
+            }
+        } catch (Throwable ignore) {
+        }
         while (true) {
             // 首次调用tryLock时为null
             if (ref.get() == NULL) {
                 LockOwner owner = createLockOwner(t, oldValue);
                 if (ref.compareAndSet(NULL, owner)) {
-                    addLock(session, t);
+                    addLock(ownerSession, t);
                     return true;
                 }
             }
