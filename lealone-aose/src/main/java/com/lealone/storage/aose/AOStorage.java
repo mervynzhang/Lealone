@@ -55,6 +55,20 @@ public class AOStorage extends StorageBase {
         return AOStorageEngine.NAME;
     }
 
+    @Override
+    public boolean hasMap(String name) {
+        if (super.hasMap(name)) {
+            return true;
+        }
+        if (!isInMemory()) {
+            String storagePath = getStoragePath();
+            if (storagePath != null && name != null) {
+                return FileUtils.exists(storagePath + "/" + name);
+            }
+        }
+        return false;
+    }
+
     public boolean isReadOnly() {
         return config.containsKey(DbSetting.READ_ONLY.name());
     }
