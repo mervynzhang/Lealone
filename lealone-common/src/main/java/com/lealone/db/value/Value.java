@@ -40,6 +40,22 @@ import com.lealone.db.result.SimpleResultSet;
  */
 public abstract class Value implements Comparable<Value> {
 
+    private static final ThreadLocal<Boolean> PG_BYTEA_MODE = new ThreadLocal<>();
+
+    public static boolean setPgByteaMode(boolean enabled) {
+        boolean old = Boolean.TRUE.equals(PG_BYTEA_MODE.get());
+        if (enabled) {
+            PG_BYTEA_MODE.set(Boolean.TRUE);
+        } else if (old) {
+            PG_BYTEA_MODE.remove();
+        }
+        return old;
+    }
+
+    public static boolean isPgByteaMode() {
+        return Boolean.TRUE.equals(PG_BYTEA_MODE.get());
+    }
+
     /**
      * The data type is unknown at this time.
      */
@@ -818,10 +834,20 @@ public abstract class Value implements Comparable<Value> {
                     (byte) x });
         }
         default: {
+            if (!isPgByteaMode()) {
+                return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(getTrimmedString()));
+            }
             String s = getString();
             if (s.length() >= 2 && s.charAt(0) == '\\'
                     && (s.charAt(1) == 'x' || s.charAt(1) == 'X')) {
-                return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(s.substring(2)));
+                StringBuilder hex = new StringBuilder(s.length());
+                for (int i = 2; i < s.length(); i++) {
+                    char c = s.charAt(i);
+                    if (!Character.isWhitespace(c)) {
+                        hex.append(c);
+                    }
+                }
+                return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(hex.toString()));
             }
             // PostgreSQL bytea textual representation without \x prefix is the
             // escape format: printable bytes are literal and non-printable bytes
@@ -1067,37 +1093,38 @@ public abstract class Value implements Comparable<Value> {
 
     private static byte[] decodePgByteaEscape(String s) {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(s.length());
-        for (int i = 0; i < s.length(); i++) {
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
             char c = s.charAt(i);
             if (c != '\\') {
-                if (c > 0xff) {
-                    throw DbException.getInvalidValueException("bytea escape", s);
+                if (c <= 0x7f) {
+                    out.write(c);
+                } else {
+                    byte[] utf8 = String.valueOf(c)
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    out.write(utf8, 0, utf8.length);
                 }
-                out.write(c);
                 continue;
             }
-            if (i + 1 >= s.length()) {
+            if (i + 1 >= n) {
                 throw DbException.getInvalidValueException("bytea escape", s);
             }
-            char e = s.charAt(++i);
+            char e = s.charAt(i + 1);
             if (e == '\\') {
                 out.write('\\');
+                i++;
             } else if (e >= '0' && e <= '7') {
-                int value = e - '0';
-                int digits = 1;
-                while (digits < 3 && i + 1 < s.length()) {
-                    char n = s.charAt(i + 1);
-                    if (n < '0' || n > '7') {
-                        break;
-                    }
-                    value = (value << 3) | (n - '0');
-                    i++;
-                    digits++;
+                if (i + 3 >= n || s.charAt(i + 2) < '0' || s.charAt(i + 2) > '7'
+                        || s.charAt(i + 3) < '0' || s.charAt(i + 3) > '7') {
+                    throw DbException.getInvalidValueException("bytea escape", s);
                 }
+                int value = ((e - '0') << 6) | ((s.charAt(i + 2) - '0') << 3)
+                        | (s.charAt(i + 3) - '0');
                 if (value > 0xff) {
                     throw DbException.getInvalidValueException("bytea escape", s);
                 }
                 out.write(value);
+                i += 3;
             } else {
                 throw DbException.getInvalidValueException("bytea escape", s);
             }
