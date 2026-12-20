@@ -2721,7 +2721,7 @@ public class ServerSession extends SessionBase implements InternalSession {
                 }
             }, -1);
 
-    private void endYieldableCommand() {
+    private synchronized void endYieldableCommand() {
         yieldableCommand = null;
         // 语句结束了，等锁状态一起清掉，避免下一条语句用到上一条语句的等待起点
         reset();
@@ -2829,7 +2829,7 @@ public class ServerSession extends SessionBase implements InternalSession {
                         || sessionStatus == SessionStatus.RETRYING_RETURN_ACK)) {
             if (timeoutListener != null) {
                 DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
-                timeoutListener.onTimeout(yieldableCommand, e);
+                timeoutListener.onTimeout(c, e);
                 if (sharedTransactionParent != null) {
                     retryForLockTimeout();
                 } else {
@@ -2848,7 +2848,7 @@ public class ServerSession extends SessionBase implements InternalSession {
             if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt) {
                 if (timeoutListener != null) {
                     DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
-                    timeoutListener.onTimeout(yieldableCommand, e);
+                    timeoutListener.onTimeout(c, e);
                     if (sharedTransactionParent != null) {
                         retryForLockTimeout();
                     } else {
@@ -2865,7 +2865,7 @@ public class ServerSession extends SessionBase implements InternalSession {
                 DbException e = buildLockTimeoutError();
                 if (e != null) {
                     if (timeoutListener != null)
-                        timeoutListener.onTimeout(yieldableCommand, e);
+                        timeoutListener.onTimeout(c, e);
                     if (sharedTransactionParent != null) {
                         // Non-destructive timeout signal; the executing child
                         // thread will surface the error and roll back its command.
@@ -2884,7 +2884,7 @@ public class ServerSession extends SessionBase implements InternalSession {
         case STATEMENT_RUNNING:
             return null;
         }
-        return yieldableCommand;
+        return c;
     }
 
     // 当前事务申请锁失败被挂起时，只是把session变成等待状态，然后用lockedByTransaction指向占有锁的事务，
