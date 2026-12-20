@@ -30,6 +30,9 @@ public class IndexRebuilder implements Runnable {
     private final ServerSession session;
     private final Table table;
     private final Index index;
+    private final boolean synchronous;
+    private final boolean ownsSession;
+    private Transaction buildOwnerTransaction;
     private final AtomicReference<Throwable> error = new AtomicReference<>();
 
     private int rowCount;
@@ -45,12 +48,31 @@ public class IndexRebuilder implements Runnable {
     private ArrayList<Transaction> initialActiveWriters = new ArrayList<>();
 
     public IndexRebuilder(ServerSession session, Table table, Index index) {
+        this(session, table, index, false);
+    }
+
+    public IndexRebuilder(ServerSession session, Table table, Index index, boolean synchronous) {
         this.table = table;
         this.index = index;
-        // 在新的session中执行
-        Database db = table.getDatabase();
-        this.session = db.createSession(db.getSystemUser(), session.getScheduler());
-        this.session.setFastPath(true);
+        this.synchronous = synchronous;
+        if (synchronous) {
+            // Explicit transaction: build inside the owning transaction so its
+            // uncommitted rows are visible and index entries commit/rollback
+            // together with the DDL transaction.
+            this.session = session;
+            this.ownsSession = false;
+            try {
+                this.buildOwnerTransaction = session.peekTransaction();
+            } catch (RuntimeException e) {
+                this.buildOwnerTransaction = null;
+            }
+        } else {
+            // 在新的session中执行
+            Database db = table.getDatabase();
+            this.session = db.createSession(db.getSystemUser(), session.getScheduler());
+            this.session.setFastPath(true);
+            this.ownsSession = true;
+        }
     }
 
     public void rebuild() {
@@ -65,20 +87,70 @@ public class IndexRebuilder implements Runnable {
             }
             Index scan = table.getScanIndex(session);
             initialActiveWriters = table.snapshotActiveWriteTransactions();
+            if (synchronous && buildOwnerTransaction != null) {
+                for (int i = initialActiveWriters.size() - 1; i >= 0; i--) {
+                    Transaction writer = initialActiveWriters.get(i);
+                    boolean same = writer == buildOwnerTransaction;
+                    boolean active;
+                    try {
+                        active = writer != null && !writer.isClosed();
+                    } catch (RuntimeException e) {
+                        active = false;
+                    }
+                    if (same || !active) {
+                        initialActiveWriters.remove(i);
+                    }
+                }
+            }
             rowCount = MathUtils.convertLongToInt(table.getRowCount(session));
             cursor = scan.find(session, null, null);
             scanPendingEpoch = index instanceof HashIndex
                     ? ((HashIndex<?>) index).getPendingCommitRollbackEpoch()
                     : -1L;
-            task = new AsyncPeriodicTask(0, 100, this);
-            session.getScheduler().addPeriodicTask(task);
+            if (!synchronous) {
+                task = new AsyncPeriodicTask(0, 100, this);
+                session.getScheduler().addPeriodicTask(task);
+            }
         } catch (RuntimeException e) {
             index.setBuilding(false);
-            try {
-                session.close();
-            } catch (Throwable ignore) {
+            if (ownsSession) {
+                try {
+                    session.close();
+                } catch (Throwable ignore) {
+                }
             }
             throw e;
+        }
+        if (synchronous) {
+            boolean oldFastPath = session.isFastPath();
+            session.setFastPath(true);
+            try {
+                runSynchronous();
+            } finally {
+                session.setFastPath(oldFastPath);
+            }
+        }
+    }
+
+    private void runSynchronous() {
+        int spins = 0;
+        while (index.isBuilding() && !index.isClosed() && !index.isInvalid()) {
+            if (failure != null) {
+                break;
+            }
+            run();
+            if (!index.isBuilding() || index.isClosed() || index.isInvalid()) {
+                break;
+            }
+            if (failure != null) {
+                break;
+            }
+            if (++spins > 1_000_000) {
+                index.setBuilding(false);
+                throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                        "index build did not converge: " + index.getName());
+            }
+            Thread.yield();
         }
     }
 
@@ -90,9 +162,11 @@ public class IndexRebuilder implements Runnable {
             session.getScheduler().removePeriodicTask(task);
             task = null;
         }
-        try {
-            session.close();
-        } catch (Throwable ignore) {
+        if (ownsSession) {
+            try {
+                session.close();
+            } catch (Throwable ignore) {
+            }
         }
     }
 
@@ -214,7 +288,7 @@ public class IndexRebuilder implements Runnable {
                 if ((++i & 127) == 0) {
                     database.setProgress(DatabaseEventListener.STATE_CREATE_INDEX, n,
                             MathUtils.convertLongToInt(i), rowCount);
-                    if (session.getScheduler().yieldIfNeeded(null))
+                    if (!synchronous && session.getScheduler().yieldIfNeeded(null))
                         return;
                 }
             }
@@ -427,7 +501,9 @@ public class IndexRebuilder implements Runnable {
                 index.remove(session);
             }
             table.getSchema().remove(session, index, lock);
-            session.commit();
+            if (!synchronous) {
+                session.commit();
+            }
         } catch (Throwable e2) {
             // this could happen, for example on failure in the storage
             // but if that is not the case it means
@@ -443,12 +519,14 @@ public class IndexRebuilder implements Runnable {
             // 由下一次periodic tick重试清理；不能onComplete或把failure清掉。
             return false;
         }
-        if (task != null) {
+        if (task != null || synchronous) {
             onComplete();
         } else {
             index.setBuilding(false);
             index.setLastIndexedRowKey(null);
-            session.close();
+            if (ownsSession) {
+                session.close();
+            }
         }
         failure = null;
         return true;

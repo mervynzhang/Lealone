@@ -535,7 +535,16 @@ public class StandardTable extends Table {
             // 可以边构建边查询
             if (index.needRebuild()) {
                 if (getRowCountApproximation() > 0) {
-                    new IndexRebuilder(session, this, index).rebuild();
+                    boolean synchronousBuild = false;
+                    if (session != null && !session.isAutoCommit()
+                            && index instanceof StandardSecondaryIndex) {
+                        try {
+                            Transaction tx = session.peekTransaction();
+                            synchronousBuild = tx != null && !tx.isClosed();
+                        } catch (RuntimeException ignore) {
+                        }
+                    }
+                    new IndexRebuilder(session, this, index, synchronousBuild).rebuild();
                 } else if (index instanceof StandardSecondaryIndex) {
                     ((StandardSecondaryIndex) index).writeBuildCompletionMarker();
                 }

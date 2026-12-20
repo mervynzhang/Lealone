@@ -362,6 +362,12 @@ public class Sequence extends SchemaObjectBase {
      * {@code isCalled} is false). Bounds, CYCLE and exhausted state are honored.
      */
     public void applySetval(long setval, boolean isCalled) {
+        // The persisted metadata is rewritten by schema.update() from
+        // getCreateSQL(); reset the flush dedup baseline so the next nextval
+        // writes the new margin instead of being treated as already flushed.
+        hasFlushed = false;
+        lastFlushValueWithMargin = 0;
+        lastFlushOutOfBounds = false;
         if (setval < minValue || setval > maxValue) {
             throw DbException.get(ErrorCode.SEQUENCE_ATTRIBUTES_INVALID, getName(),
                     String.valueOf(setval), String.valueOf(minValue), String.valueOf(maxValue),
