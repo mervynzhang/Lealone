@@ -33,12 +33,45 @@ import com.lealone.db.Constants;
 import com.lealone.db.SysProperties;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.result.SimpleResultSet;
+import com.lealone.db.scheduler.SchedulerThread;
 
 /**
  * This is the base class for all value classes.
  * It provides conversion and comparison methods.
  */
 public abstract class Value implements Comparable<Value> {
+
+    private static final ThreadLocal<Object> PG_BYTEA_OWNER = new ThreadLocal<>();
+
+    public static Object setPgByteaMode(boolean enabled, Object owner) {
+        Object old = PG_BYTEA_OWNER.get();
+        if (enabled) {
+            PG_BYTEA_OWNER.set(owner != null ? owner : Boolean.TRUE);
+        } else {
+            PG_BYTEA_OWNER.remove();
+        }
+        return old;
+    }
+
+    public static void restorePgByteaMode(Object oldOwner) {
+        if (oldOwner == null) {
+            PG_BYTEA_OWNER.remove();
+        } else {
+            PG_BYTEA_OWNER.set(oldOwner);
+        }
+    }
+
+    public static boolean isPgByteaMode() {
+        Object owner = PG_BYTEA_OWNER.get();
+        if (owner == null) {
+            return false;
+        }
+        // On a shared scheduler thread another session's command may be
+        // executed while RESTORE is in progress; only the owning session gets
+        // PostgreSQL bytea semantics.
+        Object current = SchedulerThread.currentSession();
+        return current == null || current == owner;
+    }
 
     /**
      * The data type is unknown at this time.
@@ -817,8 +850,27 @@ public abstract class Value implements Comparable<Value> {
                     (byte) (x >> 8),
                     (byte) x });
         }
-        default:
-            return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(getTrimmedString()));
+        default: {
+            if (!isPgByteaMode()) {
+                return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(getTrimmedString()));
+            }
+            String s = getString();
+            if (s.length() >= 2 && s.charAt(0) == '\\'
+                    && (s.charAt(1) == 'x' || s.charAt(1) == 'X')) {
+                StringBuilder hex = new StringBuilder(s.length());
+                for (int i = 2; i < s.length(); i++) {
+                    char c = s.charAt(i);
+                    if (!Character.isWhitespace(c)) {
+                        hex.append(c);
+                    }
+                }
+                return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(hex.toString()));
+            }
+            // PostgreSQL bytea textual representation without \x prefix is the
+            // escape format: printable bytes are literal and non-printable bytes
+            // are written as \ooo / \\.
+            return ValueBytes.getNoCopy(decodePgByteaEscape(s));
+        }
         }
     }
 
@@ -1054,6 +1106,49 @@ public abstract class Value implements Comparable<Value> {
      */
     public Value convertPrecision(long precision, boolean force) {
         return this;
+    }
+
+    private static byte[] decodePgByteaEscape(String s) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(s.length());
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c != '\\') {
+                if (c <= 0x7f) {
+                    out.write(c);
+                } else {
+                    int cp = s.codePointAt(i);
+                    byte[] utf8 = new String(Character.toChars(cp))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    out.write(utf8, 0, utf8.length);
+                    i += Character.charCount(cp) - 1;
+                }
+                continue;
+            }
+            if (i + 1 >= n) {
+                throw DbException.getInvalidValueException("bytea escape", s);
+            }
+            char e = s.charAt(i + 1);
+            if (e == '\\') {
+                out.write('\\');
+                i++;
+            } else if (e >= '0' && e <= '7') {
+                if (i + 3 >= n || s.charAt(i + 2) < '0' || s.charAt(i + 2) > '7'
+                        || s.charAt(i + 3) < '0' || s.charAt(i + 3) > '7') {
+                    throw DbException.getInvalidValueException("bytea escape", s);
+                }
+                int value = ((e - '0') << 6) | ((s.charAt(i + 2) - '0') << 3)
+                        | (s.charAt(i + 3) - '0');
+                if (value > 0xff) {
+                    throw DbException.getInvalidValueException("bytea escape", s);
+                }
+                out.write(value);
+                i += 3;
+            } else {
+                throw DbException.getInvalidValueException("bytea escape", s);
+            }
+        }
+        return out.toByteArray();
     }
 
     private static byte convertToByte(long x) {

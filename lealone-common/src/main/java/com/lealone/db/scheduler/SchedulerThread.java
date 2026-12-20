@@ -10,6 +10,7 @@ import com.lealone.db.session.Session;
 public class SchedulerThread extends Thread {
 
     private final static ThreadLocal<Scheduler> threadLocal = new ThreadLocal<>();
+    private final static ThreadLocal<Session> currentThreadSession = new ThreadLocal<>();
 
     private final Scheduler scheduler;
 
@@ -27,7 +28,25 @@ public class SchedulerThread extends Thread {
         if (t instanceof SchedulerThread) {
             return ((SchedulerThread) t).getScheduler().getCurrentSession();
         } else {
-            return null;
+            return currentThreadSession.get();
+        }
+    }
+
+    public static Session pushCurrentSession(Session session) {
+        Session old = currentThreadSession.get();
+        if (session == null) {
+            currentThreadSession.remove();
+        } else {
+            currentThreadSession.set(session);
+        }
+        return old;
+    }
+
+    public static void restoreCurrentSession(Session old) {
+        if (old == null) {
+            currentThreadSession.remove();
+        } else {
+            currentThreadSession.set(old);
         }
     }
 

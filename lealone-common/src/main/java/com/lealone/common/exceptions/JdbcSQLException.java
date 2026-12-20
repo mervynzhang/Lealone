@@ -40,11 +40,36 @@ public class JdbcSQLException extends SQLException {
      * @param cause the exception that was the reason for this exception
      * @param stackTrace the stack trace
      */
+    private static Throwable sanitizeCause(Throwable cause) {
+        if (cause == null || !DbException.isErrorSqlLimitActive()) {
+            return cause;
+        }
+        return sanitizeCause(cause, new java.util.IdentityHashMap<>());
+    }
+
+    private static Throwable sanitizeCause(Throwable cause,
+            java.util.IdentityHashMap<Throwable, Boolean> seen) {
+        if (cause == null) {
+            return null;
+        }
+        if (seen.put(cause, Boolean.TRUE) != null || seen.size() > 128) {
+            return new RuntimeException(DbException.limitErrorMessage(cause.toString()));
+        }
+        String cm = cause.getMessage();
+        String limited = DbException.limitErrorMessage(cm);
+        Throwable inner = cause.getCause();
+        Throwable sanitizedInner = sanitizeCause(inner, seen);
+        if (limited != cm || sanitizedInner != inner) {
+            return new RuntimeException(limited, sanitizedInner);
+        }
+        return cause;
+    }
+
     public JdbcSQLException(String message, String sql, String state, int errorCode, Throwable cause,
             String stackTrace) {
-        super(message, state, errorCode, cause);
-        this.originalMessage = message;
-        this.cause = cause;
+        super(DbException.limitErrorMessage(message), state, errorCode, sanitizeCause(cause));
+        this.originalMessage = DbException.limitErrorMessage(message);
+        this.cause = super.getCause();
         this.stackTrace = stackTrace;
         setSQL(sql, false);
         buildMessage();

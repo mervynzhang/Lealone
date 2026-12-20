@@ -170,6 +170,8 @@ public class DataType {
                         "NVARCHAR2",
                         "VARCHAR_CASESENSITIVE",
                         "CHARACTER VARYING",
+                        "JSON",
+                        "JSONB",
                         "TID" });
         add(Value.STRING, Types.LONGVARCHAR, "String", createString(true),
                 new String[] { "LONGVARCHAR", "LONGNVARCHAR" });

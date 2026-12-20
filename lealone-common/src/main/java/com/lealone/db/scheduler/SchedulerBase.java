@@ -248,6 +248,37 @@ public abstract class SchedulerBase implements Scheduler {
         periodicTasks.remove(task);
     }
 
+    /**
+     * Pump periodic tasks synchronously from a nested operation that must wait
+     * for a scheduler task (for example waiting for an async index rebuild).
+     */
+    public void runPeriodicTasksNow() {
+        // Scheduler task lists are not thread-safe. Only the scheduler's own
+        // thread may pump them; callers on other threads must wait for the
+        // scheduler thread instead (for example embedded JDBC callers).
+        if (!SchedulerThread.isScheduler() || SchedulerThread.currentScheduler() != this) {
+            return;
+        }
+        runMiscTasks();
+        // Waiting restore code needs prompt progress from index builders even
+        // when the normal 100ms periodic delay has not elapsed yet.
+        if (periodicTasks.isEmpty()) {
+            return;
+        }
+        AsyncPeriodicTask task = periodicTasks.getHead();
+        while (task != null) {
+            try {
+                if (task.isPrompt()) {
+                    task.resetLast();
+                }
+                task.run();
+            } catch (Throwable t) {
+                handleException("Failed to run periodic task: " + task, t);
+            }
+            task = task.next;
+        }
+    }
+
     protected void runPeriodicTasks() {
         if (periodicTasks.isEmpty())
             return;

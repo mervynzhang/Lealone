@@ -69,4 +69,14 @@ public class AsyncPeriodicTask extends LinkableBase<AsyncPeriodicTask> implement
     public void resetLast() {
         last = 0;
     }
+
+    private boolean prompt;
+
+    public boolean isPrompt() {
+        return prompt;
+    }
+
+    public void setPrompt(boolean prompt) {
+        this.prompt = prompt;
+    }
 }

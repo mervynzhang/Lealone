@@ -5,6 +5,8 @@
  */
 package com.lealone.common.exceptions;
 
+import com.lealone.db.scheduler.SchedulerThread;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
@@ -29,6 +31,68 @@ import com.lealone.db.api.ErrorCode;
  * for example in a Comparator.
  */
 public class DbException extends RuntimeException {
+
+    private static final int ERROR_SQL_LIMIT = 512;
+    private static final ThreadLocal<Object> ERROR_SQL_LIMIT_OWNER = new ThreadLocal<>();
+
+    public static Object setErrorSqlLimit(boolean enabled, Object owner) {
+        Object old = ERROR_SQL_LIMIT_OWNER.get();
+        if (enabled) {
+            ERROR_SQL_LIMIT_OWNER.set(owner != null ? owner : Boolean.TRUE);
+        } else {
+            ERROR_SQL_LIMIT_OWNER.remove();
+        }
+        return old;
+    }
+
+    public static void restoreErrorSqlLimit(Object oldOwner) {
+        if (oldOwner == null) {
+            ERROR_SQL_LIMIT_OWNER.remove();
+        } else {
+            ERROR_SQL_LIMIT_OWNER.set(oldOwner);
+        }
+    }
+
+    public static boolean isErrorSqlLimitActive() {
+        Object owner = ERROR_SQL_LIMIT_OWNER.get();
+        if (owner == null) {
+            return false;
+        }
+        Object current = SchedulerThread.currentSession();
+        return current == null || current == owner;
+    }
+
+    public static String limitErrorMessage(String message) {
+        if (message == null || !isErrorSqlLimitActive() || message.length() <= ERROR_SQL_LIMIT) {
+            return message;
+        }
+        return message.substring(0, ERROR_SQL_LIMIT) + "...";
+    }
+
+    public static String limitErrorSql(String sql) {
+        if (sql == null || !isErrorSqlLimitActive() || sql.length() <= ERROR_SQL_LIMIT) {
+            return sql;
+        }
+        int nl = sql.indexOf('\n');
+        String first = nl >= 0 && nl < ERROR_SQL_LIMIT ? sql.substring(0, nl) : sql;
+        if (first.length() > ERROR_SQL_LIMIT) {
+            first = first.substring(0, ERROR_SQL_LIMIT);
+        }
+        return first + "...";
+    }
+
+    public static String limitSyntaxErrorSql(String sql, int index) {
+        if (sql == null || !isErrorSqlLimitActive() || sql.length() <= ERROR_SQL_LIMIT) {
+            return sql;
+        }
+        int start = Math.max(0, index - 200);
+        int end = Math.min(sql.length(), start + ERROR_SQL_LIMIT);
+        start = Math.max(0, end - ERROR_SQL_LIMIT);
+        String snippet = sql.substring(start, end);
+        int relIndex = Math.max(0, Math.min(snippet.length(), index - start));
+        String withAsterisk = StringUtils.addAsterisk(snippet, relIndex);
+        return (start > 0 ? "..." : "") + withAsterisk + (end < sql.length() ? "..." : "");
+    }
 
     private static final long serialVersionUID = 1L;
 
@@ -132,12 +196,25 @@ public class DbException extends RuntimeException {
     }
 
     public DbException addSQL(String sql) {
+        sql = limitErrorSql(sql);
         SQLException e = getSQLException();
         if (e instanceof JdbcSQLException) {
             JdbcSQLException j = (JdbcSQLException) e;
             if (j.getSQL() == null) {
                 j.setSQL(sql);
             }
+            return this;
+        }
+        e = new JdbcSQLException(e.getMessage(), sql, e.getSQLState(), e.getErrorCode(), e, null);
+        return new DbException(e);
+    }
+
+    public DbException replaceSQL(String sql) {
+        sql = limitErrorSql(sql);
+        SQLException e = getSQLException();
+        if (e instanceof JdbcSQLException) {
+            JdbcSQLException j = (JdbcSQLException) e;
+            j.setSQL(sql);
             return this;
         }
         e = new JdbcSQLException(e.getMessage(), sql, e.getSQLState(), e.getErrorCode(), e, null);
@@ -196,6 +273,10 @@ public class DbException extends RuntimeException {
      * @return the exception
      */
     public static DbException getSyntaxError(String sql, int index) {
+        if (isErrorSqlLimitActive() && sql != null && sql.length() > ERROR_SQL_LIMIT) {
+            sql = limitSyntaxErrorSql(sql, index);
+            return get(ErrorCode.SYNTAX_ERROR_1, sql);
+        }
         sql = StringUtils.addAsterisk(sql, index);
         return get(ErrorCode.SYNTAX_ERROR_1, sql);
     }
@@ -209,6 +290,10 @@ public class DbException extends RuntimeException {
      * @return the exception
      */
     public static DbException getSyntaxError(String sql, int index, String message) {
+        if (isErrorSqlLimitActive() && sql != null && sql.length() > ERROR_SQL_LIMIT) {
+            sql = limitSyntaxErrorSql(sql, index);
+            return new DbException(getJdbcSQLException(ErrorCode.SYNTAX_ERROR_2, null, sql, message));
+        }
         sql = StringUtils.addAsterisk(sql, index);
         return new DbException(getJdbcSQLException(ErrorCode.SYNTAX_ERROR_2, null, sql, message));
     }
@@ -352,6 +437,11 @@ public class DbException extends RuntimeException {
      */
     private static JdbcSQLException getJdbcSQLException(int errorCode, Throwable cause,
             String... params) {
+        if (isErrorSqlLimitActive() && params != null) {
+            for (int i = 0; i < params.length; i++) {
+                params[i] = limitErrorMessage(params[i]);
+            }
+        }
         String sqlState = ErrorCode.getState(errorCode);
         String message = translate(sqlState, params);
         return new JdbcSQLException(message, null, sqlState, errorCode, cause, null);
