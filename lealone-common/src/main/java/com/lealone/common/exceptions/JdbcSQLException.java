@@ -41,12 +41,19 @@ public class JdbcSQLException extends SQLException {
      * @param stackTrace the stack trace
      */
     private static Throwable sanitizeCause(Throwable cause) {
-        if (cause != null && DbException.isErrorSqlLimitActive()) {
-            String cm = cause.getMessage();
-            String limited = DbException.limitErrorMessage(cm);
-            if (limited != cm) {
-                return new RuntimeException(limited, cause.getCause());
-            }
+        return sanitizeCause(cause, 0);
+    }
+
+    private static Throwable sanitizeCause(Throwable cause, int depth) {
+        if (cause == null || !DbException.isErrorSqlLimitActive()) {
+            return cause;
+        }
+        String cm = cause.getMessage();
+        String limited = DbException.limitErrorMessage(cm);
+        Throwable inner = depth < 8 ? cause.getCause() : null;
+        Throwable sanitizedInner = sanitizeCause(inner, depth + 1);
+        if (limited != cm || sanitizedInner != inner) {
+            return new RuntimeException(limited, sanitizedInner);
         }
         return cause;
     }
@@ -55,7 +62,7 @@ public class JdbcSQLException extends SQLException {
             String stackTrace) {
         super(DbException.limitErrorMessage(message), state, errorCode, sanitizeCause(cause));
         this.originalMessage = DbException.limitErrorMessage(message);
-        this.cause = sanitizeCause(cause);
+        this.cause = super.getCause();
         this.stackTrace = stackTrace;
         setSQL(sql, false);
         buildMessage();
