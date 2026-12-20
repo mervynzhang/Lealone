@@ -79,7 +79,7 @@ public class Explain extends ManipulationStatement {
             if (executeCommand) {
                 db.statisticsStart();
                 if (command.isQuery()) {
-                    command.query(maxRows);
+                    command.queryNoCache(maxRows);
                 } else {
                     command.update();
                 }

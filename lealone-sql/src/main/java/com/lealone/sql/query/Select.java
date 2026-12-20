@@ -35,6 +35,7 @@ import com.lealone.db.table.Table;
 import com.lealone.db.value.Value;
 import com.lealone.db.value.ValueNull;
 import com.lealone.sql.PreparedSQLStatement;
+import com.lealone.sql.ParsedSQLStatement;
 import com.lealone.sql.SQLStatement;
 import com.lealone.sql.executor.YieldableBase;
 import com.lealone.sql.expression.Expression;
@@ -342,6 +343,16 @@ public class Select extends Query {
                         "window function in ORDER BY / GROUP BY: " + expressions.get(i).getSQL());
             }
         }
+        for (TableFilter f : filters) {
+            Expression on = f.getJoinCondition();
+            if (on != null && WindowFunction.contains(on)) {
+                throw DbException.getUnsupportedException("window function in JOIN ON");
+            }
+            on = f.getFilterCondition();
+            if (on != null && WindowFunction.contains(on)) {
+                throw DbException.getUnsupportedException("window function in WHERE");
+            }
+        }
         if (!hasWindowFunctions()) {
             return;
         }
@@ -484,6 +495,41 @@ public class Select extends Query {
 
     @Override
     public PreparedSQLStatement prepare() {
+        try {
+            return prepareInternal();
+        } catch (DbException e) {
+            if (!isSchemaChangedDuringPrepare(e) || sql == null) {
+                throw e;
+            }
+            DbException first = e;
+            // DDL on another connection may change the table layout between
+            // parse()/init() (which expands SELECT *) and prepare(). Re-parse
+            // the original SQL instead of exposing a transient "column not
+            // found" error.
+            for (int i = 0; i < 3; i++) {
+                try {
+                    ParsedSQLStatement ps = session.createParser().parse(sql);
+                    if (ps instanceof Select) {
+                        return ((Select) ps).prepareInternal();
+                    }
+                    return ps.prepare();
+                } catch (DbException retryError) {
+                    if (!isSchemaChangedDuringPrepare(retryError)) {
+                        throw retryError;
+                    }
+                }
+            }
+            throw first;
+        }
+    }
+
+    private static boolean isSchemaChangedDuringPrepare(DbException e) {
+        int code = e.getErrorCode();
+        return code == ErrorCode.COLUMN_NOT_FOUND_1
+                || code == ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1;
+    }
+
+    private PreparedSQLStatement prepareInternal() {
         SystemOutline.createNode(SystemOutlineNode.Select_prepare);
         if (isPrepared) {
             // sometimes a subquery is prepared twice (CREATE TABLE AS SELECT)
@@ -610,6 +656,9 @@ public class Select extends Query {
                 }
                 if (isExpressionColumn) {
                     for (Index index : topTableFilter.getTable().getIndexes()) {
+                        if (index.isBuilding()) {
+                            continue;
+                        }
                         IndexType type = index.getIndexType();
                         // hash indexes don't work, and unique single column
                         // indexes don't work
@@ -803,6 +852,9 @@ public class Select extends Query {
             for (int i = 0, size = indexes.size(); i < size; i++) {
                 Index index = indexes.get(i);
                 if (index.getIndexType().isScan()) {
+                    continue;
+                }
+                if (index.isBuilding()) {
                     continue;
                 }
                 if (index.getIndexType().isHash()) {
@@ -1198,6 +1250,43 @@ public class Select extends Query {
         return topTableFilter;
     }
 
+    @Override
+    protected ArrayList<Table> getLayoutTables() {
+        ArrayList<Table> tables = null;
+        HashSet<Table> seen = null;
+        if (topTableFilter != null && topTableFilter.getTable() != null) {
+            tables = new ArrayList<>(2);
+            seen = new HashSet<>();
+            tables.add(topTableFilter.getTable());
+            seen.add(topTableFilter.getTable());
+        }
+        for (int i = 0; i < filters.size(); i++) {
+            TableFilter f = filters.get(i);
+            Table t = f.getTable();
+            if (t == null) {
+                continue;
+            }
+            if (tables == null) {
+                tables = new ArrayList<>(2);
+                seen = new HashSet<>();
+            }
+            if (seen.add(t)) {
+                tables.add(t);
+            }
+        }
+        return tables;
+    }
+
+    @Override
+    protected void collectLayoutExpressionDependencies(java.util.Set<com.lealone.db.DbObject> deps) {
+        visitLayoutExpression(deps, condition);
+        if (expressionArray != null) {
+            for (Expression e : expressionArray) {
+                visitLayoutExpression(deps, e);
+            }
+        }
+    }
+
     public HashSet<Column> getReferencedColumns() {
         int len = expressionArray.length;
         HashSet<Column> columnSet = new HashSet<>(len);
@@ -1222,10 +1311,17 @@ public class Select extends Query {
     @Override
     public YieldableBase<Result> createYieldableQuery(int maxRows, boolean scrollable,
             AsyncResultHandler<Result> asyncHandler, ResultTarget target) {
+        return createYieldableQuery(maxRows, scrollable, asyncHandler, target, true);
+    }
+
+    @Override
+    public YieldableBase<Result> createYieldableQuery(int maxRows, boolean scrollable,
+            AsyncResultHandler<Result> asyncHandler, ResultTarget target, boolean useResultCache) {
         // 查询语句的单机模式和复制模式一样
         if (isShardingMode())
             return createYieldableShardingQuery(maxRows, scrollable, asyncHandler);
         else
-            return new YieldableSelect(this, maxRows, scrollable, asyncHandler, target);
+            return new YieldableSelect(this, maxRows, scrollable, asyncHandler, target,
+                    useResultCache && !isForUpdate);
     }
 }

@@ -24,14 +24,18 @@ public class ValueExpression extends Expression {
     /**
      * The expression represents ValueNull.INSTANCE.
      */
-    private static final Object NULL = new ValueExpression(ValueNull.INSTANCE, -1, -1, -1);
+    // 标度可能为负数(例如 NUMERIC(p,-s))，所以用最小值表示"未声明标度"
+    private static final int SCALE_UNSET = Integer.MIN_VALUE;
 
+    private static final Object NULL = new ValueExpression(ValueNull.INSTANCE, -1, SCALE_UNSET,
+            -1);
     /**
      * This special expression represents the default value. It is used for
      * UPDATE statements of the form SET COLUMN = DEFAULT. The value is
      * ValueNull.INSTANCE, but should never be accessed.
      */
-    private static final Object DEFAULT = new ValueExpression(ValueNull.INSTANCE, -1, -1, -1);
+    private static final Object DEFAULT = new ValueExpression(ValueNull.INSTANCE, -1, SCALE_UNSET,
+            -1);
 
     private final Value value;
 
@@ -75,7 +79,7 @@ public class ValueExpression extends Expression {
         if (value == ValueNull.INSTANCE) {
             return getNull();
         }
-        return new ValueExpression(value, -1, -1, -1);
+        return new ValueExpression(value, -1, SCALE_UNSET, -1);
     }
 
     /**
@@ -134,7 +138,7 @@ public class ValueExpression extends Expression {
 
     @Override
     public int getScale() {
-        return scale >= 0 ? scale : value.getScale();
+        return scale != SCALE_UNSET ? scale : value.getScale();
     }
 
     @Override

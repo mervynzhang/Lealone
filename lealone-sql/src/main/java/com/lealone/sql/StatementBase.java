@@ -20,6 +20,8 @@ import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.async.Future;
 import com.lealone.db.command.CommandParameter;
 import com.lealone.db.result.Result;
+import com.lealone.db.DbObject;
+import com.lealone.db.scheduler.InternalSchedulerBase;
 import com.lealone.db.scheduler.SchedulerThread;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.session.SessionStatus;
@@ -27,7 +29,10 @@ import com.lealone.db.table.Table;
 import com.lealone.db.value.Value;
 import com.lealone.sql.executor.YieldableBase;
 import com.lealone.sql.executor.YieldableLocalUpdate;
+import com.lealone.sql.executor.YieldableLoopUpdateBase;
 import com.lealone.sql.expression.Expression;
+import com.lealone.sql.expression.visitor.DependenciesVisitor;
+import com.lealone.sql.expression.visitor.ExpressionVisitorFactory;
 import com.lealone.sql.expression.Parameter;
 import com.lealone.sql.optimizer.IndexCursor;
 import com.lealone.sql.optimizer.PlanItem;
@@ -192,7 +197,22 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
             delegate = delegate.recompileIfRequired();
             return delegate;
         }
-        if (!needRecompile()) {
+        boolean pendingLayoutRestored = false;
+        if (isDDL()) {
+            pendingLayoutRestored = Table.retryPendingLayoutRestoresForSql(session, sql);
+        } else {
+            ArrayList<Table> layoutTables = getLayoutTables();
+            if (layoutTables != null) {
+                for (int i = 0; i < layoutTables.size(); i++) {
+                    Table t = layoutTables.get(i);
+                    if (t != null && t.hasPendingLayoutRestore()) {
+                        t.retryPendingLayoutRestore(session);
+                        pendingLayoutRestored = true;
+                    }
+                }
+            }
+        }
+        if (!pendingLayoutRestored && !needRecompile()) {
             return this;
         }
         // 不能用session.prepareStatement，因为它可能从查询缓存中拿出一个已经关闭的语句，
@@ -548,6 +568,14 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
     }
 
     /**
+     * Execute a query on behalf of an internal/nested consumer without reading or populating the
+     * shared result cache. Statements that do not implement result caching just run normally.
+     */
+    public Result queryNoCache(int maxRows) {
+        return query(maxRows);
+    }
+
+    /**
      * Execute the statement.
      *
      * @return the update count
@@ -563,38 +591,191 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
         yieldable.disableYield();
         while (!yieldable.isStopped()) {
             yieldable.run();
-            // 如果在存储引擎层面没有顺利结束，需要执行其他语句
-            if (session.getScheduler() != null && !yieldable.isStopped())
-                session.getScheduler().executeNextStatement();
-            // 等待其他事务释放锁时不能在调度线程上睡眠，否则同一个调度线程里的其他session
-            // (包括持有锁的那个)都没有机会执行，等待时间至少会多出一个睡眠周期
-            int spinCount = 0;
-            while (session.getStatus() == SessionStatus.WAITING) {
-                if (session.getScheduler() != null && spinCount++ < 100)
-                    session.getScheduler().executeNextStatement();
-                else {
-                    try {
-                        Thread.sleep(1);
-                    } catch (InterruptedException e) {
+            if (yieldable.isStopped()) {
+                break;
+            }
+            SessionStatus status = session.getStatus();
+            boolean suspended = status == SessionStatus.STATEMENT_RUNNING
+                    && yieldable instanceof YieldableLoopUpdateBase
+                    && ((YieldableLoopUpdateBase) yieldable).isSuspendedForPendingOperation();
+            if (status == SessionStatus.WAITING || suspended) {
+                // 等待其他事务释放锁时不能在调度线程上睡眠，否则同一个调度线程里的其他session
+                // (包括持有锁的那个)都没有机会执行，等待时间至少会多出一个睡眠周期。
+                // suspendForPendingOperation 把状态保持在 STATEMENT_RUNNING 等待异步
+                // page operation 回调，同样不能直接反复 run 造成空转。
+                int spinCount = 0;
+                while (!yieldable.isStopped()) {
+                    status = session.getStatus();
+                    boolean stillWaiting = status == SessionStatus.WAITING
+                            || status == SessionStatus.STATEMENT_RUNNING
+                                    && yieldable instanceof YieldableLoopUpdateBase
+                                    && ((YieldableLoopUpdateBase) yieldable)
+                                            .isSuspendedForPendingOperation();
+                    if (!stillWaiting) {
+                        break;
                     }
-                    spinCount = 0;
+                    if (session.getScheduler() != null && spinCount++ < 100) {
+                        executeNextStatementExcludingCurrentSession();
+                        Thread.yield();
+                    } else {
+                        try {
+                            Thread.sleep(1);
+                        } catch (InterruptedException e) {
+                        }
+                        spinCount = 0;
+                    }
                 }
+            } else if (session.getScheduler() != null) {
+                // 如果在存储引擎层面没有顺利结束，需要执行其他语句，
+                // 但不能再次执行当前 session 上尚未结束的外层 yieldableCommand
+                executeNextStatementExcludingCurrentSession();
             }
         }
         return yieldable.getResult();
     }
 
-    @Override
-    public Future<Result> executeQuery(int maxRows, boolean scrollable, Value[] parameterValues) {
-        StatementBase stmt = recompileIfRequired();
-        if (stmt != this) {
-            // 用重新编译后的语句执行，不需要再判断一次
-            return stmt.executeQueryInternal(maxRows, scrollable, parameterValues);
+    private void executeNextStatementExcludingCurrentSession() {
+        if (session.getScheduler() == null) {
+            return;
         }
-        return executeQueryInternal(maxRows, scrollable, parameterValues);
+        if (session.getScheduler() instanceof InternalSchedulerBase) {
+            ((InternalSchedulerBase) session.getScheduler()).executeNextStatementExcluding(session);
+        } else {
+            session.getScheduler().executeNextStatement();
+        }
     }
 
-    private Future<Result> executeQueryInternal(int maxRows, boolean scrollable,
+    /**
+     * Tables whose layout must stay stable while this statement is being
+     * recompiled/executed. Temporary leases acquired here overlap the
+     * yieldable's statement leases so no layout publish can slip between
+     * recompile and execution.
+     */
+    protected ArrayList<Table> getLayoutTables() {
+        TableFilter filter = getTableFilter();
+        if (filter == null || filter.getTable() == null) {
+            return null;
+        }
+        ArrayList<Table> tables = new ArrayList<>(1);
+        tables.add(filter.getTable());
+        return tables;
+    }
+
+    /**
+     * Pin additional tables referenced through subqueries/expressions so a DDL
+     * layout publish cannot change their layout while the statement executes.
+     */
+    public void pinAdditionalLayoutTables(YieldableBase<?> yieldable) {
+        java.util.HashSet<DbObject> deps = new java.util.HashSet<>();
+        collectLayoutExpressionDependencies(deps);
+        if (!deps.isEmpty()) {
+            for (DbObject d : deps) {
+                if (d instanceof Table) {
+                    yieldable.pinTableLayoutForExecution((Table) d);
+                }
+            }
+        }
+    }
+
+    protected void collectLayoutExpressionDependencies(java.util.Set<DbObject> dependencies) {
+    }
+
+    protected final void visitLayoutExpression(java.util.Set<DbObject> dependencies,
+            Expression expression) {
+        if (expression == null || dependencies == null) {
+            return;
+        }
+        DependenciesVisitor visitor = ExpressionVisitorFactory.getDependenciesVisitor(dependencies);
+        expression.accept(visitor);
+    }
+
+    public static ArrayList<Table.LayoutLease> acquireLayoutLeases(ArrayList<Table> tables,
+            ServerSession session) {
+        return acquireLayoutLeases(tables, session, true);
+    }
+
+    public static ArrayList<Table.LayoutLease> acquireLayoutLeases(ArrayList<Table> tables,
+            ServerSession session, boolean forWrite) {
+        ArrayList<Table.LayoutLease> leases = tables == null ? null
+                : new ArrayList<>(tables.size());
+        if (tables != null) {
+            int acquired = 0;
+            try {
+                for (int i = 0; i < tables.size(); i++) {
+                    Table.LayoutLease lease = tables.get(i).acquireLayoutLease(session, forWrite);
+                    leases.add(lease);
+                    acquired++;
+                }
+            } catch (RuntimeException e) {
+                for (int i = acquired - 1; i >= 0; i--) {
+                    tables.get(i).releaseLayoutLease(leases.get(i));
+                }
+                throw e;
+            }
+        }
+        return leases;
+    }
+
+    private static ArrayList<Table.LayoutLease> acquireLayoutLeases(ArrayList<Table> tables) {
+        return acquireLayoutLeases(tables, null);
+    }
+
+    private static void releaseLayoutLeases(ArrayList<Table.LayoutLease> leases) {
+        if (leases != null) {
+            for (int i = leases.size() - 1; i >= 0; i--) {
+                Table.LayoutLease lease = leases.get(i);
+                if (lease != null) {
+                    lease.getTable().releaseLayoutLease(lease);
+                }
+            }
+        }
+    }
+
+    /**
+     * Acquire layout leases for all tables of this statement (used by the
+     * server packet path around prepare/recompile and yieldable creation).
+     */
+    public ArrayList<Table.LayoutLease> acquireExecutionLayoutLeases(ServerSession session) {
+        return acquireLayoutLeases(getLayoutTables(), session, !isQuery());
+    }
+
+    public static void releaseExecutionLayoutLeases(ArrayList<Table.LayoutLease> leases) {
+        releaseLayoutLeases(leases);
+    }
+
+    @Override
+    public Future<Result> executeQuery(int maxRows, boolean scrollable, Value[] parameterValues) {
+        // Hold the global layout prepare read lock across recompile,
+        // yieldable creation (which pins its own table layout leases) and
+        // command submission, so a DDL layout publish cannot slip into the
+        // prepare -> execution gap.
+        Table.lockLayoutPrepare();
+        PreparedExecution<Result> prepared;
+        try {
+            StatementBase stmt = recompileIfRequired();
+            prepared = stmt.prepareQueryExecution(maxRows, scrollable, parameterValues);
+        } finally {
+            Table.unlockLayoutPrepare();
+        }
+        // Submit/run only after releasing the prepare read lock: a DDL
+        // statement executed synchronously below needs the write lock.
+        return submitQueryExecution(prepared);
+    }
+
+    private static final class PreparedExecution<T> {
+        final YieldableBase<T> yieldable;
+        final AsyncCallback<T> ac;
+        final Value[] parameterValues;
+
+        PreparedExecution(YieldableBase<T> yieldable, AsyncCallback<T> ac,
+                Value[] parameterValues) {
+            this.yieldable = yieldable;
+            this.ac = ac;
+            this.parameterValues = parameterValues;
+        }
+    }
+
+    private PreparedExecution<Result> prepareQueryExecution(int maxRows, boolean scrollable,
             Value[] parameterValues) {
         AsyncCallback<Result> ac = session.createCallback();
         YieldableBase<Result> yieldable = createYieldableQuery(maxRows, scrollable, ar -> {
@@ -604,8 +785,17 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
                 ac.setAsyncResult(ar.getCause());
             }
         });
-        setYieldableCommand(yieldable, parameterValues, ac);
-        return ac;
+        return new PreparedExecution<>(yieldable, ac, parameterValues);
+    }
+
+    private Future<Result> submitQueryExecution(PreparedExecution<Result> prepared) {
+        try {
+            setYieldableCommand(prepared.yieldable, prepared.parameterValues, prepared.ac);
+        } catch (RuntimeException e) {
+            prepared.yieldable.releaseLayoutLeasesForUnlock();
+            throw e;
+        }
+        return prepared.ac;
     }
 
     private void setYieldableCommand(YieldableBase<?> yieldable, Value[] parameterValues,
@@ -643,15 +833,18 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
 
     @Override
     public Future<Integer> executeUpdate(Value[] parameterValues) {
-        StatementBase stmt = recompileIfRequired();
-        if (stmt != this) {
-            // 用重新编译后的语句执行，不需要再判断一次
-            return stmt.executeUpdateInternal(parameterValues);
+        Table.lockLayoutPrepare();
+        PreparedExecution<Integer> prepared;
+        try {
+            StatementBase stmt = recompileIfRequired();
+            prepared = stmt.prepareUpdateExecution(parameterValues);
+        } finally {
+            Table.unlockLayoutPrepare();
         }
-        return executeUpdateInternal(parameterValues);
+        return submitUpdateExecution(prepared);
     }
 
-    private Future<Integer> executeUpdateInternal(Value[] parameterValues) {
+    private PreparedExecution<Integer> prepareUpdateExecution(Value[] parameterValues) {
         AsyncCallback<Integer> ac = session.createCallback();
         YieldableBase<Integer> yieldable = createYieldableUpdate(ar -> {
             if (ar.isSucceeded()) {
@@ -660,14 +853,28 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
                 ac.setAsyncResult(ar.getCause());
             }
         });
-        setYieldableCommand(yieldable, parameterValues, ac);
-        return ac;
+        return new PreparedExecution<>(yieldable, ac, parameterValues);
+    }
+
+    private Future<Integer> submitUpdateExecution(PreparedExecution<Integer> prepared) {
+        try {
+            setYieldableCommand(prepared.yieldable, prepared.parameterValues, prepared.ac);
+        } catch (RuntimeException e) {
+            prepared.yieldable.releaseLayoutLeasesForUnlock();
+            throw e;
+        }
+        return prepared.ac;
     }
 
     @Override
     public YieldableBase<Result> createYieldableQuery(int maxRows, boolean scrollable,
             AsyncResultHandler<Result> asyncHandler) {
         return new YieldableLocalQuery(this, maxRows, scrollable, asyncHandler);
+    }
+
+    public YieldableBase<Result> createYieldableQueryNoCache(int maxRows, boolean scrollable,
+            AsyncResultHandler<Result> asyncHandler) {
+        return createYieldableQuery(maxRows, scrollable, asyncHandler);
     }
 
     @Override

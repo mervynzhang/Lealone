@@ -27,15 +27,11 @@ public class ExecuteService extends ExecuteStatement {
 
     private final String serviceName;
     private final String methodName;
-    private final Expression[] resultExpressions;
 
     public ExecuteService(ServerSession session, String serviceName, String methodName) {
         super(session);
         this.serviceName = serviceName;
         this.methodName = methodName;
-        ExpressionColumn c = new ExpressionColumn(session.getDatabase(),
-                new Column(serviceName + "." + methodName + "()", Value.STRING));
-        resultExpressions = new Expression[] { c };
     }
 
     @Override
@@ -50,7 +46,13 @@ public class ExecuteService extends ExecuteStatement {
 
     @Override
     public Future<Result> getMetaData() {
-        LocalResult result = new LocalResult(session, resultExpressions, 1);
+        int type = Service.getServiceMethodReturnType(session, serviceName, methodName);
+        if (type == Value.UNKNOWN || type == Value.NULL) {
+            type = Value.STRING;
+        }
+        ExpressionColumn c = new ExpressionColumn(session.getDatabase(),
+                new Column(serviceName + "." + methodName + "()", type));
+        LocalResult result = new LocalResult(session, new Expression[] { c }, 1);
         result.done();
         return Future.succeededFuture(result);
     }

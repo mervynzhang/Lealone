@@ -59,7 +59,7 @@ public class CreateConstant extends SchemaStatement {
 
         // 当成功获得排它锁后，不管以下代码是正常还是异常返回都不需要在这里手工释放锁，
         // 排它锁会在事务提交或回滚时自动被释放。
-        if (schema.findConstant(session, constantName) != null) {
+        if (schema.findConstantForDdl(session, constantName) != null) {
             if (ifNotExists) {
                 return 0;
             }

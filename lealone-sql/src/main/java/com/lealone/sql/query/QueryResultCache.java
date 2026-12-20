@@ -36,12 +36,18 @@ class QueryResultCache {
     }
 
     boolean isNotCachable() {
-        return noCache || !session.isQueryCacheEnabled()
+        return noCache || select.isForUpdate() || !session.isQueryCacheEnabled()
                 || !session.getDatabase().getOptimizeReuseResults();
     }
 
     void setResult(LocalResult r) {
-        if (isNotCachable())
+        setResult(r, true);
+    }
+
+    // useCache=false 只影响本次执行：既不写入缓存，也不做确定性/参数检查，
+    // 不修改共享 Select 上的 noCache 状态（MerSert/UNION 等消费方使用）。
+    void setResult(LocalResult r, boolean useCache) {
+        if (!useCache || isNotCachable())
             return;
         if (!isDeterministic())
             disable();
@@ -50,7 +56,11 @@ class QueryResultCache {
     }
 
     LocalResult getResult(int limit) {
-        if (isNotCachable()) {
+        return getResult(limit, true);
+    }
+
+    LocalResult getResult(int limit, boolean useCache) {
+        if (!useCache || isNotCachable()) {
             return null;
         } else {
             Value[] params = getParameterValues();

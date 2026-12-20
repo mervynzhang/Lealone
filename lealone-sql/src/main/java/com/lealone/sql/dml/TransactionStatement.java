@@ -16,10 +16,37 @@ import com.lealone.sql.SQLStatement;
  * @author zhh
  */
 public class TransactionStatement extends ManipulationStatement {
+
+    public static final int CHECKPOINT_MODE_DEFAULT = 0;
+    public static final int CHECKPOINT_MODE_FAST = 1;
+    public static final int CHECKPOINT_MODE_SPREAD = 2;
+
     private boolean checkpointSync;
+    private int checkpointMode;
+    private boolean flushUnlogged;
 
     public void setCheckpointSync(boolean checkpointSync) {
         this.checkpointSync = checkpointSync;
+    }
+
+    public boolean isCheckpointSync() {
+        return checkpointSync;
+    }
+
+    public void setCheckpointMode(int checkpointMode) {
+        this.checkpointMode = checkpointMode;
+    }
+
+    public int getCheckpointMode() {
+        return checkpointMode;
+    }
+
+    public void setFlushUnlogged(boolean flushUnlogged) {
+        this.flushUnlogged = flushUnlogged;
+    }
+
+    public boolean isFlushUnlogged() {
+        return flushUnlogged;
     }
 
 
@@ -81,10 +108,27 @@ public class TransactionStatement extends ManipulationStatement {
         case SQLStatement.ROLLBACK_TO_SAVEPOINT:
             session.rollbackToSavepoint(savepointName);
             break;
-        case SQLStatement.CHECKPOINT:
+        case SQLStatement.CHECKPOINT: {
             session.getUser().checkAdmin();
-            session.getDatabase().checkpoint(checkpointSync);
+            // Lealone currently has only one checkpoint mechanism: sync waits until dirty
+            // pages are written, async schedules the existing background/spread checkpoint.
+            // PostgreSQL's MODE FAST maps to the synchronous path (checkpoint completes as
+            // quickly as possible), MODE SPREAD maps to the existing asynchronous path.
+            boolean sync = checkpointSync;
+            if (checkpointMode == CHECKPOINT_MODE_FAST) {
+                sync = true;
+            } else if (checkpointMode == CHECKPOINT_MODE_SPREAD) {
+                sync = false;
+            }
+            if (flushUnlogged) {
+                // Lealone has no separate unlogged-table storage: all persistent tables are
+                // WAL-logged and the normal checkpoint flushes all storage maps. Force the
+                // synchronous path so FLUSH_UNLOGGED has a clear, durable completion point.
+                sync = true;
+            }
+            session.getDatabase().checkpoint(sync);
             break;
+        }
         // 以下三个是跟2PC相关的语句，已经废弃
         case SQLStatement.PREPARE_COMMIT:
         case SQLStatement.COMMIT_TRANSACTION:

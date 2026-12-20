@@ -50,7 +50,7 @@ public class DropSequence extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        Sequence sequence = schema.findSequence(session, sequenceName);
+        Sequence sequence = schema.findSequenceForDdl(session, sequenceName);
         if (sequence == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.SEQUENCE_NOT_FOUND_1, sequenceName);

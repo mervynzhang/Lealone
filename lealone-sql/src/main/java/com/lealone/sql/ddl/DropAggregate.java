@@ -50,7 +50,7 @@ public class DropAggregate extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        UserAggregate aggregate = schema.findAggregate(session, name);
+        UserAggregate aggregate = schema.findAggregateForDdl(session, name);
         if (aggregate == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.AGGREGATE_NOT_FOUND_1, name);

@@ -21,11 +21,13 @@ import com.lealone.db.value.ValueNull;
 import com.lealone.sql.expression.WindowFunction;
 import com.lealone.sql.operator.Operator;
 import com.lealone.sql.operator.OperatorFactory;
+import com.lealone.sql.optimizer.TableFilter;
 
 public class YieldableSelect extends YieldableQueryBase implements WindowFunction.YieldController {
 
     private final Select select;
     private final ResultTarget target;
+    private final boolean useResultCache;
     private final int olapThreshold;
     private boolean olapDisabled;
     private Operator queryOperator;
@@ -35,17 +37,36 @@ public class YieldableSelect extends YieldableQueryBase implements WindowFunctio
     // 扫描结束后窗口列的缓冲行和分步计算器（null 表示没有正在进行的窗口计算）
     private ArrayList<Value[]> windowRows;
     private WindowFunction.WindowComputation windowComputation;
+    // 外层语句异常/取消时中止嵌套查询，丢弃未完成结果而不是继续排序/聚合
+    private boolean stopWithoutResult;
 
     public YieldableSelect(Select select, int maxRows, boolean scrollable,
             AsyncResultHandler<Result> asyncHandler, ResultTarget target) {
+        this(select, maxRows, scrollable, asyncHandler, target, true);
+    }
+
+    YieldableSelect(Select select, int maxRows, boolean scrollable,
+            AsyncResultHandler<Result> asyncHandler, ResultTarget target, boolean useResultCache) {
         super(select, maxRows, scrollable, asyncHandler);
         this.select = select;
         this.target = target;
+        this.useResultCache = useResultCache && !select.isForUpdate();
         this.olapThreshold = session.getOlapThreshold();
         if (select.hasWindowFunctions()) {
             // 窗口函数要在行缓冲上计算，不能中途切换到 olap 算子
             disableOlap();
         }
+        if (target != null) {
+            // insert ... select 的 ResultTarget 逐行消费结果，不能中途切到 OLAP 算子
+            disableOlap();
+        }
+        if (select.getTableFilter() != null) {
+            pinTableLayout(select.getTableFilter().getTable());
+        }
+        for (TableFilter filter : select.getFilters()) {
+            pinTableLayout(filter.getTable());
+        }
+        pinStatementLayoutTables();
     }
 
     @Override
@@ -94,15 +115,33 @@ public class YieldableSelect extends YieldableQueryBase implements WindowFunctio
         queryOperator.start();
     }
 
+    // 外层语句要在中途终止本查询时调用：确保 stopCurrentCommand 正常归还，同时不做结果收尾
+    public void abort() {
+        stopWithoutResult = true;
+        if (!isStopped()) {
+            stop();
+        }
+    }
+
     @Override
     protected void stopInternal() {
         // 执行startInternal抛异常时queryOperator可能为null
         if (queryOperator != null) {
+            boolean discard = stopWithoutResult || pendingException != null;
             // 异常/取消时不要再把窗口缓冲算完再抛（O(n log n) 白白占用 scheduler 线程）
-            if (pendingException != null && qOperator != null) {
+            if (discard && qOperator != null) {
                 qOperator.abortWindow();
             }
-            queryOperator.stop();
+            if (discard && qOperator != null && queryOperator == qOperator) {
+                qOperator.discardLocalResult();
+            } else if (discard) {
+                try {
+                    queryOperator.stop();
+                } catch (Throwable ignore) {
+                }
+            } else {
+                queryOperator.stop();
+            }
         }
         windowComputation = null;
         windowRows = null;
@@ -165,7 +204,7 @@ public class YieldableSelect extends YieldableQueryBase implements WindowFunctio
         } else if (queryOperator.getLocalResult() != null) {
             LocalResult r = queryOperator.getLocalResult();
             setResult(r, r.getRowCount());
-            select.resultCache.setResult(r);
+            select.resultCache.setResult(r, useResultCache);
             session.setStatus(SessionStatus.STATEMENT_COMPLETED);
         }
     }
@@ -176,7 +215,7 @@ public class YieldableSelect extends YieldableQueryBase implements WindowFunctio
         ResultTarget to;
         QOperator queryOperator;
         int limitRows = getLimitRows(maxRows);
-        LocalResult cachedResult = select.resultCache.getResult(maxRows); // 不直接用limitRows
+        LocalResult cachedResult = select.resultCache.getResult(maxRows, useResultCache); // 不直接用limitRows
         boolean fromCache = cachedResult != null;
         if (cachedResult != null) {
             result = cachedResult;
@@ -219,6 +258,16 @@ public class YieldableSelect extends YieldableQueryBase implements WindowFunctio
         queryOperator.localResult = result;
         queryOperator.yieldableSelect = this;
         return queryOperator;
+    }
+
+    @Override
+    protected int getReplacementMaxRows() {
+        return maxRows;
+    }
+
+    @Override
+    protected boolean isReplacementScrollable() {
+        return scrollable;
     }
 
     private int getLimitRows(int maxRows) {

@@ -58,7 +58,7 @@ public class CreateUserDataType extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findUserDataType(session, typeName) != null) {
+        if (schema.findUserDataTypeForDdl(session, typeName) != null) {
             if (ifNotExists) {
                 return 0;
             }

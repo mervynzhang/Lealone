@@ -79,7 +79,7 @@ public class DropTable extends SchemaStatement {
     }
 
     private boolean prepareDrop() {
-        table = schema.findTableOrView(session, tableName);
+        table = schema.findTableOrViewForDdl(session, tableName);
         if (table == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1, tableName);
@@ -100,25 +100,93 @@ public class DropTable extends SchemaStatement {
                     throw DbException.get(ErrorCode.CANNOT_DROP_2, tableName, buff.toString());
                 }
             }
-            if (!table.tryExclusiveLock(session))
+            if (!lockTableForDrop(table))
                 return false;
+            // Lock related constraint tables too so a concurrent DROP INDEX /
+            // ALTER TABLE on a parent or child table cannot interleave with the
+            // constraint/index removals performed by this DROP TABLE.
+            Table[] related = table.getDropRelatedTables(session);
+            if (related.length > 1) {
+                ArrayList<Table> ordered = new ArrayList<>(related.length);
+                for (Table t : related) {
+                    if (t != null && t != table) {
+                        ordered.add(t);
+                    }
+                }
+                ordered.sort((a, b) -> Integer.compare(a.getId(), b.getId()));
+                for (int i = 0; i < ordered.size(); i++) {
+                    if (!lockTableForDrop(ordered.get(i))) {
+                        return false;
+                    }
+                }
+            }
         }
         if (next != null) {
-            return next.prepareDrop();
+            if (!next.prepareDrop()) {
+                next.releaseNewlyLockedTablesRecursive();
+                return false;
+            }
         }
         return true;
+    }
+
+    private final ArrayList<Table> newlyLockedTables = new ArrayList<>();
+
+    private boolean lockTableForDrop(Table t) {
+        boolean[] newlyAcquired = new boolean[1];
+        if (!t.tryExclusiveLock(session, newlyAcquired)) {
+            return false;
+        }
+        if (newlyAcquired[0]) {
+            newlyLockedTables.add(t);
+        }
+        return true;
+    }
+
+    private void releaseNewlyLockedTables() {
+        for (int i = newlyLockedTables.size() - 1; i >= 0; i--) {
+            try {
+                newlyLockedTables.get(i).releaseExclusiveLock(session);
+            } catch (RuntimeException ignore) {
+            }
+        }
+        newlyLockedTables.clear();
+    }
+
+    private void releaseNewlyLockedTablesRecursive() {
+        if (next != null) {
+            next.releaseNewlyLockedTablesRecursive();
+        }
+        releaseNewlyLockedTables();
     }
 
     private void executeDrop(DbObjectLock lock) {
         // need to get the table again, because it may be dropped already
         // meanwhile (dependent object, or same object)
-        table = schema.findTableOrView(session, tableName);
+        table = schema.findTableOrViewForDdl(session, tableName);
         if (table != null) {
-            int id = table.getId();
-            table.setModified();
-            schema.remove(session, table, lock);
-            Database db = session.getDatabase();
-            db.getTableAlterHistory().deleteRecords(session, id);
+            final Table droppingTable = table;
+            boolean publishLocked = false;
+            Table[] relatedTables = droppingTable.getDropRelatedTables(session);
+            try {
+                // Drain active statements and block new ones while the table
+                // and its index lists are detached; reject uncommitted writers
+                // so their committed rows/index entries cannot be lost when
+                // the deferred storage maps are closed. Related constraint
+                // tables are locked in id order to avoid multi-table deadlocks.
+                droppingTable.acquireLayoutPublishForDdl(session, "DROP TABLE", relatedTables);
+                publishLocked = true;
+                int id = droppingTable.getId();
+                droppingTable.setModified();
+                schema.remove(session, droppingTable, lock);
+                Database db = session.getDatabase();
+                db.getTableAlterHistory().deleteRecords(session, id);
+            } finally {
+                if (publishLocked) {
+                    Table.unlockLayoutPublish(relatedTables);
+                }
+            }
+            table = schema.findTableOrViewForDdl(session, tableName);
         }
         if (next != null) {
             next.executeDrop(lock);
@@ -127,13 +195,19 @@ public class DropTable extends SchemaStatement {
 
     @Override
     public int update() {
-        DbObjectLock lock = schema.tryExclusiveLock(DbObjectType.TABLE_OR_VIEW, session);
+        boolean[] schemaLockNew = new boolean[1];
+        DbObjectLock lock = trySchemaLock(schema, DbObjectType.TABLE_OR_VIEW, session,
+                schemaLockNew);
         if (lock == null)
             return -1;
 
-        if (!prepareDrop())
+        if (!prepareDrop()) {
+            releaseNewlyLockedTablesRecursive();
+            releaseSchemaLock(lock, schemaLockNew[0], session);
             return -1;
+        }
         executeDrop(lock);
+        newlyLockedTables.clear();
         return 0;
     }
 }

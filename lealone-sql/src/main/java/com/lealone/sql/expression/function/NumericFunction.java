@@ -6,8 +6,12 @@
 package com.lealone.sql.expression.function;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.util.Calendar;
+import java.util.Random;
+import java.util.zip.CRC32;
 
 import com.lealone.common.compress.CompressTool;
 import com.lealone.common.exceptions.DbException;
@@ -15,6 +19,7 @@ import com.lealone.common.security.BlockCipher;
 import com.lealone.common.security.CipherFactory;
 import com.lealone.common.security.SHA256;
 import com.lealone.common.util.DataUtils;
+import com.lealone.common.util.DateTimeUtils;
 import com.lealone.common.util.MathUtils;
 import com.lealone.db.Database;
 import com.lealone.db.api.ErrorCode;
@@ -27,6 +32,9 @@ import com.lealone.db.value.ValueDecimal;
 import com.lealone.db.value.ValueDouble;
 import com.lealone.db.value.ValueInt;
 import com.lealone.db.value.ValueLong;
+import com.lealone.db.value.ValueNull;
+import com.lealone.db.value.ValueShort;
+import com.lealone.db.value.ValueString;
 import com.lealone.db.value.ValueTimestamp;
 import com.lealone.db.value.ValueUuid;
 import com.lealone.sql.expression.Expression;
@@ -45,7 +53,9 @@ public class NumericFunction extends BuiltInFunction {
             LOG10 = 15, MOD = 16, PI = 17, POWER = 18, RADIANS = 19, RAND = 20, ROUND = 21,
             ROUNDMAGIC = 22, SIGN = 23, SIN = 24, SQRT = 25, TAN = 26, TRUNCATE = 27, SECURE_RAND = 28,
             HASH = 29, ENCRYPT = 30, DECRYPT = 31, COMPRESS = 32, EXPAND = 33, ZERO = 34,
-            RANDOM_UUID = 35, COSH = 36, SINH = 37, TANH = 38, LN = 39;
+            RANDOM_UUID = 35, COSH = 36, SINH = 37, TANH = 38, LN = 39, TO_BIN = 40, TO_OCT = 41,
+            CRC32 = 42, CRC32C = 43, UUIDV4 = 44, UUIDV7 = 45, UUID_EXTRACT_VERSION = 46,
+            UUID_EXTRACT_TIMESTAMP = 47, RANDOM_NORMAL = 48;
 
     public static void init() {
         addFunction("ABS", ABS, 1, Value.NULL);
@@ -95,6 +105,15 @@ public class NumericFunction extends BuiltInFunction {
         addFunction("ZERO", ZERO, 0, Value.INT);
         addFunctionNotDeterministic("RANDOM_UUID", RANDOM_UUID, 0, Value.UUID);
         addFunctionNotDeterministic("SYS_GUID", RANDOM_UUID, 0, Value.UUID);
+        addFunctionNotDeterministic("UUIDV4", UUIDV4, 0, Value.UUID);
+        addFunctionNotDeterministic("UUIDV7", UUIDV7, 0, Value.UUID);
+        addFunction("UUID_EXTRACT_VERSION", UUID_EXTRACT_VERSION, 1, Value.SHORT);
+        addFunction("UUID_EXTRACT_TIMESTAMP", UUID_EXTRACT_TIMESTAMP, 1, Value.TIMESTAMP);
+        addFunctionNotDeterministic("RANDOM_NORMAL", RANDOM_NORMAL, VAR_ARGS, Value.DOUBLE);
+        addFunction("TO_BIN", TO_BIN, 1, Value.STRING);
+        addFunction("TO_OCT", TO_OCT, 1, Value.STRING);
+        addFunction("CRC32", CRC32, 1, Value.LONG);
+        addFunction("CRC32C", CRC32C, 1, Value.LONG);
     }
 
     protected NumericFunction(Database database, FunctionInfo info) {
@@ -112,7 +131,11 @@ public class NumericFunction extends BuiltInFunction {
             result = ValueInt.get(0);
             break;
         case RANDOM_UUID:
+        case UUIDV4:
             result = ValueUuid.getNewRandom();
+            break;
+        case UUIDV7:
+            result = ValueUuid.getNewV7();
             break;
         default:
             throw getUnsupportedException();
@@ -205,6 +228,47 @@ public class NumericFunction extends BuiltInFunction {
         case EXPAND: // 解压，对应COMPRESS函数
             result = ValueBytes.getNoCopy(CompressTool.getInstance().expand(v.getBytesNoCopy()));
             break;
+        case TO_BIN:
+        case TO_OCT: {
+            int valueType = v.getType();
+            if (valueType == Value.BYTE || valueType == Value.SHORT || valueType == Value.INT) {
+                int x = v.getInt();
+                result = ValueString.get(info.type == TO_BIN ? Integer.toBinaryString(x)
+                        : Integer.toOctalString(x));
+            } else {
+                long x = v.getLong();
+                result = ValueString.get(
+                        info.type == TO_BIN ? Long.toBinaryString(x) : Long.toOctalString(x));
+            }
+            break;
+        }
+        case CRC32: {
+            CRC32 crc = new CRC32();
+            crc.update(getBinaryBytes(v));
+            result = ValueLong.get(crc.getValue());
+            break;
+        }
+        case CRC32C:
+            result = ValueLong.get(crc32c(getBinaryBytes(v)));
+            break;
+        case UUID_EXTRACT_VERSION: {
+            int version = ((ValueUuid) v.convertTo(Value.UUID)).extractVersion();
+            result = version < 0 ? ValueNull.INSTANCE : ValueShort.get((short) version);
+            break;
+        }
+        case UUID_EXTRACT_TIMESTAMP: {
+            Long micros = ((ValueUuid) v.convertTo(Value.UUID)).extractTimestampMicros();
+            if (micros == null) {
+                result = ValueNull.INSTANCE;
+            } else {
+                long us = micros.longValue();
+                long day = Math.floorDiv(us, 86400000000L);
+                long nanos = Math.floorMod(us, 86400000000L) * 1000L;
+                long dateValue = DateTimeUtils.dateValueFromAbsoluteDay(day);
+                result = ValueTimestamp.fromDateValueAndNanos(dateValue, nanos);
+            }
+            break;
+        }
         default:
             throw getUnsupportedException();
         }
@@ -257,6 +321,22 @@ public class NumericFunction extends BuiltInFunction {
         Value v2 = getNullOrValue(session, args, values, 2);
         Value result;
         switch (info.type) {
+        case RANDOM_NORMAL: {
+            double mean = v0 == null ? 0.0 : v0.getDouble();
+            double stddev = v1 == null ? 1.0 : v1.getDouble();
+            // Reject NaN and infinities: a non-finite result would not be a usable
+            // normal random variate (and +Infinity stddev can produce NaN for a zero sample).
+            if (!Double.isFinite(mean) || !Double.isFinite(stddev)) {
+                throw DbException.get(ErrorCode.INVALID_PARAMETER_VALUE,
+                        "RANDOM_NORMAL arguments must be finite");
+            }
+            if (stddev < 0.0) {
+                throw DbException.get(ErrorCode.INVALID_PARAMETER_VALUE,
+                        "standard deviation must be non-negative");
+            }
+            result = ValueDouble.get(mean + stddev * session.getRandom().nextGaussian());
+            break;
+        }
         case ATAN2:
             result = ValueDouble.get(Math.atan2(v0.getDouble(), v1.getDouble()));
             break;
@@ -281,10 +361,15 @@ public class NumericFunction extends BuiltInFunction {
             result = ValueDouble.get(Math.pow(v0.getDouble(), v1.getDouble()));
             break;
         case RAND: {
-            if (v0 != null) {
-                session.getRandom().setSeed(v0.getInt());
+            if (args.length == 2) {
+                int type = resolveRandomType(args[0].getType(), args[1].getType());
+                result = randomRange(session, v0, v1, type);
+            } else {
+                if (v0 != null) {
+                    session.getRandom().setSeed(v0.getInt());
+                }
+                result = ValueDouble.get(session.getRandom().nextDouble());
             }
-            result = ValueDouble.get(session.getRandom().nextDouble());
             break;
         }
         case ROUND: {
@@ -355,6 +440,171 @@ public class NumericFunction extends BuiltInFunction {
         return result;
     }
 
+    private static final long NANOS_PER_DAY_LONG = 86400000000000L;
+    private static final BigInteger NANOS_PER_DAY = BigInteger.valueOf(NANOS_PER_DAY_LONG);
+
+    private static int resolveRandomType(int t0, int t1) {
+        t0 = normalizeRandomType(t0);
+        t1 = normalizeRandomType(t1);
+        boolean unknown0 = t0 == Value.NULL || t0 == Value.UNKNOWN;
+        boolean unknown1 = t1 == Value.NULL || t1 == Value.UNKNOWN;
+        if (unknown0 && unknown1) {
+            return Value.INT;
+        } else if (unknown0) {
+            return t1;
+        } else if (unknown1) {
+            return t0;
+        }
+
+        if (isRandomNumericType(t0) && isRandomNumericType(t1)) {
+            if (t0 == Value.DECIMAL || t1 == Value.DECIMAL) {
+                return Value.DECIMAL;
+            } else if (t0 == Value.LONG || t1 == Value.LONG) {
+                return Value.LONG;
+            }
+            return Value.INT;
+        }
+        if ((t0 == Value.DATE || t0 == Value.TIMESTAMP)
+                && (t1 == Value.DATE || t1 == Value.TIMESTAMP)) {
+            if (t0 == Value.TIMESTAMP || t1 == Value.TIMESTAMP) {
+                return Value.TIMESTAMP;
+            }
+            return Value.DATE;
+        }
+        throw DbException.get(ErrorCode.INVALID_PARAMETER_VALUE,
+                "incompatible argument types for random");
+    }
+
+    private static int normalizeRandomType(int type) {
+        switch (type) {
+        case Value.BYTE:
+        case Value.SHORT:
+        case Value.INT:
+            return Value.INT;
+        case Value.LONG:
+        case Value.DECIMAL:
+        case Value.DATE:
+        case Value.TIMESTAMP:
+        case Value.NULL:
+        case Value.UNKNOWN:
+            return type;
+        default:
+            throw DbException.get(ErrorCode.INVALID_PARAMETER_VALUE,
+                    "unsupported argument type for random");
+        }
+    }
+
+    private static boolean isRandomNumericType(int type) {
+        return type == Value.INT || type == Value.LONG || type == Value.DECIMAL;
+    }
+
+    private static DbException invalidRandomBounds() {
+        return DbException.get(ErrorCode.INVALID_PARAMETER_VALUE,
+                "lower bound must be less than or equal to upper bound");
+    }
+
+    private static Value randomRange(ServerSession session, Value v0, Value v1, int type) {
+        Random random = session.getRandom();
+        switch (type) {
+        case Value.INT: {
+            int min = v0.getInt();
+            int max = v1.getInt();
+            if (min > max) {
+                throw invalidRandomBounds();
+            }
+            return ValueInt.get((int) nextLongInclusive(random, min, max));
+        }
+        case Value.LONG: {
+            long min = v0.getLong();
+            long max = v1.getLong();
+            if (min > max) {
+                throw invalidRandomBounds();
+            }
+            return ValueLong.get(nextLongInclusive(random, min, max));
+        }
+        case Value.DECIMAL: {
+            BigDecimal min = v0.getBigDecimal();
+            BigDecimal max = v1.getBigDecimal();
+            if (min.compareTo(max) > 0) {
+                throw invalidRandomBounds();
+            }
+            int scale = Math.max(min.scale(), max.scale());
+            BigInteger lo = min.setScale(scale).unscaledValue();
+            BigInteger hi = max.setScale(scale).unscaledValue();
+            BigInteger value = lo.add(nextBigIntegerInclusive(random, hi.subtract(lo)));
+            return ValueDecimal.get(new BigDecimal(value, scale));
+        }
+        case Value.DATE: {
+            ValueDate d0 = (ValueDate) v0.convertTo(Value.DATE);
+            ValueDate d1 = (ValueDate) v1.convertTo(Value.DATE);
+            long min = DateTimeUtils.absoluteDayFromDateValue(d0.getDateValue());
+            long max = DateTimeUtils.absoluteDayFromDateValue(d1.getDateValue());
+            if (min > max) {
+                throw invalidRandomBounds();
+            }
+            long day = nextLongInclusive(random, min, max);
+            return ValueDate.fromDateValue(DateTimeUtils.dateValueFromAbsoluteDay(day));
+        }
+        case Value.TIMESTAMP: {
+            ValueTimestamp t0 = (ValueTimestamp) v0.convertTo(Value.TIMESTAMP);
+            ValueTimestamp t1 = (ValueTimestamp) v1.convertTo(Value.TIMESTAMP);
+            long day0 = DateTimeUtils.absoluteDayFromDateValue(t0.getDateValue());
+            long day1 = DateTimeUtils.absoluteDayFromDateValue(t1.getDateValue());
+            long nanos0 = t0.getNanos();
+            long nanos1 = t1.getNanos();
+            if (day0 > day1 || (day0 == day1 && nanos0 > nanos1)) {
+                throw invalidRandomBounds();
+            }
+            BigInteger total0 = BigInteger.valueOf(day0).multiply(NANOS_PER_DAY)
+                    .add(BigInteger.valueOf(nanos0));
+            BigInteger total1 = BigInteger.valueOf(day1).multiply(NANOS_PER_DAY)
+                    .add(BigInteger.valueOf(nanos1));
+            BigInteger total = total0.add(nextBigIntegerInclusive(random, total1.subtract(total0)));
+            BigInteger day = total.divide(NANOS_PER_DAY);
+            BigInteger nanos = total.subtract(day.multiply(NANOS_PER_DAY));
+            if (nanos.signum() < 0) {
+                nanos = nanos.add(NANOS_PER_DAY);
+                day = day.subtract(BigInteger.ONE);
+            }
+            return ValueTimestamp.fromDateValueAndNanos(
+                    DateTimeUtils.dateValueFromAbsoluteDay(day.longValueExact()),
+                    nanos.longValueExact());
+        }
+        default:
+            throw DbException.get(ErrorCode.INVALID_PARAMETER_VALUE,
+                    "unsupported result type for random");
+        }
+    }
+
+    private static long nextLongInclusive(Random random, long min, long max) {
+        if (min == max) {
+            return min;
+        }
+        BigInteger range = BigInteger.valueOf(max).subtract(BigInteger.valueOf(min));
+        BigInteger value = nextBigIntegerInclusive(random, range);
+        return BigInteger.valueOf(min).add(value).longValueExact();
+    }
+
+    private static BigInteger nextBigIntegerInclusive(Random random, BigInteger max) {
+        if (max.signum() == 0) {
+            return BigInteger.ZERO;
+        }
+        int bitLength = max.bitLength();
+        byte[] bytes = new byte[(bitLength + 7) / 8];
+        int excess = bytes.length * 8 - bitLength;
+        byte mask = (byte) (0xff >>> excess);
+        while (true) {
+            random.nextBytes(bytes);
+            if (excess > 0) {
+                bytes[0] &= mask;
+            }
+            BigInteger value = new BigInteger(1, bytes);
+            if (value.compareTo(max) <= 0) {
+                return value;
+            }
+        }
+    }
+
     private static byte[] getHash(String algorithm, byte[] bytes, int iterations) {
         if (!"SHA256".equalsIgnoreCase(algorithm)) {
             throw DbException.getInvalidValueException("algorithm", algorithm);
@@ -390,17 +640,52 @@ public class NumericFunction extends BuiltInFunction {
         return newData;
     }
 
+    private static byte[] getBinaryBytes(Value v) {
+        switch (v.getType()) {
+        case Value.BYTES:
+        case Value.BLOB:
+        case Value.JAVA_OBJECT:
+            return v.getBytesNoCopy();
+        default:
+            return v.getString().getBytes(StandardCharsets.UTF_8);
+        }
+    }
+
+    private static final int[] CRC32C_TABLE = new int[256];
+
+    static {
+        for (int i = 0; i < 256; i++) {
+            int c = i;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1) != 0 ? (c >>> 1) ^ 0x82F63B78 : c >>> 1;
+            }
+            CRC32C_TABLE[i] = c;
+        }
+    }
+
+    private static long crc32c(byte[] data) {
+        int crc = 0xFFFFFFFF;
+        for (byte b : data) {
+            crc = (crc >>> 8) ^ CRC32C_TABLE[(crc ^ b) & 0xFF];
+        }
+        return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFFL;
+    }
+
     @Override
     protected void checkParameterCount(int len) {
         int min = 0, max = Integer.MAX_VALUE;
         switch (info.type) {
         case RAND:
-            max = 1;
+            max = 2;
             break;
         case COMPRESS:
         case ROUND:
         case TRUNCATE:
             min = 1;
+            max = 2;
+            break;
+        case RANDOM_NORMAL:
+            min = 0;
             max = 2;
             break;
         default:
@@ -447,6 +732,27 @@ public class NumericFunction extends BuiltInFunction {
                 p = ValueInt.PRECISION;
                 d = ValueInt.DISPLAY_SIZE;
                 s = 0;
+            }
+            break;
+        case RAND:
+            if (args.length == 2) {
+                t = resolveRandomType(args[0].getType(), args[1].getType());
+                if (t == Value.DECIMAL) {
+                    p = Math.max(args[0].getPrecision(), args[1].getPrecision());
+                    s = Math.max(args[0].getScale(), args[1].getScale());
+                    d = MathUtils.convertLongToInt(p + 2);
+                } else {
+                    DataType type = DataType.getDataType(t);
+                    p = type.defaultPrecision;
+                    s = type.defaultScale;
+                    d = type.defaultDisplaySize;
+                }
+            } else {
+                t = info.dataType;
+                DataType type = DataType.getDataType(t);
+                p = PRECISION_UNKNOWN;
+                d = 0;
+                s = type.defaultScale;
             }
             break;
         default:

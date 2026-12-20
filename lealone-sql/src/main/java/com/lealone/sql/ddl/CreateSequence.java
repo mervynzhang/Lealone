@@ -90,7 +90,7 @@ public class CreateSequence extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findSequence(session, sequenceName) != null) {
+        if (schema.findSequenceForDdl(session, sequenceName) != null) {
             if (ifNotExists) {
                 return 0;
             }

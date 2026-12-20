@@ -50,7 +50,7 @@ public class DropUserDataType extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        UserDataType type = schema.findUserDataType(session, typeName);
+        UserDataType type = schema.findUserDataTypeForDdl(session, typeName);
         if (type == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.USER_DATA_TYPE_NOT_FOUND_1, typeName);

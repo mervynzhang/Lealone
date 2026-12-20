@@ -16,8 +16,10 @@ import com.lealone.common.util.StatementBuilder;
 import com.lealone.common.util.Utils;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.api.Trigger;
+import com.lealone.db.async.AsyncResult;
 import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.auth.Right;
+import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.row.Row;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Column;
@@ -164,28 +166,116 @@ public class Update extends UpDel {
             return Trigger.UPDATE;
         }
 
+        private Row preparedNewRow;
+        private Row originalOldRow;
+        private boolean rowPrepared;
+        private boolean fireRowPrepared;
+        private int rowSavepoint = -1;
+
+        private void clearPreparedRow() {
+            preparedNewRow = null;
+            originalOldRow = null;
+            rowPrepared = false;
+            fireRowPrepared = false;
+            rowSavepoint = -1;
+        }
+
+        private boolean rollbackRowSavepoint() {
+            int sp = rowSavepoint;
+            rowSavepoint = -1;
+            if (sp >= 0) {
+                try {
+                    session.rollbackTo(sp);
+                } catch (Throwable t) {
+                    setPendingException(t);
+                    return false;
+                }
+            }
+            return true;
+        }
+
         @Override
         protected boolean upDel(Row oldRow) {
-            Row newRow = createNewRow(oldRow);
-            table.validateConvertUpdateSequence(session, newRow);
-            boolean done = false;
-            boolean fireRow = table.fireRow();
-            if (fireRow) {
-                done = fireBeforeRow(table, oldRow, newRow);
-            }
-            if (!done) { // update row
+            // 首次执行时一次性完成默认值/序列/计算列/BEFORE触发器并保留结果；
+            // wait/retry 时回滚本行保存点后直接复用 preparedNewRow，绝不重跑这些副作用。
+            if (!rowPrepared) {
+                Row newRow = preparedNewRow;
+                if (newRow == null) {
+                    newRow = createNewRow(oldRow);
+                    preparedNewRow = newRow;
+                }
+                table.validateConvertUpdateSequence(session, newRow);
+                boolean fireRow = table.fireRow();
+                boolean done = false;
+                if (fireRow) {
+                    done = fireBeforeRow(table, oldRow, newRow);
+                }
+                if (pendingException != null || done) {
+                    clearPreparedRow();
+                    return false;
+                }
                 // 更新行时oldRow的列值会被新行覆盖，修改主键字段时还会变成一个没有列值的墓碑行，
                 // 所以要在更新前保留一份，否则after触发器和外键约束拿到的就不是旧值了
-                Row oldRowSnapshot = fireRow ? copyRow(oldRow) : null;
-                onPendingOperationStart();
+                originalOldRow = fireRow ? copyRow(oldRow) : null;
+                fireRowPrepared = fireRow;
+                rowPrepared = true;
+            }
+            final Row newRow = preparedNewRow;
+            final Row oldRowSnapshot = originalOldRow;
+            final boolean fireRow = fireRowPrepared;
+            beginRowOperation();
+            // 保存点放在BEFORE触发器之后、真正写index之前：wait/retry只回滚本行的
+            // 索引/LOB部分修改，不吞掉BEFORE触发器已经产生的一次性效果。
+            rowSavepoint = session.getTransaction().getSavepointId();
+            onPendingOperationStart();
+            final boolean[] callbackHandled = new boolean[1];
+            try {
                 table.updateRow(session, oldRow, newRow, updateColumnIndexes, true, ar -> {
-                    if (fireRow && ar.isSucceeded()) {
-                        fireAfterRow(table, oldRowSnapshot, newRow);
+                    if (callbackHandled[0]) {
+                        return;
+                    }
+                    callbackHandled[0] = true;
+                    if (isWaitOrRetryResult(ar)) {
+                        if (!rollbackRowSavepoint()) {
+                            clearPreparedRow();
+                            onRowOperationComplete();
+                            onPendingOperationComplete(
+                                    new AsyncResult<>(pendingException));
+                            return;
+                        }
+                        onRowOperationRetry();
+                    } else {
+                        if (fireRow && ar.isSucceeded() && pendingException == null) {
+                            fireAfterRow(table, oldRowSnapshot, newRow);
+                        }
+                        clearPreparedRow();
+                        if (ar.isSucceeded() && pendingException != null) {
+                            ar = new AsyncResult<>(pendingException);
+                        }
+                        onRowOperationComplete();
                     }
                     onPendingOperationComplete(ar);
                 });
+            } catch (Throwable t) {
+                if (!callbackHandled[0]) {
+                    if (t == DbObjectLock.LOCKED_EXCEPTION) {
+                        if (!rollbackRowSavepoint()) {
+                            clearPreparedRow();
+                            onRowOperationComplete();
+                            onPendingOperationComplete(new AsyncResult<>(pendingException));
+                        } else {
+                            onRowOperationRetry();
+                            onPendingOperationAbortedForRetry();
+                        }
+                    } else {
+                        clearPreparedRow();
+                        onRowOperationComplete();
+                        onPendingOperationComplete(new AsyncResult<>(t));
+                    }
+                }
+                throw t;
             }
-            return !done;
+            return true;
         }
 
         // 只保留行号和列值，用于更新后还能拿到更新前的数据

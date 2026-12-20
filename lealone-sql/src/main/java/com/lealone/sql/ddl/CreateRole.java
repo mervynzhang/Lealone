@@ -50,10 +50,10 @@ public class CreateRole extends AuthStatement {
         if (lock == null)
             return -1;
 
-        if (db.findUser(session, roleName) != null) {
+        if (GrantRevoke.findCurrentUser(session, db, roleName) != null) {
             throw DbException.get(ErrorCode.USER_ALREADY_EXISTS_1, roleName);
         }
-        if (db.findRole(session, roleName) != null) {
+        if (GrantRevoke.findCurrentRole(session, db, roleName) != null) {
             if (ifNotExists) {
                 return 0;
             }

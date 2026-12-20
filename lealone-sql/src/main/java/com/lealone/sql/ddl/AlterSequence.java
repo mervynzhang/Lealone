@@ -15,6 +15,7 @@ import com.lealone.db.table.Column;
 import com.lealone.db.table.Table;
 import com.lealone.sql.SQLStatement;
 import com.lealone.sql.expression.Expression;
+import com.lealone.transaction.Transaction;
 
 /**
  * This class represents the statement
@@ -89,29 +90,56 @@ public class AlterSequence extends SchemaStatement {
         if (table != null) {
             session.getUser().checkRight(table, Right.ALL);
         }
+        sequence = sequence.resolveLiveSequence(session);
+        if (sequence.isTemporary()) {
+            // 临时隐藏序列没有meta row/schema TDO对象。原地修改(Column/SequenceValue
+            // 持有同一引用)，并注册可回滚快照；不能调用schema.update/发布liveReplacement，
+            // 否则会污染schema TDO或让临时序列被误当成持久对象。
+            Sequence snapshot = sequence.copy();
+            try {
+                applyModifications(sequence);
+            } catch (Throwable t) {
+                sequence.restoreFromSnapshot(snapshot);
+                throw t;
+            }
+            Transaction tx = session.getTransaction();
+            if (tx != null) {
+                tx.addRollbackListener(() -> sequence.restoreFromSnapshot(snapshot));
+            }
+            return 0;
+        }
         sequence.tryLock(session, false);
         Sequence newSequence = sequence.copy();
+        applyModifications(newSequence);
+        newSequence.setOldSequence(sequence);
+        schema.update(session, newSequence, sequence.getOldRow(), sequence.getLock());
+        // 锁的所有权已经交给schema.update注册的事务handler，旧Sequence对象
+        // 不能再保留本次DDL的锁token，否则之后的NEXTVAL/INSERT复用旧对象时
+        // 会误把保留到事务结束的schema/row锁提前释放。
+        sequence.clearLockStateAfterUpdate();
+        // ALTER SEQUENCE的schema/row锁必须保持到事务结束，由事务提交或回滚
+        // 触发update handler；非事务序列也不能在事务中途释放锁并提升DDL快照。
+        return 0;
+    }
+
+    private void applyModifications(Sequence target) {
         if (cycle != null) {
-            newSequence.setCycle(cycle);
+            target.setCycle(cycle);
         }
         if (cacheSize != null) {
             long size = cacheSize.optimize(session).getValue(session).getLong();
-            newSequence.setCacheSize(size);
+            target.setCacheSize(size);
         }
         if (transactional != null) {
-            newSequence.setTransactional(transactional.booleanValue());
+            target.setTransactional(transactional.booleanValue());
         }
         if (start != null || minValue != null || maxValue != null || increment != null) {
             Long startValue = getLong(start);
             Long min = getLong(minValue);
             Long max = getLong(maxValue);
             Long inc = getLong(increment);
-            newSequence.modify(startValue, min, max, inc);
+            target.modify(startValue, min, max, inc);
         }
-        newSequence.setOldSequence(sequence);
-        schema.update(session, newSequence, sequence.getOldRow(), sequence.getLock());
-        sequence.unlockIfNotTransactional(session);
-        return 0;
     }
 
     private Long getLong(Expression expr) {

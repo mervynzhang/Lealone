@@ -39,7 +39,7 @@ public class SubQuery extends Expression {
     @Override
     public Value getValue(ServerSession session) {
         query.setSession(session);
-        Result result = query.query(2);
+        Result result = query.queryNoCache(2);
         try {
             int rowcount = result.getRowCount();
             if (rowcount > 1) {

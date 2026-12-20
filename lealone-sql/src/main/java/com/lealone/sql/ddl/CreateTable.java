@@ -26,6 +26,7 @@ import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Column;
 import com.lealone.db.table.CreateTableData;
 import com.lealone.db.table.Table;
+import com.lealone.db.table.TableAlterHistory;
 import com.lealone.db.table.TableCodeGenerator;
 import com.lealone.db.table.TableSetting;
 import com.lealone.db.value.DataType;
@@ -149,15 +150,54 @@ public class CreateTable extends SchemaStatement {
     @Override
     public int update() {
         validateParameters();
-        DbObjectLock lock = schema.tryExclusiveLock(DbObjectType.TABLE_OR_VIEW, session);
+        boolean needsIndexLock = false;
+        boolean needsConstraintLock = false;
+        for (int i = 0; i < constraintCommands.size(); i++) {
+            DefinitionStatement command = constraintCommands.get(i);
+            if (command instanceof CreateIndex) {
+                needsIndexLock = true;
+            } else if (command instanceof AlterTableAddConstraint) {
+                needsConstraintLock = true;
+            }
+        }
+        // Acquire all schema DDL locks in a fixed order before creating the
+        // table or taking any table lock, so a lock conflict returns -1 without
+        // leaving a half-created table or silently skipping inline constraints
+        // and indexes.
+        boolean[] schemaLockNew = new boolean[1];
+        DbObjectLock lock = trySchemaLock(schema, DbObjectType.TABLE_OR_VIEW, session,
+                schemaLockNew);
         if (lock == null)
             return -1;
+        DbObjectLock indexLock = null;
+        boolean indexLockNew = false;
+        if (needsIndexLock) {
+            boolean[] newFlag = new boolean[1];
+            indexLock = trySchemaLock(schema, DbObjectType.INDEX, session, newFlag);
+            if (indexLock == null) {
+                releaseSchemaLock(lock, schemaLockNew[0], session);
+                return -1;
+            }
+            indexLockNew = newFlag[0];
+        }
+        DbObjectLock constraintLock = null;
+        boolean constraintLockNew = false;
+        if (needsConstraintLock) {
+            boolean[] newFlag = new boolean[1];
+            constraintLock = trySchemaLock(schema, DbObjectType.CONSTRAINT, session, newFlag);
+            if (constraintLock == null) {
+                releaseSchemaLock(indexLock, indexLockNew, session);
+                releaseSchemaLock(lock, schemaLockNew[0], session);
+                return -1;
+            }
+            constraintLockNew = newFlag[0];
+        }
 
         Database db = session.getDatabase();
         if (!db.isPersistent()) {
             data.persistIndexes = false;
         }
-        if (schema.findTableOrView(session, data.tableName) != null) {
+        if (schema.findTableOrViewForDdl(session, data.tableName) != null) {
             if (ifNotExists) {
                 return 0;
             }
@@ -180,11 +220,30 @@ public class CreateTable extends SchemaStatement {
                 }
             }
         }
+        checkNotNullConstraintNames(db);
         data.id = getObjectId();
         data.create = !session.getDatabase().isStarting();
         data.session = session;
         boolean isSessionTemporary = data.temporary && !data.globalTemporary;
         Table table = schema.createTable(data);
+        if (!data.temporary && !session.getDatabase().isStarting() && table.getId() > 0) {
+            // A reused table id must not inherit alter-history rows (positive
+            // versions or negative deferred evidence) from a previously
+            // dropped table whose deferred cleanup may still be pending.
+            TableAlterHistory history = session.getDatabase().getTableAlterHistory();
+            if (history != null && history.isReady() && !history.isHistoryTable(table)) {
+                int tableId = table.getId();
+                long tableToken = db.getObjectIdToken(tableId);
+                try {
+                    history.deleteRecords(session, tableId);
+                } catch (RuntimeException e) {
+                    // Failure before schema.add: release the freshly allocated
+                    // id/owner and table resources instead of leaking them.
+                    db.cleanupFailedAddedObject(table, tableId, tableToken);
+                    throw e;
+                }
+            }
+        }
         ArrayList<Sequence> sequences = new ArrayList<>();
         for (Column c : data.columns) {
             if (c.isAutoIncrement()) {
@@ -220,6 +279,12 @@ public class CreateTable extends SchemaStatement {
             schema.add(session, table, lock);
         }
         try {
+            boolean[] tableLockNew = new boolean[1];
+            if (!table.tryExclusiveLock(session, tableLockNew)) {
+                throw DbException.get(ErrorCode.LOCK_TIMEOUT_1,
+                        "table " + data.tableName + " (CREATE TABLE)",
+                        "table is locked by another transaction");
+            }
             TableFilter tf = new TableFilter(session, table, null, false, null);
             for (Column c : data.columns) {
                 c.prepareExpression(session, tf);
@@ -228,7 +293,17 @@ public class CreateTable extends SchemaStatement {
                 table.addSequence(sequence);
             }
             for (DefinitionStatement command : constraintCommands) {
-                command.update();
+                int result;
+                if (command instanceof CreateIndex) {
+                    result = ((CreateIndex) command).update(indexLock);
+                } else {
+                    result = ((AlterTableAddConstraint) command).update(constraintLock);
+                }
+                if (result < 0) {
+                    throw DbException.get(ErrorCode.LOCK_TIMEOUT_1,
+                            "table " + data.tableName + " (CREATE TABLE)",
+                            "another transaction is executing DDL on table " + data.tableName);
+                }
             }
             if (asQuery != null) {
                 Insert insert = new Insert(session);
@@ -237,7 +312,7 @@ public class CreateTable extends SchemaStatement {
                 insert.prepare();
                 insert.update();
             }
-        } catch (DbException e) {
+        } catch (RuntimeException e) {
             db.checkPowerOff();
             // 这里必须做即时删除: 建表失败后如果不把表从schema里摘掉, 失败的语句会把表留在schema里。
             // 传null(不注册回滚handler)是因为 schema.add 已经用同一个lock给这份快照注册过handler了,
@@ -264,6 +339,24 @@ public class CreateTable extends SchemaStatement {
             tGenerator.genCode(session, table, table, 1);
         }
         return 0;
+    }
+
+    private void checkNotNullConstraintNames(Database db) {
+        for (int i = 0; i < data.columns.size(); i++) {
+            String name = data.columns.get(i).getNotNullConstraintName();
+            if (name == null) {
+                continue;
+            }
+            for (int j = 0; j < i; j++) {
+                String other = data.columns.get(j).getNotNullConstraintName();
+                if (other != null && db.equalsIdentifiers(other, name)) {
+                    throw DbException.get(ErrorCode.CONSTRAINT_ALREADY_EXISTS_1, name);
+                }
+            }
+            if (AlterTableAddConstraint.constraintNameExists(session, schema, name, null)) {
+                throw DbException.get(ErrorCode.CONSTRAINT_ALREADY_EXISTS_1, name);
+            }
+        }
     }
 
     private void generateColumnsFromQuery() {

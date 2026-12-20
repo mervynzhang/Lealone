@@ -6,6 +6,7 @@
 package com.lealone.sql.ddl;
 
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.Database;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.auth.Right;
 import com.lealone.db.lock.DbObjectLock;
@@ -54,12 +55,19 @@ public class AlterTableRename extends SchemaStatement {
         DbObjectLock lock = tryAlterTable(oldTable);
         if (lock == null)
             return -1;
+        Database db = session.getDatabase();
+        db.checkObjectLiveForDdl(session, oldTable);
+        final boolean oldHidden = oldTable.isHidden();
+        db.trackInPlaceObjectUpdate(session, oldTable, lock, () -> {
+            oldTable.setHidden(oldHidden);
+            oldTable.setModified();
+        }, null);
 
-        Table t = schema.findTableOrView(session, newTableName);
+        Table t = schema.findTableOrViewForDdl(session, newTableName);
         if (t != null && hidden && newTableName.equals(oldTable.getName())) {
             if (!t.isHidden()) {
                 oldTable.setHidden(true);
-                session.getDatabase().updateMeta(session, oldTable);
+                db.updateMeta(session, oldTable);
             }
             return 0;
         }

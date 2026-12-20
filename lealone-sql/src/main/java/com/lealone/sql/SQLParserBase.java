@@ -32,6 +32,7 @@ import com.lealone.db.SysProperties;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.api.Trigger;
 import com.lealone.db.auth.Right;
+import com.lealone.db.auth.Role;
 import com.lealone.db.auth.User;
 import com.lealone.db.constraint.ConstraintReferential;
 import com.lealone.db.index.Index;
@@ -78,14 +79,17 @@ import com.lealone.sql.admin.StartServer;
 import com.lealone.sql.config.Config;
 import com.lealone.sql.config.LealoneConfig;
 import com.lealone.sql.ddl.AlterDatabase;
+import com.lealone.sql.ddl.AlterRole;
 import com.lealone.sql.ddl.AlterIndexRename;
 import com.lealone.sql.ddl.AlterSchemaRename;
 import com.lealone.sql.ddl.AlterSequence;
 import com.lealone.sql.ddl.AlterTableAddConstraint;
 import com.lealone.sql.ddl.AlterTableAlterColumn;
+import com.lealone.sql.ddl.AlterTableAlterConstraint;
 import com.lealone.sql.ddl.AlterTableDropConstraint;
 import com.lealone.sql.ddl.AlterTableRename;
 import com.lealone.sql.ddl.AlterTableRenameColumn;
+import com.lealone.sql.ddl.AlterTableRenameConstraint;
 import com.lealone.sql.ddl.AlterTableSet;
 import com.lealone.sql.ddl.AlterUser;
 import com.lealone.sql.ddl.AlterView;
@@ -122,12 +126,14 @@ import com.lealone.sql.ddl.DropUserDataType;
 import com.lealone.sql.ddl.DropView;
 import com.lealone.sql.ddl.GrantRevoke;
 import com.lealone.sql.ddl.PrepareProcedure;
+import com.lealone.sql.ddl.Repack;
 import com.lealone.sql.ddl.RepairTable;
 import com.lealone.sql.ddl.SetComment;
 import com.lealone.sql.ddl.TruncateTable;
 import com.lealone.sql.ddl.UserStatement;
 import com.lealone.sql.dml.Backup;
 import com.lealone.sql.dml.Call;
+import com.lealone.sql.dml.Copy;
 import com.lealone.sql.dml.Delete;
 import com.lealone.sql.dml.ExecuteProcedure;
 import com.lealone.sql.dml.ExecuteService;
@@ -158,6 +164,8 @@ import com.lealone.sql.expression.Variable;
 import com.lealone.sql.expression.Wildcard;
 import com.lealone.sql.expression.WindowFunction;
 import com.lealone.sql.expression.aggregate.AGroupConcat;
+import com.lealone.sql.expression.aggregate.AJsonArrayAgg;
+import com.lealone.sql.expression.aggregate.AJsonObjectAgg;
 import com.lealone.sql.expression.aggregate.Aggregate;
 import com.lealone.sql.expression.aggregate.BuiltInAggregate;
 import com.lealone.sql.expression.aggregate.JavaAggregate;
@@ -168,11 +176,13 @@ import com.lealone.sql.expression.condition.ConditionAny;
 import com.lealone.sql.expression.condition.ConditionExists;
 import com.lealone.sql.expression.condition.ConditionIn;
 import com.lealone.sql.expression.condition.ConditionInSelect;
+import com.lealone.sql.expression.condition.ConditionIsJson;
 import com.lealone.sql.expression.condition.ConditionNot;
 import com.lealone.sql.expression.function.DateTimeFunction;
 import com.lealone.sql.expression.function.Function;
 import com.lealone.sql.expression.function.FunctionTable;
 import com.lealone.sql.expression.function.JavaFunction;
+import com.lealone.sql.expression.function.JsonFunction;
 import com.lealone.sql.expression.function.StringFunction;
 import com.lealone.sql.expression.function.SystemFunction;
 import com.lealone.sql.expression.function.TableFunction;
@@ -191,6 +201,14 @@ import com.lealone.sql.query.SelectUnion;
  * @author zhh
  */
 public class SQLParserBase implements SQLParser {
+
+    static {
+        Column.setComputedExpressionEvaluator((s, t, e, r) -> {
+            TableFilter filter = new TableFilter(s, t, null, false, null);
+            IExpression optimized = filter.optimizeExpression(s, e);
+            return filter.getExpressionValue(s, optimized, r);
+        });
+    }
 
     // used during the tokenizer phase
     protected static final int CHAR_END = 1, CHAR_VALUE = 2, CHAR_QUOTED = 3;
@@ -236,6 +254,10 @@ public class SQLParserBase implements SQLParser {
     protected String schemaName;
     protected boolean rightsChecked;
     protected boolean recompileAlways;
+    // 当前解析的是DDL语句时，DDL相关的对象查找必须看到最新已提交DDL视图
+    // (ForDdl)，避免RR快照漏掉并发创建/删除后改名/授权的对象。普通SELECT
+    // 仍使用事务快照语义。
+    protected boolean ddlParsing;
     protected ArrayList<String> expectedList;
     protected ArrayList<Parameter> parameters;
     protected ArrayList<Parameter> indexedParameterList;
@@ -348,6 +370,7 @@ public class SQLParserBase implements SQLParser {
         int start = lastParseIndex;
         StatementBase s = null;
         String token = currentToken;
+        ddlParsing = isDdlStatementToken(token);
         if (token.isEmpty()) {
             s = new NoOperation(session);
         } else {
@@ -393,6 +416,8 @@ public class SQLParserBase implements SQLParser {
                     s = parseCheckpoint();
                 } else if (readIf("COMMENT")) {
                     s = parseComment();
+                } else if (readIf("COPY")) {
+                    s = parseCopy();
                 }
                 break;
             case 'd':
@@ -462,6 +487,8 @@ public class SQLParserBase implements SQLParser {
                     s = parseRunScript();
                 } else if (readIf("RELEASE")) {
                     s = parseReleaseSavepoint();
+                } else if (readIf("REPACK")) {
+                    s = parseRepack();
                 } else if (readIf("REPAIR")) {
                     s = parseRepair();
                 } else if (readIf("RESTORE")) {
@@ -562,6 +589,18 @@ public class SQLParserBase implements SQLParser {
         }
         setSQL(s, null, start);
         return s;
+    }
+
+    private static boolean isDdlStatementToken(String token) {
+        if (token == null) {
+            return false;
+        }
+        return token.equalsIgnoreCase("ALTER") || token.equalsIgnoreCase("CREATE")
+                || token.equalsIgnoreCase("DROP") || token.equalsIgnoreCase("GRANT")
+                || token.equalsIgnoreCase("REVOKE") || token.equalsIgnoreCase("COMMENT")
+                || token.equalsIgnoreCase("TRUNCATE") || token.equalsIgnoreCase("REPACK")
+                || token.equalsIgnoreCase("REPAIR") || token.equalsIgnoreCase("ANALYZE")
+                || token.equalsIgnoreCase("DECLARE") || token.equalsIgnoreCase("RUNSCRIPT");
     }
 
     protected StatementBase parseStatement(char first) {
@@ -753,16 +792,27 @@ public class SQLParserBase implements SQLParser {
         if (schemaName == null) {
             return null;
         }
-        Schema schema = database.findSchema(session, schemaName);
+        Schema schema = ddlParsing ? database.findSchemaForDdl(session, schemaName)
+                : database.findSchema(session, schemaName);
         if (schema == null) {
             if (equalsToken("SESSION", schemaName)) {
                 // for local temporary tables
-                schema = database.getSchema(session, session.getCurrentSchemaName());
+                schema = ddlParsing ? database.getSchemaForDdl(session,
+                        session.getCurrentSchemaName())
+                        : database.getSchema(session, session.getCurrentSchemaName());
             } else {
                 throw DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1, schemaName);
             }
         }
         return schema;
+    }
+
+    private Schema getSchemaForLookup(String schemaName) {
+        if (schemaName == null) {
+            return null;
+        }
+        return ddlParsing ? database.getSchemaForDdl(session, schemaName)
+                : database.getSchema(session, schemaName);
     }
 
     protected Schema getSchema() {
@@ -1111,6 +1161,137 @@ public class SQLParserBase implements SQLParser {
         return command;
     }
 
+    protected StatementBase parseCopy() {
+        Copy command = new Copy(session);
+        currentStatement = command;
+        if (readIf("(")) {
+            Query query = parseSelect();
+            command.setQuery(query);
+            read(")");
+            read("TO");
+            command.setTo(true);
+            parseCopyTarget(command, true);
+        } else {
+            Table table = readTableOrView();
+            command.setTable(table);
+            Column[] columns = null;
+            if (readIf("(")) {
+                columns = parseColumnList(table);
+                command.setColumns(columns);
+            }
+            if (readIf("FROM")) {
+                command.setTo(false);
+                parseCopyTarget(command, false);
+            } else if (readIf("TO")) {
+                throw DbException.getUnsupportedException("COPY table TO");
+            } else {
+                throw getSyntaxError();
+            }
+        }
+        return command;
+    }
+
+    private void parseCopyTarget(Copy command, boolean to) {
+        if (to) {
+            if (readIf("STDOUT")) {
+                throw DbException.getUnsupportedException("COPY TO STDOUT is not supported");
+            }
+            if (readIf("PROGRAM")) {
+                throw DbException.getUnsupportedException("COPY TO PROGRAM is not supported");
+            }
+        } else {
+            if (readIf("STDIN")) {
+                throw DbException.getUnsupportedException("COPY FROM STDIN is not supported");
+            }
+            if (readIf("PROGRAM")) {
+                throw DbException.getUnsupportedException("COPY FROM PROGRAM is not supported");
+            }
+        }
+        command.setFileName(readCopyString());
+        boolean with = readIf("WITH");
+        if (readIf("(")) {
+            if (!readIf(")")) {
+                do {
+                    parseCopyOption(command);
+                } while (readIf(","));
+                read(")");
+            }
+        } else if (with) {
+            throw getSyntaxError();
+        }
+    }
+
+    private void parseCopyOption(Copy command) {
+        if (readIf("FORMAT")) {
+            String f = readCopyWord();
+            if (equalsToken("TEXT", f)) {
+                command.setFormat(Copy.FORMAT_TEXT);
+            } else if (equalsToken("CSV", f)) {
+                command.setFormat(Copy.FORMAT_CSV);
+            } else if (equalsToken("JSON", f)) {
+                command.setFormat(Copy.FORMAT_JSON);
+            } else if (equalsToken("BINARY", f)) {
+                throw DbException.getUnsupportedException("COPY FORMAT binary");
+            } else {
+                throw DbException.getInvalidValueException("COPY FORMAT", f);
+            }
+        } else if (readIf("HEADER")) {
+            if (currentTokenType == END || isToken(",") || isToken(")")) {
+                command.setHeaderLines(1);
+            } else if (currentTokenType == VALUE && currentValue.getType() == Value.INT) {
+                command.setHeaderLines(readInt());
+            } else {
+                command.setHeaderLines(readBooleanSetting() ? 1 : 0);
+            }
+        } else if (readIf("DELIMITER")) {
+            command.setDelimiter(readCopyString());
+        } else if (readIf("NULL")) {
+            command.setNullString(readCopyString());
+        } else if (readIf("ON_ERROR")) {
+            String value = readCopyWord();
+            if (equalsToken("STOP", value)) {
+                command.setOnError(Copy.ON_ERROR_STOP);
+            } else if (equalsToken("IGNORE", value)) {
+                command.setOnError(Copy.ON_ERROR_IGNORE);
+            } else if (equalsToken("SET_NULL", value)) {
+                command.setOnError(Copy.ON_ERROR_SET_NULL);
+            } else {
+                throw DbException.getInvalidValueException("COPY ON_ERROR", value);
+            }
+        } else if (readIf("FORCE_ARRAY")) {
+            if (currentTokenType == END || isToken(",") || isToken(")")) {
+                command.setForceArray(true);
+            } else {
+                command.setForceArray(readBooleanSetting());
+            }
+        } else {
+            throw DbException.getUnsupportedException("COPY option " + currentToken);
+        }
+    }
+
+    private String readCopyWord() {
+        if (currentTokenType == END || isToken(",") || isToken(")")) {
+            throw getSyntaxError();
+        }
+        if (currentTokenType == VALUE && currentValue.getType() == Value.STRING) {
+            String s = currentValue.getString();
+            read();
+            return s;
+        }
+        String s = currentToken;
+        read();
+        return s;
+    }
+
+    private String readCopyString() {
+        if (currentTokenType != VALUE || currentValue.getType() != Value.STRING) {
+            throw DbException.getSyntaxError(sqlCommand, parseIndex, "string");
+        }
+        String s = currentValue.getString();
+        read();
+        return s;
+    }
+
     protected Insert parseInsert() {
         Insert command = new Insert(session);
         currentStatement = command;
@@ -1175,7 +1356,7 @@ public class SQLParserBase implements SQLParser {
 
     protected StatementBase parseTruncate() {
         read("TABLE");
-        Table table = readTableOrView();
+        Table table = readDdlTableOrView();
         TruncateTable command = new TruncateTable(session, table.getSchema());
         command.setTable(table);
         return command;
@@ -1183,10 +1364,93 @@ public class SQLParserBase implements SQLParser {
 
     protected StatementBase parseRepair() {
         read("TABLE");
-        Table table = readTableOrView();
+        Table table = readDdlTableOrView();
         RepairTable command = new RepairTable(session, table.getSchema());
         command.setTable(table);
         return command;
+    }
+
+    protected StatementBase parseRepack() {
+        boolean verbose = false;
+        boolean analyze = false;
+        int sample = -1;
+        if (readIf("CONCURRENTLY")) {
+            throw DbException.getUnsupportedException("REPACK CONCURRENTLY");
+        }
+        if (readIf("(")) {
+            do {
+                if (readIf("VERBOSE")) {
+                    verbose = readOptionalBoolean(true);
+                } else if (readIf("ANALYZE")) {
+                    analyze = readOptionalBoolean(true);
+                } else if (readIf("SAMPLE_SIZE")) {
+                    sample = readPositiveInt();
+                } else if (readIf("CONCURRENTLY")) {
+                    throw DbException.getUnsupportedException("REPACK CONCURRENTLY");
+                } else if (readIf("USING")) {
+                    readIf("INDEX");
+                    throw DbException.getUnsupportedException("REPACK USING INDEX");
+                } else {
+                    throw getSyntaxError();
+                }
+            } while (readIf(","));
+            read(")");
+        }
+        if (readIf("CONCURRENTLY")) {
+            throw DbException.getUnsupportedException("REPACK CONCURRENTLY");
+        }
+        readIf("TABLE");
+        Table table = readDdlTableOrView();
+        Column[] columns = null;
+        if (readIf("(")) {
+            ArrayList<Column> columnList = Utils.newSmallArrayList();
+            do {
+                columnList.add(table.getColumn(readColumnIdentifier(table)));
+            } while (readIf(","));
+            read(")");
+            columns = columnList.toArray(new Column[0]);
+        }
+        if (readIf("CONCURRENTLY")) {
+            throw DbException.getUnsupportedException("REPACK CONCURRENTLY");
+        }
+        if (readIf("USING")) {
+            readIf("INDEX");
+            throw DbException.getUnsupportedException("REPACK USING INDEX");
+        }
+        Repack command = new Repack(session, table.getSchema());
+        command.setTable(table);
+        command.setVerbose(verbose);
+        command.setAnalyze(analyze);
+        if (sample >= 0) {
+            command.setSample(sample);
+        }
+        command.setColumns(columns);
+        return command;
+    }
+
+    protected boolean readOptionalBoolean(boolean defaultValue) {
+        if (readIf("TRUE") || readIf("ON")) {
+            return true;
+        } else if (readIf("FALSE") || readIf("OFF")) {
+            return false;
+        } else if (currentTokenType == VALUE && currentValue.getType() == Value.BOOLEAN) {
+            boolean b = currentValue.getBoolean();
+            read();
+            return b;
+        }
+        return defaultValue;
+    }
+
+    protected Boolean parseNullsDistinctOption() {
+        if (!readIf("NULLS")) {
+            return null;
+        }
+        if (readIf("NOT")) {
+            read("DISTINCT");
+            return Boolean.TRUE;
+        }
+        read("DISTINCT");
+        return Boolean.FALSE;
     }
 
     protected boolean readIfExists(boolean ifExists) {
@@ -1862,6 +2126,12 @@ public class SQLParserBase implements SQLParser {
             }
         }
         alias = readFromAlias(alias);
+        if (table instanceof FunctionTable) {
+            columnAliases = readDerivedColumnAliases();
+            if (columnAliases != null) {
+                ((FunctionTable) table).setColumnAliases(columnAliases);
+            }
+        }
         return new TableFilter(session, table, alias, rightsChecked, currentSelect);
     }
 
@@ -2117,8 +2387,8 @@ public class SQLParserBase implements SQLParser {
             boolean not = false;
             if (readIf("NOT")) {
                 not = true;
-                if (isToken("NULL")) {
-                    // this really only works for NOT NULL!
+                if (isToken("NULL") || isToken("ENFORCED")) {
+                    // NOT NULL / NOT ENFORCED are constraint clauses, not part of the expression
                     parseIndex = backup;
                     currentToken = "NOT";
                     break;
@@ -2137,7 +2407,9 @@ public class SQLParserBase implements SQLParser {
                 r = new CompareLike(database, r, b, null, true);
             } else if (readIf("IS")) {
                 if (readIf("NOT")) {
-                    if (readIf("NULL")) {
+                    if (readIf("JSON")) {
+                        r = readIsJson(r, true);
+                    } else if (readIf("NULL")) {
                         r = new Comparison(session, Comparison.IS_NOT_NULL, r, null);
                     } else if (readIf("DISTINCT")) {
                         read("FROM");
@@ -2145,6 +2417,8 @@ public class SQLParserBase implements SQLParser {
                     } else {
                         r = new Comparison(session, Comparison.NOT_EQUAL_NULL_SAFE, r, readConcat());
                     }
+                } else if (readIf("JSON")) {
+                    r = readIsJson(r, false);
                 } else if (readIf("NULL")) {
                     r = new Comparison(session, Comparison.IS_NULL, r, null);
                 } else if (readIf("DISTINCT")) {
@@ -2253,6 +2527,30 @@ public class SQLParserBase implements SQLParser {
             }
         }
         return r;
+    }
+
+    private Expression readIsJson(Expression expression, boolean not) {
+        int jsonType = ConditionIsJson.VALUE;
+        if (readIf("VALUE")) {
+            jsonType = ConditionIsJson.VALUE;
+        } else if (readIf("ARRAY")) {
+            jsonType = ConditionIsJson.ARRAY;
+        } else if (readIf("OBJECT")) {
+            jsonType = ConditionIsJson.OBJECT;
+        } else if (readIf("SCALAR")) {
+            jsonType = ConditionIsJson.SCALAR;
+        }
+        boolean uniqueKeys = false;
+        if (readIf("WITH")) {
+            read("UNIQUE");
+            readIf("KEYS");
+            uniqueKeys = true;
+        } else if (readIf("WITHOUT")) {
+            read("UNIQUE");
+            readIf("KEYS");
+            uniqueKeys = false;
+        }
+        return new ConditionIsJson(expression, jsonType, uniqueKeys, not);
     }
 
     protected Expression readConcat() {
@@ -2386,6 +2684,71 @@ public class SQLParserBase implements SQLParser {
         return -1;
     }
 
+    private int getValueWindowType(String name) {
+        if (equalsToken("LEAD", name)) {
+            return WindowFunction.LEAD;
+        }
+        if (equalsToken("LAG", name)) {
+            return WindowFunction.LAG;
+        }
+        if (equalsToken("FIRST_VALUE", name)) {
+            return WindowFunction.FIRST_VALUE;
+        }
+        if (equalsToken("LAST_VALUE", name)) {
+            return WindowFunction.LAST_VALUE;
+        }
+        if (equalsToken("NTH_VALUE", name)) {
+            return WindowFunction.NTH_VALUE;
+        }
+        return -1;
+    }
+
+    private Expression readValueWindowFunction(int type) {
+        Expression value = readExpression();
+        Expression offset = null;
+        Expression defaultValue = null;
+        Expression nth = null;
+        if (type == WindowFunction.LEAD || type == WindowFunction.LAG) {
+            if (readIf(",")) {
+                offset = readExpression();
+                if (readIf(",")) {
+                    defaultValue = readExpression();
+                }
+            }
+        } else if (type == WindowFunction.NTH_VALUE) {
+            read(",");
+            nth = readExpression();
+        }
+        // PostgreSQL accepts the null treatment after the argument list; also allow it
+        // just before ')' for compatibility with the SQL standard placement.
+        Boolean nullTreatment = readNullTreatment();
+        read(")");
+        Boolean after = readNullTreatment();
+        if (after != null) {
+            nullTreatment = after;
+        }
+        WindowFunction wf = new WindowFunction(type, value);
+        wf.setOffset(offset);
+        wf.setDefaultValue(defaultValue);
+        wf.setNth(nth);
+        if (Boolean.TRUE.equals(nullTreatment)) {
+            wf.setIgnoreNulls(true);
+        }
+        return readOver(wf, null);
+    }
+
+    private Boolean readNullTreatment() {
+        if (readIf("IGNORE")) {
+            read("NULLS");
+            return Boolean.TRUE;
+        }
+        if (readIf("RESPECT")) {
+            read("NULLS");
+            return Boolean.FALSE;
+        }
+        return null;
+    }
+
     /**
      * 解析 OVER (...) 子句。
      * <p>
@@ -2487,7 +2850,8 @@ public class SQLParserBase implements SQLParser {
     protected JavaFunction readJavaFunction(Schema schema, String functionName) {
         FunctionAlias functionAlias = null;
         if (schema != null) {
-            functionAlias = schema.findFunction(session, functionName);
+            functionAlias = ddlParsing ? schema.findFunctionForDdl(session, functionName)
+                    : schema.findFunction(session, functionName);
         } else {
             functionAlias = findFunctionAlias(session.getCurrentSchemaName(), functionName);
         }
@@ -2530,17 +2894,183 @@ public class SQLParserBase implements SQLParser {
         return Aggregate.getAggregateType(name);
     }
 
+    private boolean isJsonOnNullOption() {
+        if (!isToken("NULL") && !isToken("ABSENT")) {
+            return false;
+        }
+        int start = lastParseIndex;
+        read();
+        boolean result = isToken("ON");
+        if (result) {
+            read();
+            result = isToken("NULL");
+        }
+        parseIndex = start;
+        read();
+        return result;
+    }
+
+    private Expression readJsonObject(boolean aggregate) {
+        ArrayList<Expression> keys = Utils.newSmallArrayList();
+        ArrayList<Expression> values = Utils.newSmallArrayList();
+        boolean[] nullOnNull = { true };
+        boolean[] uniqueKeys = { false };
+        if (readIf(")")) {
+            if (aggregate) {
+                throw getSyntaxError();
+            }
+            return new JsonFunction(database, JsonFunction.OBJECT, new Expression[0],
+                    new Expression[0], true, false);
+        }
+        if (isJsonOnNullOption()) {
+            parseJsonOptions(nullOnNull, uniqueKeys);
+            read(")");
+            if (aggregate) {
+                throw DbException.getUnsupportedException("JSON_OBJECTAGG without key/value");
+            }
+            return new JsonFunction(database, JsonFunction.OBJECT, new Expression[0],
+                    new Expression[0], nullOnNull[0], uniqueKeys[0]);
+        }
+        do {
+            Expression key = readExpression();
+            if (!readIf("VALUE")) {
+                read(":");
+            }
+            Expression value = readExpression();
+            keys.add(key);
+            values.add(value);
+            if (aggregate) {
+                break;
+            }
+        } while (readIf(","));
+        parseJsonOptions(nullOnNull, uniqueKeys);
+        read(")");
+        Expression[] keyArray = keys.toArray(new Expression[keys.size()]);
+        Expression[] valueArray = values.toArray(new Expression[values.size()]);
+        if (aggregate) {
+            return createJsonObjectAgg(keyArray[0], valueArray[0], nullOnNull[0], uniqueKeys[0]);
+        }
+        return new JsonFunction(database, JsonFunction.OBJECT, keyArray, valueArray,
+                nullOnNull[0], uniqueKeys[0]);
+    }
+
+    private Expression readJsonArray() {
+        ArrayList<Expression> values = Utils.newSmallArrayList();
+        boolean[] nullOnNull = { true };
+        boolean[] ignoredKeys = { false };
+        if (readIf(")")) {
+            return new JsonFunction(database, JsonFunction.ARRAY, null, new Expression[0], true,
+                    false);
+        }
+        if (isJsonOnNullOption()) {
+            parseJsonOptions(nullOnNull, ignoredKeys);
+            read(")");
+            return new JsonFunction(database, JsonFunction.ARRAY, null, new Expression[0],
+                    nullOnNull[0], false);
+        }
+        do {
+            values.add(readExpression());
+        } while (readIf(","));
+        parseJsonOptions(nullOnNull, ignoredKeys);
+        read(")");
+        Expression[] array = values.toArray(new Expression[values.size()]);
+        return new JsonFunction(database, JsonFunction.ARRAY, null, array, nullOnNull[0], false);
+    }
+
+    private Expression readJsonObjectAgg() {
+        if (currentSelect == null) {
+            throw getSyntaxError();
+        }
+        currentSelect.setGroupQuery();
+        Expression key = readExpression();
+        if (!readIf("VALUE")) {
+            read(":");
+        }
+        Expression value = readExpression();
+        boolean[] nullOnNull = { true };
+        boolean[] uniqueKeys = { false };
+        parseJsonOptions(nullOnNull, uniqueKeys);
+        read(")");
+        return createJsonObjectAgg(key, value, nullOnNull[0], uniqueKeys[0]);
+    }
+
+    private AJsonObjectAgg createJsonObjectAgg(Expression key, Expression value,
+            boolean nullOnNull, boolean uniqueKeys) {
+        if (currentSelect == null) {
+            throw getSyntaxError();
+        }
+        currentSelect.setGroupQuery();
+        return new AJsonObjectAgg(key, value, currentSelect, nullOnNull, uniqueKeys);
+    }
+
+    private Expression readJsonArrayAgg() {
+        if (currentSelect == null) {
+            throw getSyntaxError();
+        }
+        currentSelect.setGroupQuery();
+        Expression value = readExpression();
+        if (isToken("ORDER")) {
+            throw DbException.getUnsupportedException("JSON_ARRAYAGG ORDER BY");
+        }
+        boolean[] nullOnNull = { true };
+        boolean[] ignoredKeys = { false };
+        parseJsonOptions(nullOnNull, ignoredKeys);
+        if (isToken("ORDER")) {
+            throw DbException.getUnsupportedException("JSON_ARRAYAGG ORDER BY");
+        }
+        read(")");
+        return new AJsonArrayAgg(value, currentSelect, nullOnNull[0]);
+    }
+
+    private void parseJsonOptions(boolean[] nullOnNull, boolean[] uniqueKeys) {
+        while (true) {
+            if (readIf("ABSENT")) {
+                read("ON");
+                read("NULL");
+                nullOnNull[0] = false;
+            } else if (readIf("NULL")) {
+                read("ON");
+                read("NULL");
+                nullOnNull[0] = true;
+            } else if (readIf("WITH")) {
+                read("UNIQUE");
+                readIf("KEYS");
+                uniqueKeys[0] = true;
+            } else if (readIf("WITHOUT")) {
+                read("UNIQUE");
+                readIf("KEYS");
+                uniqueKeys[0] = false;
+            } else {
+                break;
+            }
+        }
+    }
+
     protected Expression readFunction(Schema schema, String name) {
         if (schema == null) {
+            if (equalsToken("JSON_OBJECT", name)) {
+                return readJsonObject(false);
+            } else if (equalsToken("JSON_ARRAY", name)) {
+                return readJsonArray();
+            } else if (equalsToken("JSON_OBJECTAGG", name)) {
+                return readJsonObjectAgg();
+            } else if (equalsToken("JSON_ARRAYAGG", name)) {
+                return readJsonArrayAgg();
+            }
             // RANK()/DENSE_RANK() 只作为窗口函数支持，它们没有在 SystemFunction 里注册
             int rankType = getRankWindowType(name);
             if (rankType > 0) {
                 read(")");
                 return readOver(new WindowFunction(rankType, null), null);
             }
+            int valueWindowType = getValueWindowType(name);
+            if (valueWindowType > 0) {
+                return readValueWindowFunction(valueWindowType);
+            }
         }
         if (schema != null) {
-            UserAggregate aggregate = schema.findAggregate(session, name);
+            UserAggregate aggregate = ddlParsing ? schema.findAggregateForDdl(session, name)
+                    : schema.findAggregate(session, name);
             if (aggregate != null) {
                 return readJavaAggregate(aggregate);
             }
@@ -2552,8 +3082,10 @@ public class SQLParserBase implements SQLParser {
         }
         Function function = Function.getFunction(database, name);
         if (function == null) {
-            UserAggregate aggregate = getSchema(session.getCurrentSchemaName()).findAggregate(session,
-                    name);
+            Schema currentSchema = getSchema(session.getCurrentSchemaName());
+            UserAggregate aggregate = ddlParsing
+                    ? currentSchema.findAggregateForDdl(session, name)
+                    : currentSchema.findAggregate(session, name);
             if (aggregate != null) {
                 return readJavaAggregate(aggregate);
             }
@@ -2759,7 +3291,8 @@ public class SQLParserBase implements SQLParser {
             return expr;
         }
         String name = readColumnIdentifier();
-        Schema s = database.findSchema(session, objectName);
+        Schema s = ddlParsing ? database.findSchemaForDdl(session, objectName)
+                : database.findSchema(session, objectName);
         if ((!SysProperties.OLD_STYLE_OUTER_JOIN || s != null) && readIf("(")) {
             // only if the token before the dot is a valid schema name,
             // otherwise the old style Oracle outer join doesn't work:
@@ -2781,7 +3314,7 @@ public class SQLParserBase implements SQLParser {
                     throw DbException.get(ErrorCode.DATABASE_NOT_FOUND_1, databaseName);
                 }
                 schema = objectName;
-                return readFunction(database.getSchema(session, schema), name);
+                return readFunction(getSchemaForLookup(schema), name);
             } else if (readIf(".")) {
                 String databaseName = schema;
                 if (!equalsToken(database.getShortName(), databaseName)) {
@@ -2888,12 +3421,11 @@ public class SQLParserBase implements SQLParser {
                     // otherwise CASE(3) would be a function call, which it is
                     // not
                     r = readCase();
+                } else if (equalsToken("CURRENT_USER", name)
+                        || equalsToken("SESSION_USER", name) || equalsToken("SYSTEM_USER", name)) {
+                    r = readFunctionWithoutParameters("USER");
                 } else if (readIf("(")) {
                     r = readFunction(null, name);
-                } else if (equalsToken("CURRENT_USER", name)) {
-                    r = readFunctionWithoutParameters("USER");
-                } else if (equalsToken("SESSION_USER", name)) {
-                    r = readFunctionWithoutParameters("USER");
                 } else if (equalsToken("CURRENT", name)) {
                     if (readIf("VALUE")) {
                         read("FOR");
@@ -3071,8 +3603,8 @@ public class SQLParserBase implements SQLParser {
             r = function;
             read("]");
         }
-        if (readIf("::")) {
-            // PostgreSQL compatibility
+        while (readIf("::")) {
+            // PostgreSQL compatibility, supports chained casts like expr::type1::type2
             if (isToken("PG_CATALOG")) {
                 read("PG_CATALOG");
                 read(".");
@@ -3417,51 +3949,20 @@ public class SQLParserBase implements SQLParser {
             parseIndex = i;
             return;
         case CHAR_VALUE:
-            if (c == '0' && chars[i] == 'X') {
-                // hex number
-                long number = 0;
-                start += 2;
-                i++;
-                while (true) {
-                    c = chars[i];
-                    if ((c < '0' || c > '9') && (c < 'A' || c > 'F')) {
-                        checkLiterals(false);
-                        currentValue = ValueInt.get((int) number);
-                        currentTokenType = VALUE;
-                        currentToken = "0";
-                        parseIndex = i;
-                        return;
-                    }
-                    number = (number << 4) + c - (c >= 'A' ? ('A' - 0xa) : ('0'));
-                    if (number > Integer.MAX_VALUE) {
-                        readHexDecimal(start, i);
-                        return;
-                    }
-                    i++;
+            if (c == '0' && i < chars.length) {
+                char prefix = chars[i];
+                if (prefix == 'x' || prefix == 'X') {
+                    readBasedInteger(start, i + 1, 16);
+                    return;
+                } else if (prefix == 'o' || prefix == 'O') {
+                    readBasedInteger(start, i + 1, 8);
+                    return;
+                } else if (prefix == 'b' || prefix == 'B') {
+                    readBasedInteger(start, i + 1, 2);
+                    return;
                 }
             }
-            long number = c - '0';
-            while (true) {
-                c = chars[i];
-                if (c < '0' || c > '9') {
-                    if (c == '.' || c == 'E' || c == 'L') {
-                        readDecimal(start, i);
-                        break;
-                    }
-                    checkLiterals(false);
-                    currentValue = ValueInt.get((int) number);
-                    currentTokenType = VALUE;
-                    currentToken = "0";
-                    parseIndex = i;
-                    break;
-                }
-                number = number * 10 + (c - '0');
-                if (number > Integer.MAX_VALUE) {
-                    readDecimal(start, i);
-                    break;
-                }
-                i++;
-            }
+            readDecimal(start, i);
             return;
         case CHAR_DOT:
             if (types[i] != CHAR_VALUE) {
@@ -3602,41 +4103,144 @@ public class SQLParserBase implements SQLParser {
         currentTokenType = VALUE;
     }
 
-    protected void readDecimal(int start, int i) {
+    private static int getDigitValue(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
+    }
+
+    protected void readBasedInteger(int start, int digitsStart, int radix) {
         char[] chars = sqlCommandChars;
-        int[] types = characterTypes;
-        // go until the first non-number
+        StringBuilder sb = new StringBuilder();
+        int j = digitsStart;
+        boolean lastWasDigit = false;
+        int count = 0;
         while (true) {
-            int t = types[i];
-            if (t != CHAR_DOT && t != CHAR_VALUE) {
+            char ch = chars[j];
+            if (ch == '_') {
+                int nextDigit = getDigitValue(chars[j + 1]);
+                if (!lastWasDigit || nextDigit < 0 || nextDigit >= radix) {
+                    throw getSyntaxError();
+                }
+                j++;
+                lastWasDigit = false;
+                continue;
+            }
+            int d = getDigitValue(ch);
+            if (d >= 0 && d < radix) {
+                sb.append(ch);
+                j++;
+                lastWasDigit = true;
+                count++;
+                continue;
+            }
+            break;
+        }
+        if (count == 0) {
+            throw getSyntaxError();
+        }
+        char trailing = chars[j];
+        if (trailing == '_' || Character.isLetterOrDigit(trailing)) {
+            throw getSyntaxError();
+        }
+        BigInteger bi = new BigInteger(sb.toString(), radix);
+        parseIndex = j;
+        checkLiterals(false);
+        currentToken = "0";
+        currentTokenType = VALUE;
+        if (bi.bitLength() <= 31) {
+            currentValue = ValueInt.get(bi.intValue());
+        } else if (bi.bitLength() <= 63) {
+            currentValue = ValueLong.get(bi.longValue());
+        } else {
+            currentValue = ValueDecimal.get(new BigDecimal(bi));
+        }
+    }
+
+    private int readDecimalDigits(char[] chars, int j, StringBuilder sb, boolean atLeastOne) {
+        boolean lastWasDigit = false;
+        int count = 0;
+        while (true) {
+            char ch = chars[j];
+            if (ch >= '0' && ch <= '9') {
+                sb.append(ch);
+                j++;
+                lastWasDigit = true;
+                count++;
+            } else if (ch == '_') {
+                char next = chars[j + 1];
+                if (!lastWasDigit || next < '0' || next > '9') {
+                    throw getSyntaxError();
+                }
+                j++;
+                lastWasDigit = false;
+            } else {
                 break;
             }
-            i++;
+        }
+        if (atLeastOne && count == 0) {
+            throw getSyntaxError();
+        }
+        return j;
+    }
+
+    protected void readDecimal(int start, int i) {
+        char[] chars = sqlCommandChars;
+        StringBuilder sb = new StringBuilder();
+        int j = start;
+        boolean hasDot = false;
+        if (chars[j] == '.') {
+            hasDot = true;
+            sb.append('.');
+            j++;
+            j = readDecimalDigits(chars, j, sb, true);
+        } else {
+            j = readDecimalDigits(chars, j, sb, true);
+            if (chars[j] == '.') {
+                hasDot = true;
+                sb.append('.');
+                j++;
+                j = readDecimalDigits(chars, j, sb, false);
+            }
         }
         boolean containsE = false;
-        if (chars[i] == 'E' || chars[i] == 'e') {
+        char c = chars[j];
+        if (c == 'e' || c == 'E') {
             containsE = true;
-            i++;
-            if (chars[i] == '+' || chars[i] == '-') {
-                i++;
+            sb.append('E');
+            j++;
+            c = chars[j];
+            if (c == '+' || c == '-') {
+                sb.append(c);
+                j++;
             }
-            if (types[i] != CHAR_VALUE) {
-                throw getSyntaxError();
-            }
-            while (types[++i] == CHAR_VALUE) {
-                // go until the first non-number
-            }
+            j = readDecimalDigits(chars, j, sb, true);
         }
-        parseIndex = i;
-        String sub = sqlCommand.substring(start, i);
+        boolean hasL = false;
+        if (!hasDot && !containsE && chars[j] == 'L') {
+            hasL = true;
+            j++;
+        }
+        char trailing = chars[j];
+        if (trailing == '_' || Character.isLetterOrDigit(trailing)) {
+            throw getSyntaxError();
+        }
+        String sub = sb.toString();
+        parseIndex = j;
         checkLiterals(false);
-        if (!containsE && sub.indexOf('.') < 0) {
+        if (!hasDot && !containsE) {
             BigInteger bi = new BigInteger(sub);
+            if (!hasL && bi.bitLength() <= 31) {
+                currentValue = ValueInt.get(bi.intValue());
+                currentTokenType = VALUE;
+                return;
+            }
             if (bi.compareTo(ValueLong.MAX) <= 0) {
-                // parse constants like "10000000L"
-                if (chars[i] == 'L') {
-                    parseIndex++;
-                }
                 currentValue = ValueLong.get(bi.longValue());
                 currentTokenType = VALUE;
                 return;
@@ -4104,13 +4708,62 @@ public class SQLParserBase implements SQLParser {
         initialize(columnSql);
         read();
         String columnName = readColumnIdentifier();
-        return parseColumnForTable(columnName, true);
+        Column column = parseColumnForTable(columnName, true);
+        // Column.getCreateSQL() may contain trailing clauses after the
+        // type/generated/default part (used when replaying alter history).
+        while (true) {
+            if (readIf("CONSTRAINT")) {
+                String name = readColumnIdentifier();
+                if (readIf("NOT")) {
+                    read("NULL");
+                    column.setNullable(false);
+                    column.setNotNullConstraintName(name);
+                } else if (readIf("CHECK")) {
+                    Expression expr = readExpression();
+                    boolean enforced = parseCheckEnforced();
+                    SingleColumnResolver resolver = new SingleColumnResolver(column);
+                    column.addCheckConstraint(session, expr, resolver, enforced);
+                } else {
+                    throw getSyntaxError();
+                }
+            } else if (readIf("NOT")) {
+                read("NULL");
+                column.setNullable(false);
+            } else if (readIf("NULL")) {
+                column.setNullable(true);
+            } else if (readIf("NULL_TO_DEFAULT")) {
+                column.setConvertNullToDefault(true);
+            } else if (readIf("SEQUENCE")) {
+                if (column.isAutoIncrement() || column.isComputed()
+                        || column.getSequence() != null) {
+                    throw getSyntaxError();
+                }
+                column.setSequence(readSequence());
+            } else if (readIf("SELECTIVITY")) {
+                column.setSelectivity(readPositiveInt());
+            } else if (readIf("COMMENT")) {
+                readIf("IS");
+                column.setComment(readString());
+            } else if (readIf("CHECK")) {
+                Expression expr = readExpression();
+                boolean enforced = parseCheckEnforced();
+                SingleColumnResolver resolver = new SingleColumnResolver(column);
+                column.addCheckConstraint(session, expr, resolver, enforced);
+            } else {
+                break;
+            }
+        }
+        if (currentTokenType != END) {
+            throw getSyntaxError();
+        }
+        return column;
     }
 
     protected Column parseColumnForTable(String columnName, boolean defaultNullable) {
         Column column;
         boolean isIdentity = false;
         if (readIf("IDENTITY") || readIf("BIGSERIAL")) {
+            isIdentity = true;
             column = new Column(columnName, Value.LONG);
             column.setOriginalSQL("IDENTITY");
             parseAutoIncrement(column);
@@ -4119,6 +4772,7 @@ public class SQLParserBase implements SQLParser {
                 column.setPrimaryKey(true);
             }
         } else if (readIf("SERIAL")) {
+            isIdentity = true;
             column = new Column(columnName, Value.INT);
             column.setOriginalSQL("SERIAL");
             parseAutoIncrement(column);
@@ -4139,35 +4793,59 @@ public class SQLParserBase implements SQLParser {
             column.setNullable(defaultNullable & column.isNullable());
         }
         if (readIf("AS")) {
-            if (isIdentity) {
-                getSyntaxError();
+            if (isIdentity || column.isAutoIncrement() || column.getDefaultExpression() != null) {
+                throw getSyntaxError();
             }
             Expression expr = readExpression();
-            column.setComputedExpression(expr);
+            if (readIf("VIRTUAL")) {
+                throw DbException.getUnsupportedException("VIRTUAL generated columns");
+            } else if (readIf("STORED")) {
+                column.setGeneratedExpression(expr);
+            } else {
+                column.setComputedExpression(expr);
+            }
         } else if (readIf("DEFAULT")) {
+            if (isIdentity || column.isAutoIncrement() || column.isComputed()
+                    || column.getDefaultExpression() != null) {
+                throw getSyntaxError();
+            }
             Expression defaultExpression = readExpression();
             column.setDefaultExpression(session, defaultExpression);
         } else if (readIf("GENERATED")) {
-            if (!readIf("ALWAYS")) {
+            if (isIdentity || column.isAutoIncrement() || column.isComputed()
+                    || column.getDefaultExpression() != null) {
+                throw getSyntaxError();
+            }
+            boolean always = readIf("ALWAYS");
+            if (!always) {
                 read("BY");
                 read("DEFAULT");
             }
             read("AS");
-            read("IDENTITY");
-            long start = 1, increment = 1;
-            if (readIf("(")) {
-                read("START");
-                readIf("WITH");
-                start = readLong();
-                readIf(",");
-                if (readIf("INCREMENT")) {
-                    readIf("BY");
-                    increment = readLong();
+            if (readIf("IDENTITY")) {
+                isIdentity = true;
+                long start = 1, increment = 1;
+                if (readIf("(")) {
+                    read("START");
+                    readIf("WITH");
+                    start = readLong();
+                    readIf(",");
+                    if (readIf("INCREMENT")) {
+                        readIf("BY");
+                        increment = readLong();
+                    }
+                    read(")");
                 }
-                read(")");
+                column.setPrimaryKey(true);
+                column.setAutoIncrement(true, start, increment);
+            } else {
+                Expression expr = readExpression();
+                if (readIf("VIRTUAL")) {
+                    throw DbException.getUnsupportedException("VIRTUAL generated columns");
+                }
+                readIf("STORED");
+                column.setGeneratedExpression(expr);
             }
-            column.setPrimaryKey(true);
-            column.setAutoIncrement(true, start, increment);
         }
         if (readIf("NOT")) {
             read("NULL");
@@ -4176,11 +4854,19 @@ public class SQLParserBase implements SQLParser {
             readIf("NULL");
         }
         if (readIf("AUTO_INCREMENT") || readIf("BIGSERIAL") || readIf("SERIAL")) {
+            if (isIdentity || column.isAutoIncrement() || column.isComputed()
+                    || column.getDefaultExpression() != null) {
+                throw getSyntaxError();
+            }
             parseAutoIncrement(column);
             if (readIf("NOT")) {
                 read("NULL");
             }
         } else if (readIf("IDENTITY")) {
+            if (isIdentity || column.isAutoIncrement() || column.isComputed()
+                    || column.getDefaultExpression() != null) {
+                throw getSyntaxError();
+            }
             parseAutoIncrement(column);
             column.setPrimaryKey(true);
             if (readIf("NOT")) {
@@ -4191,6 +4877,10 @@ public class SQLParserBase implements SQLParser {
             column.setConvertNullToDefault(true);
         }
         if (readIf("SEQUENCE")) {
+            if (isIdentity || column.isAutoIncrement() || column.isComputed()
+                    || column.getSequence() != null) {
+                throw getSyntaxError();
+            }
             Sequence sequence = readSequence();
             column.setSequence(sequence);
         }
@@ -4245,7 +4935,7 @@ public class SQLParserBase implements SQLParser {
         }
         long precision = -1;
         int displaySize = -1;
-        int scale = -1;
+        int scale = Integer.MIN_VALUE;
         String comment = null;
         Column templateColumn = null;
         DataType dataType;
@@ -4255,7 +4945,8 @@ public class SQLParserBase implements SQLParser {
         Schema schema = getSchema();
         UserDataType userDataType = null;
         if (schema != null)
-            userDataType = schema.findUserDataType(session, original);
+            userDataType = ddlParsing ? schema.findUserDataTypeForDdl(session, original)
+                    : schema.findUserDataType(session, original);
         if (userDataType != null) {
             templateColumn = userDataType.getColumn();
             dataType = DataType.getDataType(templateColumn.getType());
@@ -4314,7 +5005,8 @@ public class SQLParserBase implements SQLParser {
                     table = new DummyTable(schema, "void");
                 } else if (schema != null) {
                     // 列的类型是POJO(对应Table)
-                    table = schema.getTableOrView(session, original);
+                    table = ddlParsing ? schema.findTableOrViewForDdl(session, original)
+                            : schema.findTableOrView(session, original);
                 }
                 if (table != null) {
                     Column c = new Column(columnName, Value.JAVA_OBJECT);
@@ -4336,7 +5028,9 @@ public class SQLParserBase implements SQLParser {
         }
         precision = precision == -1 ? dataType.defaultPrecision : precision;
         displaySize = displaySize == -1 ? dataType.defaultDisplaySize : displaySize;
-        scale = scale == -1 ? dataType.defaultScale : scale;
+        // Integer.MIN_VALUE is the "not specified" sentinel because a negative
+        // scale such as NUMERIC(5, -1) is a valid declared scale.
+        scale = scale == Integer.MIN_VALUE ? dataType.defaultScale : scale;
         if (dataType.supportsPrecision || dataType.supportsScale) {
             if (readIf("(")) {
                 if (!readIf("MAX")) {
@@ -4395,10 +5089,8 @@ public class SQLParserBase implements SQLParser {
         // MySQL compatibility
         readIf("UNSIGNED");
         int type = dataType.type;
-        if (scale > precision) {
-            throw DbException.get(ErrorCode.INVALID_VALUE_SCALE_PRECISION, Integer.toString(scale),
-                    Long.toString(precision));
-        }
+        // PostgreSQL 15 allows negative NUMERIC scale and scale > precision;
+        // ValueDecimal/Column handle rounding and precision checks by declared precision.
         Column column = new Column(columnName, type, precision, scale, displaySize);
         if (templateColumn != null) {
             column.setNullable(templateColumn.isNullable());
@@ -4408,8 +5100,7 @@ public class SQLParserBase implements SQLParser {
                 column.setSelectivity(selectivity);
             }
             SingleColumnResolver resolver = new SingleColumnResolver(column);
-            column.addCheckConstraint(session, templateColumn.getCheckConstraint(session, columnName),
-                    resolver);
+            column.copyCheckConstraints(session, templateColumn, columnName, resolver);
         }
         column.setComment(comment);
         column.setOriginalSQL(original);
@@ -4486,6 +5177,7 @@ public class SQLParserBase implements SQLParser {
             return parseCreateTable(false, false, cached, !memory);
         } else {
             boolean hash = false, primaryKey = false, unique = false;
+            Boolean nullsNotDistinct = null;
             String indexName = null;
             Schema oldSchema = null;
             boolean ifNotExists = false;
@@ -4503,6 +5195,7 @@ public class SQLParserBase implements SQLParser {
             } else {
                 if (readIf("UNIQUE")) {
                     unique = true;
+                    nullsNotDistinct = parseNullsDistinctOption();
                 }
                 if (readIf("HASH")) {
                     hash = true;
@@ -4543,7 +5236,15 @@ public class SQLParserBase implements SQLParser {
                 }
 
             }
+            Boolean suffixNulls = parseNullsDistinctOption();
+            if (suffixNulls != null) {
+                nullsNotDistinct = suffixNulls;
+            }
+            if (!unique && Boolean.TRUE.equals(nullsNotDistinct)) {
+                throw getSyntaxError();
+            }
             command.setHash(hash);
+            command.setNullsNotDistinct(Boolean.TRUE.equals(nullsNotDistinct));
             return command;
         }
     }
@@ -4598,7 +5299,7 @@ public class SQLParserBase implements SQLParser {
         if (tableClauseExpected) {
             if (readIf("ON")) {
                 if (readIf("SCHEMA")) {
-                    Schema schema = database.getSchema(session, readAliasIdentifier());
+                    Schema schema = database.getSchemaForDdl(session, readAliasIdentifier());
                     command.setSchema(schema);
                 } else if (readIf("SERVICE")) {
                     do {
@@ -4607,7 +5308,7 @@ public class SQLParserBase implements SQLParser {
                     } while (readIf(","));
                 } else {
                     do {
-                        Table table = readTableOrView();
+                        Table table = readDdlTableOrView();
                         command.addTable(table);
                     } while (readIf(","));
                 }
@@ -4619,32 +5320,71 @@ public class SQLParserBase implements SQLParser {
             read("FROM");
         }
         command.setGranteeName(readUniqueIdentifier());
+        if (readIf("WITH")) {
+            read("GRANT");
+            read("OPTION");
+        }
+        if (readIf("GRANTED")) {
+            read("BY");
+            command.setGrantorName(readRoleSpecification());
+        }
+        if (operationType == SQLStatement.REVOKE) {
+            if (!readIf("CASCADE")) {
+                readIf("RESTRICT");
+            }
+        }
         return command;
     }
 
+    protected String readRoleSpecification() {
+        if (readIf("CURRENT_USER")) {
+            return session.getUser().getName();
+        }
+        if (readIf("CURRENT_ROLE")) {
+            return session.getUser().getName();
+        }
+        if (readIf("SESSION_USER")) {
+            return session.getUser().getName();
+        }
+        if (readIf("SYSTEM_USER")) {
+            return session.getUser().getName();
+        }
+        return readUniqueIdentifier();
+    }
+
     protected Select parseValues() {
+        Select oldSelect = currentSelect;
         Select command = new Select(session);
         currentSelect = command;
-        TableFilter filter = parseValuesTable();
-        ArrayList<Expression> list = Utils.newSmallArrayList();
-        list.add(new Wildcard(null, null));
-        command.setExpressions(list);
-        command.addTableFilter(filter, true);
-        command.init();
-        return command;
+        try {
+            TableFilter filter = parseValuesTable();
+            ArrayList<Expression> list = Utils.newSmallArrayList();
+            list.add(new Wildcard(null, null));
+            command.setExpressions(list);
+            command.addTableFilter(filter, true);
+            command.init();
+            return command;
+        } finally {
+            currentSelect = oldSelect;
+        }
     }
 
     // TABLE x 等价于 SELECT * FROM x
     protected Select parseExplicitTable() {
+        Select oldSelect = currentSelect;
         Table table = readTableOrView();
         Select command = new Select(session);
         currentSelect = command;
-        ArrayList<Expression> list = Utils.newSmallArrayList();
-        list.add(new Wildcard(null, null));
-        command.setExpressions(list);
-        command.addTableFilter(new TableFilter(session, table, null, rightsChecked, command), true);
-        command.init();
-        return command;
+        try {
+            ArrayList<Expression> list = Utils.newSmallArrayList();
+            list.add(new Wildcard(null, null));
+            command.setExpressions(list);
+            command.addTableFilter(new TableFilter(session, table, null, rightsChecked, command), true);
+            command.init();
+            return command;
+        } finally {
+            currentSelect = oldSelect;
+        }
     }
 
     // WITH后面的查询体可以是SELECT、VALUES或TABLE
@@ -5210,9 +5950,6 @@ public class SQLParserBase implements SQLParser {
                 for (String c : cols) {
                     columns.add(new Column(c, Value.STRING));
                 }
-            } else if (recursive) {
-                // 递归CTE必须先声明列名，否则没法创建用于自引用的临时表
-                throw getSyntaxError();
             }
             Table old = session.findLocalTempTable(tempViewName);
             if (old != null) {
@@ -5226,9 +5963,10 @@ public class SQLParserBase implements SQLParser {
                 session.removeLocalTempTable(old);
             }
             Table recursiveTable = null;
+            boolean cteRecursive = false;
             String querySQL;
             try {
-                if (recursive) { // 递归CTE先创建一个空临时表，AS里的查询可以引用它自己
+                if (recursive && cols != null) { // 递归CTE先创建一个空临时表，AS里的查询可以引用它自己
                     CreateTableData data = new CreateTableData();
                     data.id = database.allocateObjectId();
                     data.columns = columns;
@@ -5246,6 +5984,9 @@ public class SQLParserBase implements SQLParser {
                 Query withQuery = parseWithQuery();
                 read(")");
                 withQuery.prepare();
+                if (recursiveTable != null) {
+                    cteRecursive = withQuery.getTables().contains(recursiveTable);
+                }
                 querySQL = StringUtils.cache(withQuery.getPlanSQL());
             } finally {
                 if (recursiveTable != null) {
@@ -5254,7 +5995,7 @@ public class SQLParserBase implements SQLParser {
             }
             int id = database.allocateObjectId();
             TableView view = new TableView(schema, id, tempViewName, querySQL, null, cols, session,
-                    recursive);
+                    cteRecursive);
             view.setTableExpression(true);
             view.setTemporary(true);
             session.addLocalTempTable(view);
@@ -5299,9 +6040,51 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected TransactionStatement parseCheckpoint() {
-        boolean sync = readIf("SYNC"); // 兼容原来的CHECKPOINT_SYNC命令
+        boolean sync = false;
+        int mode = TransactionStatement.CHECKPOINT_MODE_DEFAULT;
+        boolean flushUnlogged = false;
+        if (readIf("SYNC")) {
+            // 兼容原来的CHECKPOINT_SYNC命令
+            sync = true;
+        } else if (readIf("FLUSH_UNLOGGED")) {
+            flushUnlogged = true;
+        } else if (readIf("(")) {
+            if (readIf(")")) {
+                throw getSyntaxError();
+            }
+            boolean modeSpecified = false;
+            boolean flushSpecified = false;
+            do {
+                if (readIf("MODE")) {
+                    if (modeSpecified) {
+                        throw DbException.getUnsupportedException(
+                                "duplicate CHECKPOINT option: MODE");
+                    }
+                    if (readIf("FAST")) {
+                        mode = TransactionStatement.CHECKPOINT_MODE_FAST;
+                    } else if (readIf("SPREAD")) {
+                        mode = TransactionStatement.CHECKPOINT_MODE_SPREAD;
+                    } else {
+                        throw getSyntaxError();
+                    }
+                    modeSpecified = true;
+                } else if (readIf("FLUSH_UNLOGGED")) {
+                    if (flushSpecified) {
+                        throw DbException.getUnsupportedException(
+                                "duplicate CHECKPOINT option: FLUSH_UNLOGGED");
+                    }
+                    flushUnlogged = true;
+                    flushSpecified = true;
+                } else {
+                    throw getSyntaxError();
+                }
+            } while (readIf(","));
+            read(")");
+        }
         TransactionStatement command = new TransactionStatement(session, SQLStatement.CHECKPOINT);
         command.setCheckpointSync(sync);
+        command.setCheckpointMode(mode);
+        command.setFlushUnlogged(flushUnlogged);
         return command;
     }
 
@@ -5310,6 +6093,8 @@ public class SQLParserBase implements SQLParser {
             return parseAlterTable();
         } else if (readIf("USER")) {
             return parseAlterUser();
+        } else if (readIf("ROLE")) {
+            return parseAlterRole();
         } else if (readIf("INDEX")) {
             return parseAlterIndex();
         } else if (readIf("SCHEMA")) {
@@ -5348,7 +6133,7 @@ public class SQLParserBase implements SQLParser {
         String indexName = readIdentifierWithSchema();
         Schema old = getSchema();
         AlterIndexRename command = new AlterIndexRename(session, old);
-        command.setOldIndex(old.getIndex(session, indexName));
+        command.setOldIndex(old.findIndexForDdl(session, indexName));
         read("RENAME");
         read("TO");
         String newName = readIdentifierWithSchema(old.getName());
@@ -5360,7 +6145,7 @@ public class SQLParserBase implements SQLParser {
     protected AlterView parseAlterView() {
         String viewName = readIdentifierWithSchema();
         AlterView command = new AlterView(session, getSchema());
-        Table tableView = getSchema().findTableOrView(session, viewName);
+        Table tableView = getSchema().findTableOrViewForDdl(session, viewName);
         if (!(tableView instanceof TableView)) {
             throw DbException.get(ErrorCode.VIEW_NOT_FOUND_1, viewName);
         }
@@ -5389,7 +6174,7 @@ public class SQLParserBase implements SQLParser {
 
     protected AlterSequence parseAlterSequence() {
         String sequenceName = readIdentifierWithSchema();
-        Sequence sequence = getSchema().getSequence(session, sequenceName);
+        Sequence sequence = getSchema().getSequenceForDdl(session, sequenceName);
         AlterSequence command = new AlterSequence(session, sequence.getSchema());
         command.setSequence(sequence);
         while (true) {
@@ -5441,7 +6226,7 @@ public class SQLParserBase implements SQLParser {
         if (readIf("SET")) {
             AlterUser command = new AlterUser(session);
             command.setType(SQLStatement.ALTER_USER_SET_PASSWORD);
-            command.setUser(database.getUser(session, userName));
+            command.setUserName(userName);
             if (readIf("PASSWORD")) {
                 command.setPassword(readExpression());
             } else if (readIf("SALT")) {
@@ -5454,15 +6239,14 @@ public class SQLParserBase implements SQLParser {
             read("TO");
             AlterUser command = new AlterUser(session);
             command.setType(SQLStatement.ALTER_USER_RENAME);
-            command.setUser(database.getUser(session, userName));
+            command.setUserName(userName);
             String newName = readUniqueIdentifier();
             command.setNewName(newName);
             return command;
         } else if (readIf("ADMIN")) {
             AlterUser command = new AlterUser(session);
             command.setType(SQLStatement.ALTER_USER_ADMIN);
-            User user = database.getUser(session, userName);
-            command.setUser(user);
+            command.setUserName(userName);
             if (readIf("TRUE")) {
                 command.setAdmin(true);
             } else if (readIf("FALSE")) {
@@ -5473,6 +6257,16 @@ public class SQLParserBase implements SQLParser {
             return command;
         }
         throw getSyntaxError();
+    }
+
+    protected AlterRole parseAlterRole() {
+        String roleName = readUniqueIdentifier();
+        read("RENAME");
+        read("TO");
+        AlterRole command = new AlterRole(session);
+        command.setRoleName(roleName);
+        command.setNewName(readUniqueIdentifier());
+        return command;
     }
 
     protected void readIfEqualOrTo() {
@@ -5754,8 +6548,59 @@ public class SQLParserBase implements SQLParser {
     protected Table readTableOrView() {
         return readTableOrView(readIdentifierWithSchema(null));
     }
+    protected Table readDdlTableOrView() {
+        return readDdlTableOrView(readIdentifierWithSchema(null));
+    }
+
+    /**
+     * DDL parse-time table lookup: destructive/layout DDL must see the latest
+     * committed schema plus this transaction's own changes, not an old RR
+     * snapshot, otherwise an RR session cannot ALTER/DROP a table that was
+     * created after its snapshot was materialized.
+     */
+    protected Table readDdlTableOrView(String tableName) {
+        if (schemaName != null) {
+            Schema schema = database.findSchemaForDdl(session, schemaName);
+            if (schema == null) {
+                if (equalsToken("SESSION", schemaName)) {
+                    schema = database.getSchemaForDdl(session, session.getCurrentSchemaName());
+                } else {
+                    // 显式schema在ForDdl视图中不存在时必须报SCHEMA_NOT_FOUND，
+                    // 不能回退到RR快照里的旧schema/旧表。
+                    throw DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1, schemaName);
+                }
+            }
+            return schema.getTableOrViewForDdl(session, tableName);
+        }
+        Schema current = database.findSchemaForDdl(session, session.getCurrentSchemaName());
+        if (current == null) {
+            current = database.getSchemaForDdl(session, session.getCurrentSchemaName());
+        }
+        Table table = current == null ? null : current.findTableOrViewForDdl(session, tableName);
+        if (table != null) {
+            return table;
+        }
+        String[] schemaNames = session.getSchemaSearchPath();
+        if (schemaNames != null) {
+            for (String name : schemaNames) {
+                Schema s = database.findSchemaForDdl(session, name);
+                if (s == null) {
+                    continue;
+                }
+                table = s.findTableOrViewForDdl(session, tableName);
+                if (table != null) {
+                    return table;
+                }
+            }
+        }
+        throw DbException.get(ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1, tableName);
+    }
+
 
     protected Table readTableOrView(String tableName) {
+        if (ddlParsing) {
+            return readDdlTableOrView(tableName);
+        }
         // same algorithm than readSequence
         if (schemaName != null) {
             return getSchema().getTableOrView(session, tableName);
@@ -5783,20 +6628,22 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected Service readService(String serviceName) {
-        // same algorithm than readSequence
-        if (schemaName != null) {
-            return getSchema().getService(session, serviceName);
-        }
-        Service service = database.getSchema(session, session.getCurrentSchemaName()).getService(session,
-                serviceName);
+        // DDL view: GRANT ON SERVICE must see the latest committed service.
+        Schema schema = schemaName != null ? getSchema()
+                : getSchemaForLookup(session.getCurrentSchemaName());
+        Service service = schema == null ? null
+                : schema.findServiceForDdl(session, serviceName);
         if (service != null) {
             return service;
+        }
+        if (schemaName != null) {
+            throw DbException.get(ErrorCode.SERVICE_NOT_FOUND_1, serviceName);
         }
         String[] schemaNames = session.getSchemaSearchPath();
         if (schemaNames != null) {
             for (String name : schemaNames) {
-                Schema s = database.getSchema(session, name);
-                service = s.findService(session, serviceName);
+                Schema s = getSchemaForLookup(name);
+                service = s == null ? null : s.findServiceForDdl(session, serviceName);
                 if (service != null) {
                     return service;
                 }
@@ -5806,15 +6653,22 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected FunctionAlias findFunctionAlias(String schema, String aliasName) {
-        FunctionAlias functionAlias = database.getSchema(session, schema).findFunction(session,
-                aliasName);
+        Schema s = getSchemaForLookup(schema);
+        FunctionAlias functionAlias = s == null ? null
+                : (ddlParsing ? s.findFunctionForDdl(session, aliasName)
+                        : s.findFunction(session, aliasName));
         if (functionAlias != null) {
             return functionAlias;
         }
         String[] schemaNames = session.getSchemaSearchPath();
         if (schemaNames != null) {
             for (String n : schemaNames) {
-                functionAlias = database.getSchema(session, n).findFunction(session, aliasName);
+                Schema ns = getSchemaForLookup(n);
+                if (ns == null) {
+                    continue;
+                }
+                functionAlias = ddlParsing ? ns.findFunctionForDdl(session, aliasName)
+                        : ns.findFunction(session, aliasName);
                 if (functionAlias != null) {
                     return functionAlias;
                 }
@@ -5824,14 +6678,22 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected Sequence findSequence(String schema, String sequenceName) {
-        Sequence sequence = database.getSchema(session, schema).findSequence(session, sequenceName);
+        Schema s = getSchemaForLookup(schema);
+        Sequence sequence = s == null ? null
+                : (ddlParsing ? s.findSequenceForDdl(session, sequenceName)
+                        : s.findSequence(session, sequenceName));
         if (sequence != null) {
             return sequence;
         }
         String[] schemaNames = session.getSchemaSearchPath();
         if (schemaNames != null) {
             for (String n : schemaNames) {
-                sequence = database.getSchema(session, n).findSequence(session, sequenceName);
+                Schema ns = getSchemaForLookup(n);
+                if (ns == null) {
+                    continue;
+                }
+                sequence = ddlParsing ? ns.findSequenceForDdl(session, sequenceName)
+                        : ns.findSequence(session, sequenceName);
                 if (sequence != null) {
                     return sequence;
                 }
@@ -5844,7 +6706,8 @@ public class SQLParserBase implements SQLParser {
         // same algorithm as readTableOrView
         String sequenceName = readIdentifierWithSchema(null);
         if (schemaName != null) {
-            return getSchema().getSequence(session, sequenceName);
+            return ddlParsing ? getSchema().getSequenceForDdl(session, sequenceName)
+                    : getSchema().getSequence(session, sequenceName);
         }
         Sequence sequence = findSequence(session.getCurrentSchemaName(), sequenceName);
         if (sequence != null) {
@@ -5854,7 +6717,7 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected StatementBase parseAlterTable() {
-        Table table = readTableOrView();
+        Table table = readDdlTableOrView();
         if (readIf("ADD")) {
             StatementBase command = parseAlterTableAddConstraintIf(table.getName(), table.getSchema());
             if (command != null) {
@@ -5885,6 +6748,15 @@ public class SQLParserBase implements SQLParser {
                 command.setNewColumnName(newName);
                 return command;
             }
+            if (readIf("CONSTRAINT")) {
+                String oldName = readIdentifierWithSchema(table.getSchema().getName());
+                checkSchema(table.getSchema());
+                read("TO");
+                String newConstraintName = readIdentifierWithSchema(table.getSchema().getName());
+                checkSchema(table.getSchema());
+                return new AlterTableRenameConstraint(session, table.getSchema(), table, oldName,
+                        newConstraintName);
+            }
             read("TO");
             String newName = readIdentifierWithSchema(table.getSchema().getName());
             checkSchema(table.getSchema());
@@ -5899,8 +6771,12 @@ public class SQLParserBase implements SQLParser {
                 String constraintName = readIdentifierWithSchema(table.getSchema().getName());
                 ifExists = readIfExists(ifExists);
                 checkSchema(table.getSchema());
+                if (!readIf("CASCADE")) {
+                    readIf("RESTRICT");
+                }
                 AlterTableDropConstraint command = new AlterTableDropConstraint(session, getSchema(),
                         ifExists);
+                command.setTable(table);
                 command.setConstraintName(constraintName);
                 return command;
             } else if (readIf("FOREIGN")) {
@@ -5910,6 +6786,7 @@ public class SQLParserBase implements SQLParser {
                 checkSchema(table.getSchema());
                 AlterTableDropConstraint command = new AlterTableDropConstraint(session, getSchema(),
                         false);
+                command.setTable(table);
                 command.setConstraintName(constraintName);
                 return command;
             } else if (readIf("INDEX")) {
@@ -5958,6 +6835,21 @@ public class SQLParserBase implements SQLParser {
             Column column = table.getColumn(columnName);
             return parseAlterTableAlterColumnType(table, columnName, column);
         } else if (readIf("ALTER")) {
+            if (isToken("CONSTRAINT")) {
+                read("CONSTRAINT");
+                String constraintName = readIdentifierWithSchema(table.getSchema().getName());
+                checkSchema(table.getSchema());
+                boolean enforced;
+                if (readIf("ENFORCED")) {
+                    enforced = true;
+                } else {
+                    read("NOT");
+                    read("ENFORCED");
+                    enforced = false;
+                }
+                return new AlterTableAlterConstraint(session, table.getSchema(), table,
+                        constraintName, enforced);
+            }
             readIf("COLUMN");
             String columnName = readColumnIdentifier();
             Column column = table.getColumn(columnName);
@@ -5978,6 +6870,15 @@ public class SQLParserBase implements SQLParser {
                     command.setOldColumn(column);
                     command.setType(SQLStatement.ALTER_TABLE_ALTER_COLUMN_DEFAULT);
                     command.setDefaultExpression(null);
+                    return command;
+                } else if (readIf("EXPRESSION")) {
+                    boolean ifExists = readIfExists(false);
+                    AlterTableAlterColumn command = new AlterTableAlterColumn(session,
+                            table.getSchema());
+                    command.setTable(table);
+                    command.setOldColumn(column);
+                    command.setType(SQLStatement.ALTER_TABLE_ALTER_COLUMN_DROP_EXPRESSION);
+                    command.setIfExists(ifExists);
                     return command;
                 }
                 read("NOT");
@@ -6010,6 +6911,12 @@ public class SQLParserBase implements SQLParser {
                     Expression defaultExpression = readExpression();
                     command.setType(SQLStatement.ALTER_TABLE_ALTER_COLUMN_DEFAULT);
                     command.setDefaultExpression(defaultExpression);
+                    return command;
+                } else if (readIf("EXPRESSION")) {
+                    read("AS");
+                    Expression computedExpression = readExpression();
+                    command.setType(SQLStatement.ALTER_TABLE_ALTER_COLUMN_SET_EXPRESSION);
+                    command.setComputedExpression(computedExpression);
                     return command;
                 }
             } else if (readIf("RESTART")) {
@@ -6044,6 +6951,147 @@ public class SQLParserBase implements SQLParser {
         return command;
     }
 
+    protected void parseAddColumnConstraint(Schema schema, AlterTableAlterColumn command,
+            String tableName, Column column) {
+        String constraintName = null;
+        boolean constraintNamePending = false;
+        boolean hasPrimaryKey = false;
+        if (column.isAutoIncrement() && column.isPrimaryKey()) {
+            column.setPrimaryKey(false);
+            IndexColumn[] cols = { new IndexColumn() };
+            cols[0].columnName = column.getName();
+            cols[0].column = column;
+            AlterTableAddConstraint pk = new AlterTableAddConstraint(session, schema, false);
+            pk.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_PRIMARY_KEY);
+            pk.setTableName(tableName);
+            pk.setIndexColumns(cols);
+            command.addConstraintCommand(pk);
+            hasPrimaryKey = true;
+        }
+        while (true) {
+            if (readIf("CONSTRAINT")) {
+                if (constraintNamePending) {
+                    throw getSyntaxError();
+                }
+                constraintName = readColumnIdentifier();
+                constraintNamePending = true;
+                continue;
+            }
+            if (readIf("NOT")) {
+                read("NULL");
+                column.setNullable(false);
+                if (constraintNamePending) {
+                    column.setNotNullConstraintName(constraintName);
+                    constraintName = null;
+                    constraintNamePending = false;
+                }
+                continue;
+            }
+            if (readIf("NULL")) {
+                column.setNullable(true);
+                constraintName = null;
+                constraintNamePending = false;
+                continue;
+            }
+            if (readIf("PRIMARY")) {
+                if (hasPrimaryKey) {
+                    throw getSyntaxError();
+                }
+                read("KEY");
+                boolean hash = readIf("HASH");
+                column.setNullable(false);
+                IndexColumn[] cols = { new IndexColumn() };
+                cols[0].columnName = column.getName();
+                cols[0].column = column;
+                AlterTableAddConstraint pk = new AlterTableAddConstraint(session, schema, false);
+                if (constraintNamePending) {
+                    pk.setConstraintName(constraintName);
+                }
+                pk.setPrimaryKeyHash(hash);
+                pk.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_PRIMARY_KEY);
+                pk.setTableName(tableName);
+                pk.setIndexColumns(cols);
+                command.addConstraintCommand(pk);
+                hasPrimaryKey = true;
+                if (readIf("AUTO_INCREMENT")) {
+                    if (column.isAutoIncrement() || column.isComputed()
+                            || column.getSequence() != null
+                            || column.getDefaultExpression() != null) {
+                        throw getSyntaxError();
+                    }
+                    parseAutoIncrement(column);
+                }
+                constraintName = null;
+                constraintNamePending = false;
+                continue;
+            }
+            if (readIf("UNIQUE")) {
+                boolean nullsNotDistinct = Boolean.TRUE.equals(parseNullsDistinctOption());
+                IndexColumn[] cols = { new IndexColumn() };
+                cols[0].columnName = column.getName();
+                cols[0].column = column;
+                AlterTableAddConstraint unique = new AlterTableAddConstraint(session, schema, false);
+                if (constraintNamePending) {
+                    unique.setConstraintName(constraintName);
+                }
+                unique.setNullsNotDistinct(nullsNotDistinct);
+                unique.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_UNIQUE);
+                unique.setIndexColumns(cols);
+                unique.setTableName(tableName);
+                command.addConstraintCommand(unique);
+                constraintName = null;
+                constraintNamePending = false;
+                continue;
+            }
+            if (readIf("REFERENCES")) {
+                IndexColumn[] cols = { new IndexColumn() };
+                cols[0].columnName = column.getName();
+                cols[0].column = column;
+                AlterTableAddConstraint ref = new AlterTableAddConstraint(session, schema, false);
+                if (constraintNamePending) {
+                    ref.setConstraintName(constraintName);
+                }
+                ref.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_REFERENTIAL);
+                ref.setIndexColumns(cols);
+                ref.setTableName(tableName);
+                parseReferences(ref, schema, tableName);
+                command.addConstraintCommand(ref);
+                constraintName = null;
+                constraintNamePending = false;
+                continue;
+            }
+            if (readIf("CHECK")) {
+                Expression expr = readExpression();
+                boolean enforced = parseCheckEnforced();
+                if (constraintNamePending) {
+                    AlterTableAddConstraint check = new AlterTableAddConstraint(session, schema,
+                            false);
+                    check.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_CHECK);
+                    check.setConstraintName(constraintName);
+                    check.setTableName(tableName);
+                    check.setCheckExpression(expr);
+                    check.setEnforced(enforced);
+                    command.addConstraintCommand(check);
+                } else {
+                    SingleColumnResolver resolver = new SingleColumnResolver(column);
+                    column.addCheckConstraint(session, expr, resolver, enforced);
+                }
+                constraintName = null;
+                constraintNamePending = false;
+                continue;
+            }
+            break;
+        }
+        if (constraintNamePending) {
+            // support "col type NOT NULL CONSTRAINT name"
+            if (!column.isNullable() && column.getNotNullConstraintName() == null) {
+                column.setNotNullConstraintName(constraintName);
+            } else {
+                throw getSyntaxError();
+            }
+        }
+    }
+
     protected AlterTableAlterColumn parseAlterTableAddColumn(Table table) {
         readIf("COLUMN");
         Schema schema = table.getSchema();
@@ -6056,6 +7104,7 @@ public class SQLParserBase implements SQLParser {
             do {
                 String columnName = readColumnIdentifier(table);
                 Column column = parseColumnForTable(columnName, true);
+                parseAddColumnConstraint(schema, command, table.getName(), column);
                 columnsToAdd.add(column);
             } while (readIf(","));
             read(")");
@@ -6064,6 +7113,7 @@ public class SQLParserBase implements SQLParser {
             command.setIfNotExists(ifNotExists);
             String columnName = readColumnIdentifier(table);
             Column column = parseColumnForTable(columnName, true);
+            parseAddColumnConstraint(schema, command, table.getName(), column);
             columnsToAdd.add(column);
             if (readIf("BEFORE")) {
                 command.setAddBefore(readColumnIdentifier(table));
@@ -6127,7 +7177,8 @@ public class SQLParserBase implements SQLParser {
             command.setIndexColumns(parseIndexColumnList());
             if (readIf("INDEX")) {
                 String indexName = readIdentifierWithSchema();
-                command.setIndex(getSchema().findIndex(session, indexName));
+                command.setIndexName(indexName);
+                command.setIndex(getSchema().findIndexForDdl(session, indexName));
             }
             return command;
         } else if (allowIndexDefinition && (isToken("INDEX") || isToken("KEY"))) {
@@ -6166,7 +7217,17 @@ public class SQLParserBase implements SQLParser {
             return command;
         }
         AlterTableAddConstraint command;
-        if (readIf("CHECK")) {
+        if (readIf("NOT")) {
+            read("NULL");
+            command = new AlterTableAddConstraint(session, schema, ifNotExists);
+            command.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_NOT_NULL);
+            if (readIf("(")) {
+                command.setNotNullColumnName(readColumnIdentifier());
+                read(")");
+            } else {
+                command.setNotNullColumnName(readColumnIdentifier());
+            }
+        } else if (readIf("CHECK")) {
             command = new AlterTableAddConstraint(session, schema, ifNotExists);
             command.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_CHECK);
             command.setCheckExpression(readExpression());
@@ -6175,14 +7236,23 @@ public class SQLParserBase implements SQLParser {
             readIf("INDEX");
             command = new AlterTableAddConstraint(session, schema, ifNotExists);
             command.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_UNIQUE);
+            Boolean nullsNotDistinct = parseNullsDistinctOption();
+            if (nullsNotDistinct != null) {
+                command.setNullsNotDistinct(nullsNotDistinct);
+            }
             if (!readIf("(")) {
                 constraintName = readUniqueIdentifier();
                 read("(");
             }
             command.setIndexColumns(parseIndexColumnList());
+            Boolean suffixNulls = parseNullsDistinctOption();
+            if (suffixNulls != null) {
+                command.setNullsNotDistinct(suffixNulls);
+            }
             if (readIf("INDEX")) {
                 String indexName = readIdentifierWithSchema();
-                command.setIndex(getSchema().findIndex(session, indexName));
+                command.setIndexName(indexName);
+                command.setIndex(schema.findIndexForDdl(session, indexName));
             }
             // MySQL compatibility
             if (readIf("USING")) {
@@ -6196,7 +7266,8 @@ public class SQLParserBase implements SQLParser {
             command.setIndexColumns(parseIndexColumnList());
             if (readIf("INDEX")) {
                 String indexName = readIdentifierWithSchema();
-                command.setIndex(schema.findIndex(session, indexName));
+                command.setIndexName(indexName);
+                command.setIndex(schema.findIndexForDdl(session, indexName));
             }
             read("REFERENCES");
             parseReferences(command, schema, tableName);
@@ -6206,11 +7277,21 @@ public class SQLParserBase implements SQLParser {
             }
             return null;
         }
-        if (readIf("NOCHECK")) {
-            command.setCheckExisting(false);
-        } else {
-            readIf("CHECK");
-            command.setCheckExisting(true);
+        while (true) {
+            if (readIf("NOCHECK")) {
+                command.setCheckExisting(false);
+            } else if (readIf("CHECK")) {
+                command.setCheckExisting(true);
+            } else if (readIf("ENFORCED")) {
+                command.setEnforced(true);
+                command.setCheckExisting(true);
+            } else if (readIf("NOT")) {
+                read("ENFORCED");
+                command.setEnforced(false);
+                command.setCheckExisting(false);
+            } else {
+                break;
+            }
         }
         command.setTableName(tableName);
         command.setConstraintName(constraintName);
@@ -6231,7 +7312,8 @@ public class SQLParserBase implements SQLParser {
         }
         if (readIf("INDEX")) {
             String indexName = readIdentifierWithSchema();
-            command.setRefIndex(getSchema().findIndex(session, indexName));
+            command.setRefIndexName(indexName);
+            command.setRefIndex(getSchema().findIndexForDdl(session, indexName));
         }
         while (readIf("ON")) {
             if (readIf("DELETE")) {
@@ -6241,16 +7323,64 @@ public class SQLParserBase implements SQLParser {
                 command.setUpdateAction(parseAction());
             }
         }
-        if (readIf("NOT")) {
-            read("DEFERRABLE");
+        if (isToken("NOT")) {
+            int start = lastParseIndex;
+            read();
+            boolean deferrable = isToken("DEFERRABLE");
+            parseIndex = start;
+            read();
+            if (deferrable) {
+                read("NOT");
+                read("DEFERRABLE");
+            }
         } else {
             readIf("DEFERRABLE");
+        }
+    }
+
+    protected boolean parseCheckEnforced() {
+        if (readIf("ENFORCED")) {
+            return true;
+        } else if (readIf("NOT")) {
+            read("ENFORCED");
+            return false;
+        }
+        return true;
+    }
+
+    protected void parseColumnCheck(Column column) {
+        if (readIf("CHECK")) {
+            Expression expr = readExpression();
+            boolean enforced = parseCheckEnforced();
+            SingleColumnResolver resolver = new SingleColumnResolver(column);
+            column.addCheckConstraint(session, expr, resolver, enforced);
+        }
+    }
+
+    protected void parseColumnCheck(Schema schema, CreateTable command, String tableName,
+            String constraintName, Column column) {
+        if (readIf("CHECK")) {
+            Expression expr = readExpression();
+            boolean enforced = parseCheckEnforced();
+            if (constraintName != null) {
+                AlterTableAddConstraint check = new AlterTableAddConstraint(session, schema, false);
+                check.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_CHECK);
+                check.setConstraintName(constraintName);
+                check.setTableName(tableName);
+                check.setCheckExpression(expr);
+                check.setEnforced(enforced);
+                command.addConstraintCommand(check);
+            } else {
+                SingleColumnResolver resolver = new SingleColumnResolver(column);
+                column.addCheckConstraint(session, expr, resolver, enforced);
+            }
         }
     }
 
     protected Column parseColumn(Schema schema, CreateTable command, String tableName) {
         String columnName = readColumnIdentifier();
         Column column = parseColumnForTable(columnName, true);
+        boolean hasPrimaryKey = false;
         if (column.isAutoIncrement() && column.isPrimaryKey()) {
             column.setPrimaryKey(false);
             IndexColumn[] cols = { new IndexColumn() };
@@ -6261,60 +7391,121 @@ public class SQLParserBase implements SQLParser {
             pk.setTableName(tableName);
             pk.setIndexColumns(cols);
             command.addConstraintCommand(pk);
+            hasPrimaryKey = true;
         }
         command.addColumn(column);
         String constraintName = null;
-        if (readIf("CONSTRAINT")) {
-            constraintName = readColumnIdentifier();
-        }
-        if (readIf("PRIMARY")) {
-            read("KEY");
-            boolean hash = readIf("HASH");
-            IndexColumn[] cols = { new IndexColumn() };
-            cols[0].columnName = column.getName();
-            cols[0].column = column;
-            AlterTableAddConstraint pk = new AlterTableAddConstraint(session, schema, false);
-            pk.setPrimaryKeyHash(hash);
-            pk.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_PRIMARY_KEY);
-            pk.setTableName(tableName);
-            pk.setIndexColumns(cols);
-            command.addConstraintCommand(pk);
-            if (readIf("AUTO_INCREMENT")) {
-                parseAutoIncrement(column);
+        boolean constraintNamePending = false;
+        while (true) {
+            if (readIf("CONSTRAINT")) {
+                if (constraintNamePending) {
+                    throw getSyntaxError();
+                }
+                constraintName = readColumnIdentifier();
+                constraintNamePending = true;
+                continue;
             }
-        } else if (readIf("UNIQUE")) {
-            AlterTableAddConstraint unique = new AlterTableAddConstraint(session, schema, false);
-            unique.setConstraintName(constraintName);
-            unique.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_UNIQUE);
-            IndexColumn[] cols = { new IndexColumn() };
-            cols[0].columnName = columnName;
-            cols[0].column = column;
-            unique.setIndexColumns(cols);
-            unique.setTableName(tableName);
-            command.addConstraintCommand(unique);
+            boolean consumed = false;
+            if (readIf("PRIMARY")) {
+                if (hasPrimaryKey) {
+                    throw getSyntaxError();
+                }
+                read("KEY");
+                boolean hash = readIf("HASH");
+                IndexColumn[] cols = { new IndexColumn() };
+                cols[0].columnName = column.getName();
+                cols[0].column = column;
+                AlterTableAddConstraint pk = new AlterTableAddConstraint(session, schema, false);
+                if (constraintNamePending) {
+                    pk.setConstraintName(constraintName);
+                }
+                pk.setPrimaryKeyHash(hash);
+                pk.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_PRIMARY_KEY);
+                pk.setTableName(tableName);
+                pk.setIndexColumns(cols);
+                command.addConstraintCommand(pk);
+                hasPrimaryKey = true;
+                if (readIf("AUTO_INCREMENT")) {
+                    if (column.isAutoIncrement() || column.isComputed()
+                            || column.getSequence() != null
+                            || column.getDefaultExpression() != null) {
+                        throw getSyntaxError();
+                    }
+                    parseAutoIncrement(column);
+                }
+                consumed = true;
+            } else if (readIf("UNIQUE")) {
+                boolean nullsNotDistinct = Boolean.TRUE
+                        .equals(parseNullsDistinctOption());
+                AlterTableAddConstraint unique = new AlterTableAddConstraint(session, schema, false);
+                if (constraintNamePending) {
+                    unique.setConstraintName(constraintName);
+                }
+                unique.setNullsNotDistinct(nullsNotDistinct);
+                unique.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_UNIQUE);
+                IndexColumn[] cols = { new IndexColumn() };
+                cols[0].columnName = columnName;
+                cols[0].column = column;
+                unique.setIndexColumns(cols);
+                unique.setTableName(tableName);
+                command.addConstraintCommand(unique);
+                consumed = true;
+            } else if (readIf("NOT")) {
+                read("NULL");
+                column.setNullable(false);
+                if (constraintNamePending) {
+                    column.setNotNullConstraintName(constraintName);
+                }
+                consumed = true;
+            } else if (readIf("NULL")) {
+                column.setNullable(true);
+                consumed = true;
+            } else if (readIf("CHECK")) {
+                Expression expr = readExpression();
+                boolean enforced = parseCheckEnforced();
+                if (constraintNamePending) {
+                    AlterTableAddConstraint check = new AlterTableAddConstraint(session, schema,
+                            false);
+                    check.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_CHECK);
+                    check.setConstraintName(constraintName);
+                    check.setTableName(tableName);
+                    check.setCheckExpression(expr);
+                    check.setEnforced(enforced);
+                    command.addConstraintCommand(check);
+                } else {
+                    SingleColumnResolver resolver = new SingleColumnResolver(column);
+                    column.addCheckConstraint(session, expr, resolver, enforced);
+                }
+                consumed = true;
+            } else if (readIf("REFERENCES")) {
+                AlterTableAddConstraint ref = new AlterTableAddConstraint(session, schema, false);
+                if (constraintNamePending) {
+                    ref.setConstraintName(constraintName);
+                }
+                ref.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_REFERENTIAL);
+                IndexColumn[] cols = { new IndexColumn() };
+                cols[0].columnName = columnName;
+                cols[0].column = column;
+                ref.setIndexColumns(cols);
+                ref.setTableName(tableName);
+                parseReferences(ref, schema, tableName);
+                command.addConstraintCommand(ref);
+                consumed = true;
+            }
+            if (consumed) {
+                constraintName = null;
+                constraintNamePending = false;
+                continue;
+            }
+            break;
         }
-        if (readIf("NOT")) {
-            read("NULL");
-            column.setNullable(false);
-        } else {
-            readIf("NULL");
-        }
-        if (readIf("CHECK")) {
-            Expression expr = readExpression();
-            SingleColumnResolver resolver = new SingleColumnResolver(column);
-            column.addCheckConstraint(session, expr, resolver);
-        }
-        if (readIf("REFERENCES")) {
-            AlterTableAddConstraint ref = new AlterTableAddConstraint(session, schema, false);
-            ref.setConstraintName(constraintName);
-            ref.setType(SQLStatement.ALTER_TABLE_ADD_CONSTRAINT_REFERENTIAL);
-            IndexColumn[] cols = { new IndexColumn() };
-            cols[0].columnName = columnName;
-            cols[0].column = column;
-            ref.setIndexColumns(cols);
-            ref.setTableName(tableName);
-            parseReferences(ref, schema, tableName);
-            command.addConstraintCommand(ref);
+        if (constraintNamePending) {
+            // support "col type NOT NULL CONSTRAINT name"
+            if (!column.isNullable() && column.getNotNullConstraintName() == null) {
+                column.setNotNullConstraintName(constraintName);
+            } else {
+                throw getSyntaxError();
+            }
         }
         return column;
     }

@@ -31,6 +31,7 @@ import com.lealone.sql.expression.condition.ConditionExists;
 import com.lealone.sql.expression.condition.ConditionIn;
 import com.lealone.sql.expression.condition.ConditionInConstantSet;
 import com.lealone.sql.expression.condition.ConditionInSelect;
+import com.lealone.sql.expression.condition.ConditionIsJson;
 import com.lealone.sql.expression.condition.ConditionNot;
 import com.lealone.sql.expression.function.Function;
 import com.lealone.sql.expression.function.JavaFunction;
@@ -163,6 +164,11 @@ public abstract class BooleanExpressionVisitor extends ExpressionVisitorBase<Boo
     }
 
     @Override
+    public Boolean visitConditionIsJson(ConditionIsJson e) {
+        return e.getExpression().accept(this);
+    }
+
+    @Override
     public Boolean visitConditionNot(ConditionNot e) {
         return e.getCondition().accept(this);
     }
@@ -170,6 +176,15 @@ public abstract class BooleanExpressionVisitor extends ExpressionVisitorBase<Boo
     @Override
     public Boolean visitWindowFunction(WindowFunction e) {
         if (e.getOn() != null && !e.getOn().accept(this)) {
+            return false;
+        }
+        if (e.getOffset() != null && !e.getOffset().accept(this)) {
+            return false;
+        }
+        if (e.getDefaultValue() != null && !e.getDefaultValue().accept(this)) {
+            return false;
+        }
+        if (e.getNth() != null && !e.getNth().accept(this)) {
             return false;
         }
         if (e.getPartitionBy() != null) {

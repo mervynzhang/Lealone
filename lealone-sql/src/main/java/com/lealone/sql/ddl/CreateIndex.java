@@ -10,6 +10,7 @@ import com.lealone.db.Constants;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.auth.Right;
+import com.lealone.db.index.Index;
 import com.lealone.db.index.IndexColumn;
 import com.lealone.db.index.IndexType;
 import com.lealone.db.lock.DbObjectLock;
@@ -32,6 +33,7 @@ public class CreateIndex extends SchemaStatement {
     private IndexColumn[] indexColumns;
     private boolean ifNotExists;
     private boolean primaryKey, unique, hash;
+    private boolean nullsNotDistinct;
     private String comment;
 
     public CreateIndex(ServerSession session, Schema schema) {
@@ -71,49 +73,98 @@ public class CreateIndex extends SchemaStatement {
         this.hash = b;
     }
 
+    public void setNullsNotDistinct(boolean b) {
+        this.nullsNotDistinct = b;
+    }
+
     public void setComment(String comment) {
         this.comment = comment;
     }
 
     @Override
     public int update() {
-        DbObjectLock lock = schema.tryExclusiveLock(DbObjectType.INDEX, session);
-        if (lock == null)
+        boolean[] schemaLockNew = new boolean[1];
+        DbObjectLock lock = trySchemaLock(schema, DbObjectType.INDEX, session, schemaLockNew);
+        if (lock == null) {
             return -1;
+        }
+        return update(lock, true, schemaLockNew);
+    }
 
-        Table table = schema.getTableOrView(session, tableName);
-        if (schema.findIndex(session, indexName) != null) {
-            if (ifNotExists) {
-                return 0;
+    /**
+     * Execute with an already acquired schema INDEX lock (used by CREATE TABLE
+     * inline constraints after it acquired all schema locks in fixed order).
+     */
+    int update(DbObjectLock lock) {
+        return update(lock, false, null);
+    }
+
+    private int update(DbObjectLock lock, boolean ownSchemaLock, boolean[] schemaLockNew) {
+        Table table = schema.getTableOrViewForDdl(session, tableName);
+        if (indexName != null) {
+            Index existing = schema.findIndexForDdl(session, indexName);
+            if (existing != null) {
+                if (ifNotExists) {
+                    return 0;
+                }
+                throw DbException.get(ErrorCode.INDEX_ALREADY_EXISTS_1, indexName);
             }
-            throw DbException.get(ErrorCode.INDEX_ALREADY_EXISTS_1, indexName);
         }
-        if (!table.tryExclusiveLock(session))
+        boolean[] tableLockNew = new boolean[1];
+        if (!table.tryExclusiveLock(session, tableLockNew)) {
+            if (ownSchemaLock) {
+                releaseSchemaLock(lock, schemaLockNew != null && schemaLockNew[0], session);
+            }
             return -1;
-        session.getUser().checkRight(table, Right.ALL);
-        int id = getObjectId();
-        if (indexName == null) {
-            if (primaryKey) {
-                indexName = table.getSchema().getUniqueIndexName(session, table,
-                        Constants.PREFIX_PRIMARY_KEY);
-            } else {
-                indexName = table.getSchema().getUniqueIndexName(session, table, Constants.PREFIX_INDEX);
-            }
         }
+        session.getUser().checkRight(table, Right.ALL);
+        if (nullsNotDistinct && !unique) {
+            throw DbException.getUnsupportedException("NULLS NOT DISTINCT requires UNIQUE");
+        }
+        if (primaryKey && table.findPrimaryKey() != null) {
+            throw DbException.get(ErrorCode.SECOND_PRIMARY_KEY);
+        }
+        IndexColumn.mapColumns(indexColumns, table);
         IndexType indexType;
         if (primaryKey) {
-            if (table.findPrimaryKey() != null) {
-                throw DbException.get(ErrorCode.SECOND_PRIMARY_KEY);
-            }
             indexType = IndexType.createPrimaryKey(hash);
         } else if (unique) {
-            indexType = IndexType.createUnique(hash);
+            indexType = IndexType.createUnique(hash, nullsNotDistinct);
         } else {
             indexType = IndexType.createNonUnique(hash);
         }
-        IndexColumn.mapColumns(indexColumns, table);
         boolean create = !session.getDatabase().isStarting();
-        table.addIndex(session, indexName, id, indexColumns, indexType, create, comment, lock);
+        if (create && (unique || primaryKey)) {
+            Table.checkUniqueData(session, table, indexColumns,
+                    unique && nullsNotDistinct,
+                    indexName != null ? indexName : (primaryKey ? Constants.PREFIX_PRIMARY_KEY
+                            : Constants.PREFIX_INDEX));
+        }
+        String targetIndexName = indexName;
+        boolean generatedName = targetIndexName == null;
+        if (generatedName) {
+            if (primaryKey) {
+                targetIndexName = table.getSchema().getUniqueIndexName(session, table,
+                        Constants.PREFIX_PRIMARY_KEY);
+            } else {
+                targetIndexName = table.getSchema().getUniqueIndexName(session, table,
+                        Constants.PREFIX_INDEX);
+            }
+        }
+        int id = getObjectId();
+        Index createdIndex;
+        try {
+            createdIndex = table.addIndex(session, targetIndexName, id, indexColumns, indexType,
+                    create, comment, lock);
+        } finally {
+            if (generatedName) {
+                schema.freeUniqueName(targetIndexName);
+            }
+        }
+        table.addDdlAction(session, lock, () -> {
+            table.discardIndexOnRollback(session, createdIndex);
+            table.setModified();
+        }, null);
         return 0;
     }
 }

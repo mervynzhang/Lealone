@@ -40,6 +40,12 @@ public class SequenceValue extends Expression {
             if (newSequence == null)
                 throw DbException.get(ErrorCode.SEQUENCE_NOT_FOUND_1, sequence.getName());
             sequence = newSequence;
+        } else {
+            // ALTER SEQUENCE未提交时旧对象id仍有效，但语句里缓存的旧引用必须切到
+            // 当前事务看到的live序列，不能继续修改旧版本或释放别人的DDL锁。
+            Sequence live = sequence.resolveLiveSequence(session);
+            if (live != sequence)
+                sequence = live;
         }
         long value = sequence.getNext(session);
         session.setLastIdentity(value);

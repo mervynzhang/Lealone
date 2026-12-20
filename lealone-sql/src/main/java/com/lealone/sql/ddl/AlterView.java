@@ -6,8 +6,10 @@
 package com.lealone.sql.ddl;
 
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.Database;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.auth.Right;
+import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.schema.Schema;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.TableView;
@@ -40,8 +42,13 @@ public class AlterView extends SchemaStatement {
     @Override
     public int update() {
         session.getUser().checkRight(view, Right.ALL);
-        if (schema.tryExclusiveLock(DbObjectType.TABLE_OR_VIEW, session) == null)
+        DbObjectLock lock = schema.tryExclusiveLock(DbObjectType.TABLE_OR_VIEW, session);
+        if (lock == null)
             return -1;
+        Database db = session.getDatabase();
+        db.checkObjectLiveForDdl(session, view);
+        final TableView.InPlaceState inPlaceState = view.captureInPlaceState();
+        db.trackInPlaceObjectUpdate(session, view, lock, () -> inPlaceState.restore(), null);
 
         DbException e = view.recompile(session, false);
         if (e != null) {

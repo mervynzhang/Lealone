@@ -86,12 +86,19 @@ public abstract class UpDel extends ManipulationStatement {
         }
     }
 
+    @Override
+    protected void collectLayoutExpressionDependencies(java.util.Set<com.lealone.db.DbObject> deps) {
+        visitLayoutExpression(deps, condition);
+    }
+
     protected static abstract class YieldableUpDel extends YieldableLoopUpdateBase {
 
         protected final Table table;
         private final int limitRows; // 如果是0，表示不删除任何记录；如果小于0，表示没有限制
         private final ExpressionEvaluator conditionEvaluator;
         private final TableIterator tableIterator;
+        private boolean rowInProgress;
+        private boolean rowRetry;
 
         public YieldableUpDel(UpDel statement, AsyncResultHandler<Integer> asyncHandler) {
             super(statement, asyncHandler);
@@ -120,6 +127,10 @@ public abstract class UpDel extends ManipulationStatement {
                 conditionEvaluator = new AlwaysTrueEvaluator();
             else
                 conditionEvaluator = new ExpressionInterpreter(session, statement.condition);
+            // Acquire leases only after construction can no longer throw, so a
+            // failed statement constructor never leaks a layout lease.
+            pinTableLayout(table);
+            pinStatementLayoutTables();
         }
 
         protected abstract int getRightMask();
@@ -140,15 +151,18 @@ public abstract class UpDel extends ManipulationStatement {
             table.fire(session, getTriggerType(), false);
         }
 
-        @Override
-        public void reset() {
-            loopEnd = false;
-            resetInternal();
+        protected void beginRowOperation() {
+            rowInProgress = true;
+            rowRetry = false;
         }
 
-        private void resetInternal() {
-            statement.setCurrentRowNumber(0);
-            tableIterator.reset();
+        protected void onRowOperationRetry() {
+            rowRetry = true;
+            rowInProgress = true;
+        }
+
+        protected void onRowOperationComplete() {
+            rowInProgress = false;
         }
 
         @Override
@@ -167,7 +181,12 @@ public abstract class UpDel extends ManipulationStatement {
                 }
             } catch (RuntimeException e) {
                 if (DbObjectLock.LOCKED_EXCEPTION == e) {
-                    tableIterator.onLockedException();
+                    if (!isPendingOperationRetry()) {
+                        rowInProgress = false;
+                        rowRetry = false;
+                        tableIterator.onLockedException();
+                    }
+                    // wait/retry 的 callback 已经记录了当前行，下一次重试会从这里继续
                 } else {
                     throw e;
                 }
@@ -175,27 +194,48 @@ public abstract class UpDel extends ManipulationStatement {
         }
 
         private void executeLoopUpdate0() {
-            while (tableIterator.next() && pendingException == null) {
+            while (pendingException == null) {
+                if (rowRetry) {
+                    // 保留当前行：让 TableIterator 重新返回同一行，不能 reset 整个游标重扫整表
+                    rowRetry = false;
+                    rowInProgress = false;
+                    tableIterator.onLockedException();
+                }
+                if (rowInProgress) {
+                    // 异步更新尚未回调，等调度器恢复后再继续
+                    return;
+                }
+                if (limitRows > 0 && updateCount >= limitRows) {
+                    onLoopEnd();
+                    return;
+                }
+                if (!tableIterator.next()) {
+                    onLoopEnd();
+                    return;
+                }
                 // 不能直接return，执行完一次后再return，否则执行next()得到的记录被跳过了，会产生严重的问题
                 boolean yield = yieldIfNeeded(++loopCount);
                 if (conditionEvaluator.getBooleanValue()) {
                     int ret = tableIterator.tryLockRow();
                     if (ret < 0) {
+                        if (yield)
+                            return;
                         continue;
                     } else if (ret == 0) { // 被其他事务锁住了
                         return;
                     }
                     Row row = tableIterator.getRow();
-                    if (upDel(row)) {
-                        if (limitRows > 0 && updateCount >= limitRows) {
-                            break;
+                    upDel(row);
+                    if (rowInProgress) {
+                        if (hasPendingOperation()) {
+                            suspendForPendingOperation();
                         }
+                        return;
                     }
                 }
                 if (yield)
                     return;
             }
-            onLoopEnd();
         }
     }
 }

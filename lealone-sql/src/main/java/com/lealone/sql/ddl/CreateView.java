@@ -6,6 +6,7 @@
 package com.lealone.sql.ddl;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 
 import com.lealone.common.exceptions.DbException;
 import com.lealone.db.Constants;
@@ -89,7 +90,7 @@ public class CreateView extends SchemaStatement {
 
         Database db = session.getDatabase();
         TableView view = null;
-        Table old = getSchema().findTableOrView(session, viewName);
+        Table old = getSchema().findTableOrViewForDdl(session, viewName);
         if (old != null) {
             if (ifNotExists) {
                 return 0;
@@ -98,6 +99,7 @@ public class CreateView extends SchemaStatement {
                 throw DbException.get(ErrorCode.VIEW_ALREADY_EXISTS_1, viewName);
             }
             view = (TableView) old;
+            db.checkObjectLiveForDdl(session, view);
         }
         int id = getObjectId();
         String querySQL;
@@ -110,10 +112,25 @@ public class CreateView extends SchemaStatement {
             }
             querySQL = select.getPlanSQL();
         }
+        if (view != null) {
+            // CREATE OR REPLACE VIEW原地替换会修改querySQL/columns/tables/viewQuery/index
+            // 以及依赖视图的重编译结果；事务/语句回滚时必须完整恢复旧内存状态。
+            final ArrayList<TableView.InPlaceState> snapshots = new ArrayList<>();
+            IdentityHashMap<TableView, Boolean> seen = new IdentityHashMap<>();
+            seen.put(view, Boolean.TRUE);
+            snapshots.add(view.captureInPlaceState());
+            collectDependentSnapshots(view, seen, snapshots);
+            db.trackInPlaceObjectUpdate(session, view, lock, () -> {
+                for (int i = snapshots.size() - 1; i >= 0; i--) {
+                    snapshots.get(i).restore();
+                }
+            }, null);
+        }
         ServerSession sysSession = db.getSystemSession();
         try {
             if (view == null) {
-                Schema schema = session.getDatabase().getSchema(session, session.getCurrentSchemaName());
+                Schema schema = session.getDatabase().getSchemaForDdl(session,
+                        session.getCurrentSchemaName());
                 sysSession.setCurrentSchema(schema);
                 view = new TableView(getSchema(), id, viewName, querySQL, null, columnNames, sysSession,
                         false);
@@ -121,7 +138,7 @@ public class CreateView extends SchemaStatement {
                 view.replace(querySQL, columnNames, sysSession, false, force);
             }
         } finally {
-            sysSession.setCurrentSchema(db.getSchema(session, Constants.SCHEMA_MAIN));
+            sysSession.setCurrentSchema(db.getSchemaForDdl(session, Constants.SCHEMA_MAIN));
         }
         if (comment != null) {
             view.setComment(comment);
@@ -132,5 +149,22 @@ public class CreateView extends SchemaStatement {
             db.updateMeta(session, view);
         }
         return 0;
+    }
+
+    private void collectDependentSnapshots(TableView view,
+            IdentityHashMap<TableView, Boolean> seen,
+            ArrayList<TableView.InPlaceState> snapshots) {
+        ArrayList<TableView> views = view.getViews();
+        if (views == null || views.isEmpty()) {
+            return;
+        }
+        ArrayList<TableView> copy = new ArrayList<>(views);
+        for (TableView v : copy) {
+            if (v == null || seen.put(v, Boolean.TRUE) != null) {
+                continue;
+            }
+            snapshots.add(v.captureInPlaceState());
+            collectDependentSnapshots(v, seen, snapshots);
+        }
     }
 }

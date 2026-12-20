@@ -105,6 +105,11 @@ public abstract class Aggregate extends Expression {
      */
     public static final int HISTOGRAM = 16;
 
+    /**
+     * The aggregate type for ANY_VALUE(expression).
+     */
+    public static final int ANY_VALUE = 17;
+
     private static final HashMap<String, Integer> AGGREGATES = new HashMap<>();
 
     static {
@@ -135,6 +140,8 @@ public abstract class Aggregate extends Expression {
         addAggregate("HISTOGRAM", HISTOGRAM);
         addAggregate("BIT_OR", BIT_OR);
         addAggregate("BIT_AND", BIT_AND);
+        // PostgreSQL compatibility
+        addAggregate("ANY_VALUE", ANY_VALUE);
     }
 
     private static void addAggregate(String name, int type) {
@@ -164,6 +171,8 @@ public abstract class Aggregate extends Expression {
             return new AHistogram(type, on, select, distinct);
         case Aggregate.SELECTIVITY:
             return new ASelectivity(type, on, select, distinct);
+        case Aggregate.ANY_VALUE:
+            return new AAnyValue(type, on, select, distinct);
         default:
             return new ADefault(type, on, select, distinct);
         }

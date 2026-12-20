@@ -86,7 +86,7 @@ public class CreateFunctionAlias extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findFunction(session, aliasName) != null) {
+        if (schema.findFunctionForDdl(session, aliasName) != null) {
             if (!ifNotExists) {
                 throw DbException.get(ErrorCode.FUNCTION_ALIAS_ALREADY_EXISTS_1, aliasName);
             }

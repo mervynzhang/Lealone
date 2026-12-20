@@ -17,6 +17,7 @@ import com.lealone.db.value.ValueNull;
 import com.lealone.sql.executor.YieldableBase;
 import com.lealone.sql.expression.Expression;
 import com.lealone.sql.expression.ValueExpression;
+import com.lealone.sql.optimizer.TableFilter;
 
 class YieldableSelectUnion extends YieldableQueryBase {
 
@@ -34,12 +35,29 @@ class YieldableSelectUnion extends YieldableQueryBase {
     private LocalResult temp;
     private int rowNumber;
     private boolean done;
+    private boolean completed;
 
     public YieldableSelectUnion(SelectUnion selectUnion, int maxRows, boolean scrollable,
             AsyncResultHandler<Result> asyncHandler, ResultTarget target) {
         super(selectUnion, maxRows, scrollable, asyncHandler);
         this.selectUnion = selectUnion;
         this.target = target;
+        for (TableFilter filter : selectUnion.getFilters()) {
+            if (filter != null) {
+                pinTableLayout(filter.getTable());
+            }
+        }
+        pinStatementLayoutTables();
+    }
+
+    @Override
+    protected int getReplacementMaxRows() {
+        return maxRows;
+    }
+
+    @Override
+    protected boolean isReplacementScrollable() {
+        return scrollable;
     }
 
     @Override
@@ -69,8 +87,8 @@ class YieldableSelectUnion extends YieldableQueryBase {
                 if (selectUnion.sort == null && !selectUnion.distinct && maxRows == 0
                         && selectUnion.offsetExpr == null && limitExpr == null) {
                     insertFromSelect = true;
-                    leftYieldableQuery = selectUnion.left.createYieldableQuery(0, false, null, target);
-                    rightYieldableQuery = selectUnion.right.createYieldableQuery(0, false, null, target);
+                    leftYieldableQuery = createChildYieldableQuery(selectUnion.left, target);
+                    rightYieldableQuery = createChildYieldableQuery(selectUnion.right, target);
                     return;
                 }
             }
@@ -103,12 +121,92 @@ class YieldableSelectUnion extends YieldableQueryBase {
         default:
             DbException.throwInternalError("type=" + selectUnion.unionType);
         }
-        leftYieldableQuery = selectUnion.left.createYieldableQuery(0, false, null, null);
-        rightYieldableQuery = selectUnion.right.createYieldableQuery(0, false, null, null);
+        leftYieldableQuery = createChildYieldableQuery(selectUnion.left, null);
+        rightYieldableQuery = createChildYieldableQuery(selectUnion.right, null);
+    }
+
+    // UNION 的子查询结果由 UNION 消费/释放，本次执行不能读写子 Select 的 resultCache，
+    // 否则会长期持有完整 LocalResult，也不能永久禁用共享 Select 的缓存。
+    private static YieldableBase<Result> createChildYieldableQuery(Query query, ResultTarget target) {
+        if (query instanceof Select) {
+            return ((Select) query).createYieldableQuery(0, false, null, target, false);
+        }
+        return query.createYieldableQuery(0, false, null, target);
     }
 
     @Override
     protected void stopInternal() {
+        Throwable error = null;
+        try {
+            stopChildYieldable(leftYieldableQuery);
+        } catch (Throwable t) {
+            error = t;
+        }
+        leftYieldableQuery = null;
+        try {
+            stopChildYieldable(rightYieldableQuery);
+        } catch (Throwable t) {
+            if (error == null) {
+                error = t;
+            } else {
+                error.addSuppressed(t);
+            }
+        }
+        rightYieldableQuery = null;
+
+        if (leftRows != null) {
+            closeResult(leftRows);
+            leftRows = null;
+        }
+        if (rightRows != null) {
+            closeResult(rightRows);
+            rightRows = null;
+        }
+        if (temp != null) {
+            closeResult(temp);
+            temp = null;
+        }
+        // target==null 且正常完成时 result 已经通过 setResult 交给上层，不能关闭；
+        // 中止/异常或 target!=null 的中间结果必须释放。
+        if (result != null && (target != null || !completed || pendingException != null)) {
+            closeResult(result);
+            result = null;
+        }
+        if (error != null) {
+            if (error instanceof RuntimeException) {
+                throw (RuntimeException) error;
+            }
+            if (error instanceof Error) {
+                throw (Error) error;
+            }
+            throw DbException.convert(error);
+        }
+    }
+
+    private void stopChildYieldable(YieldableBase<Result> child) {
+        if (child == null) {
+            return;
+        }
+        try {
+            if (!child.isStopped()) {
+                if (child instanceof YieldableSelect) {
+                    ((YieldableSelect) child).abort();
+                } else {
+                    child.stop();
+                }
+            }
+        } finally {
+            child.releaseCurrentCommand();
+        }
+    }
+
+    private static void closeResult(Result r) {
+        if (r != null) {
+            try {
+                r.close();
+            } catch (Throwable ignore) {
+            }
+        }
     }
 
     @Override
@@ -126,6 +224,11 @@ class YieldableSelectUnion extends YieldableQueryBase {
                     rightYieldableQuery = null;
                 }
             }
+            if (leftYieldableQuery == null && rightYieldableQuery == null) {
+                completed = true;
+                session.setStatus(SessionStatus.STATEMENT_COMPLETED);
+            }
+            return;
         }
 
         switch (selectUnion.unionType) {
@@ -164,6 +267,7 @@ class YieldableSelectUnion extends YieldableQueryBase {
                         return;
                     }
                 }
+                closeResult(rightRows);
                 rightRows = null;
             }
             break;
@@ -179,6 +283,7 @@ class YieldableSelectUnion extends YieldableQueryBase {
                         return;
                     }
                 }
+                closeResult(leftRows);
                 leftRows = null;
             }
 
@@ -195,7 +300,10 @@ class YieldableSelectUnion extends YieldableQueryBase {
                         return;
                     }
                 }
+                closeResult(rightRows);
                 rightRows = null;
+                closeResult(temp);
+                temp = null;
             }
             break;
         }
@@ -217,6 +325,7 @@ class YieldableSelectUnion extends YieldableQueryBase {
             done = true;
         }
         if (target == null) {
+            completed = true;
             setResult(result, result.getRowCount());
         } else {
             while (result.next()) {
@@ -226,6 +335,8 @@ class YieldableSelectUnion extends YieldableQueryBase {
                 }
             }
             result.close();
+            result = null;
+            completed = true;
         }
         session.setStatus(SessionStatus.STATEMENT_COMPLETED);
     }
@@ -263,6 +374,7 @@ class YieldableSelectUnion extends YieldableQueryBase {
                 return true;
             }
         }
+        closeResult(leftRows);
         leftRows = null;
         return false;
     }
@@ -274,6 +386,7 @@ class YieldableSelectUnion extends YieldableQueryBase {
                 return true;
             }
         }
+        closeResult(rightRows);
         rightRows = null;
         return false;
     }

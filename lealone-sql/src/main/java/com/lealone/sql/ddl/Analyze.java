@@ -39,7 +39,7 @@ public class Analyze extends DefinitionStatement {
     public int update() {
         session.getUser().checkAdmin();
         Database db = session.getDatabase();
-        for (Table table : db.getAllTablesAndViews(false)) {
+        for (Table table : db.getAllTablesAndViewsForDdl(session, false)) {
             table.analyze(session, sample);
         }
         return 0;

@@ -5,14 +5,11 @@
  */
 package com.lealone.sql.ddl;
 
-import java.util.ArrayList;
-
 import com.lealone.common.exceptions.DbException;
 import com.lealone.db.Database;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.schema.Schema;
-import com.lealone.db.schema.SchemaObject;
 import com.lealone.db.session.ServerSession;
 import com.lealone.sql.SQLStatement;
 
@@ -52,18 +49,17 @@ public class AlterSchemaRename extends DefinitionStatement {
         DbObjectLock lock = db.tryExclusiveSchemaLock(session);
         if (lock == null)
             return -1;
+        if (!oldSchema.tryExclusiveLockForAll(session))
+            return -1;
 
         if (!oldSchema.canDrop()) {
             throw DbException.get(ErrorCode.SCHEMA_CAN_NOT_BE_DROPPED_1, oldSchema.getName());
         }
-        if (db.findSchema(session, newSchemaName) != null || newSchemaName.equals(oldSchema.getName())) {
+        if (db.findSchemaForDdl(session, newSchemaName) != null
+                || newSchemaName.equals(oldSchema.getName())) {
             throw DbException.get(ErrorCode.SCHEMA_ALREADY_EXISTS_1, newSchemaName);
         }
         db.renameDatabaseObject(session, oldSchema, newSchemaName, lock);
-        ArrayList<SchemaObject> all = db.getAllSchemaObjects();
-        for (SchemaObject schemaObject : all) {
-            db.updateMeta(session, schemaObject);
-        }
         return 0;
     }
 }

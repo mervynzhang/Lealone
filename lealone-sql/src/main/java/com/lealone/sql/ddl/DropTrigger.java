@@ -51,7 +51,10 @@ public class DropTrigger extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        TriggerObject trigger = schema.findTrigger(session, triggerName);
+        TriggerObject trigger = session.findLocalTempTrigger(triggerName);
+        if (trigger == null) {
+            trigger = schema.findTriggerForDdl(session, triggerName);
+        }
         if (trigger == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.TRIGGER_NOT_FOUND_1, triggerName);

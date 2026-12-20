@@ -194,41 +194,41 @@ public class GenScript extends ScriptBase {
             if (out != null) {
                 add("", true);
             }
-            for (User user : db.getAllUsers()) {
+            for (User user : db.getAllUsers(session)) {
                 add(user.getCreateSQL(passwords), false);
             }
-            for (Role role : db.getAllRoles()) {
+            for (Role role : db.getAllRoles(session)) {
                 add(role.getCreateSQL(true), false);
             }
-            for (Schema schema : db.getAllSchemas()) {
-                if (excludeSchema(schema)) {
+            for (Schema schema : db.getAllSchemas(session)) {
+                if (excludeSchema(session, schema)) {
                     continue;
                 }
                 add(schema.getCreateSQL(), false);
             }
-            for (SchemaObject obj : db.getAllSchemaObjects(DbObjectType.AGGREGATE)) {
-                if (excludeSchema(obj.getSchema())) {
+            for (SchemaObject obj : db.getAllSchemaObjects(session, DbObjectType.AGGREGATE)) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 UserAggregate agg = (UserAggregate) obj;
                 add(agg.getCreateSQL(), false);
             }
-            for (SchemaObject obj : db.getAllSchemaObjects(DbObjectType.USER_DATATYPE)) {
-                if (excludeSchema(obj.getSchema())) {
+            for (SchemaObject obj : db.getAllSchemaObjects(session, DbObjectType.USER_DATATYPE)) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 UserDataType dt = (UserDataType) obj;
                 add(dt.getCreateSQL(), false);
             }
-            for (SchemaObject obj : db.getAllSchemaObjects(DbObjectType.CONSTANT)) {
-                if (excludeSchema(obj.getSchema())) {
+            for (SchemaObject obj : db.getAllSchemaObjects(session, DbObjectType.CONSTANT)) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 Constant constant = (Constant) obj;
                 add(constant.getCreateSQL(), false);
             }
 
-            final ArrayList<Table> tables = db.getAllTablesAndViews(false);
+            final ArrayList<Table> tables = db.getAllTablesAndViews(session, false);
             // sort by id, so that views are after tables and views on views
             // after the base views
             Collections.sort(tables, new Comparator<Table>() {
@@ -240,7 +240,7 @@ public class GenScript extends ScriptBase {
 
             // Generate the DROP XXX ... IF EXISTS
             for (Table table : tables) {
-                if (excludeSchema(table.getSchema())) {
+                if (excludeSchema(session, table.getSchema())) {
                     continue;
                 }
                 if (excludeTable(table)) {
@@ -258,8 +258,8 @@ public class GenScript extends ScriptBase {
                     add(table.getDropSQL(), false);
                 }
             }
-            for (SchemaObject obj : db.getAllSchemaObjects(DbObjectType.FUNCTION_ALIAS)) {
-                if (excludeSchema(obj.getSchema())) {
+            for (SchemaObject obj : db.getAllSchemaObjects(session, DbObjectType.FUNCTION_ALIAS)) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 if (drop) {
@@ -267,8 +267,8 @@ public class GenScript extends ScriptBase {
                 }
                 add(obj.getCreateSQL(), false);
             }
-            for (SchemaObject obj : db.getAllSchemaObjects(DbObjectType.SEQUENCE)) {
-                if (excludeSchema(obj.getSchema())) {
+            for (SchemaObject obj : db.getAllSchemaObjects(session, DbObjectType.SEQUENCE)) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 Sequence sequence = (Sequence) obj;
@@ -281,7 +281,7 @@ public class GenScript extends ScriptBase {
             // Generate CREATE TABLE and INSERT...VALUES
             int count = 0;
             for (Table table : tables) {
-                if (excludeSchema(table.getSchema())) {
+                if (excludeSchema(session, table.getSchema())) {
                     continue;
                 }
                 if (excludeTable(table)) {
@@ -331,7 +331,8 @@ public class GenScript extends ScriptBase {
                 tempLobTableCreated = false;
             }
             // Generate CREATE CONSTRAINT ...
-            final ArrayList<SchemaObject> constraints = db.getAllSchemaObjects(DbObjectType.CONSTRAINT);
+            final ArrayList<SchemaObject> constraints = db
+                    .getAllSchemaObjects(session, DbObjectType.CONSTRAINT);
             Collections.sort(constraints, new Comparator<SchemaObject>() {
                 @Override
                 public int compare(SchemaObject c1, SchemaObject c2) {
@@ -339,7 +340,7 @@ public class GenScript extends ScriptBase {
                 }
             });
             for (SchemaObject obj : constraints) {
-                if (excludeSchema(obj.getSchema())) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 Constraint constraint = (Constraint) obj;
@@ -354,8 +355,8 @@ public class GenScript extends ScriptBase {
                 }
             }
             // Generate CREATE TRIGGER ...
-            for (SchemaObject obj : db.getAllSchemaObjects(DbObjectType.TRIGGER)) {
-                if (excludeSchema(obj.getSchema())) {
+            for (SchemaObject obj : db.getAllSchemaObjects(session, DbObjectType.TRIGGER)) {
+                if (excludeSchema(session, obj.getSchema())) {
                     continue;
                 }
                 TriggerObject trigger = (TriggerObject) obj;
@@ -365,16 +366,16 @@ public class GenScript extends ScriptBase {
                 add(trigger.getCreateSQL(), false);
             }
             // Generate GRANT ...
-            for (Right right : db.getAllRights()) {
+            for (Right right : db.getAllRights(session)) {
                 DbObject object = right.getGrantedObject();
                 if (object != null) {
                     if (object instanceof Schema) {
-                        if (excludeSchema((Schema) object)) {
+                        if (excludeSchema(session, (Schema) object)) {
                             continue;
                         }
                     } else if (object instanceof Table) {
                         Table table = (Table) object;
-                        if (excludeSchema(table.getSchema())) {
+                        if (excludeSchema(session, table.getSchema())) {
                             continue;
                         }
                         if (excludeTable(table)) {
@@ -385,7 +386,7 @@ public class GenScript extends ScriptBase {
                 add(right.getCreateSQL(), false);
             }
             // Generate COMMENT ON ...
-            for (Comment comment : db.getAllComments()) {
+            for (Comment comment : db.getAllComments(session)) {
                 add(comment.getCreateSQL(), false);
             }
             if (out != null) {
@@ -701,7 +702,7 @@ public class GenScript extends ScriptBase {
                 || "PERFORMANCE_SCHEMA".equalsIgnoreCase(name);
     }
 
-    private boolean excludeSchema(Schema schema) {
+    private boolean excludeSchema(ServerSession session, Schema schema) {
         // 只读的元数据schema不能导出: 里面的表导出后RUNSCRIPT回放会报
         // "Access to the schema INFORMATION_SCHEMA is denied",整个导入随之中断，
         // 用户表一条也建不出来。注意PUBLIC也是system schema，但它是用户的默认schema，必须导出
@@ -713,7 +714,7 @@ public class GenScript extends ScriptBase {
         }
         if (tables != null) {
             // if filtering on specific tables, only include those schemas
-            for (Table table : schema.getAllTablesAndViews()) {
+            for (Table table : schema.getAllTablesAndViews(session)) {
                 if (tables.contains(table)) {
                     return false;
                 }

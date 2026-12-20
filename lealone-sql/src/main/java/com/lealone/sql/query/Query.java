@@ -242,13 +242,37 @@ public abstract class Query extends ManipulationStatement implements com.lealone
      * @return the result set (if the target is not set).
      */
     public Result query(int maxRows, ResultTarget target) {
-        return syncExecute(createYieldableQuery(maxRows, false, null, target));
+        return query(maxRows, target, true);
+    }
+
+    public Result query(int maxRows, ResultTarget target, boolean useResultCache) {
+        return syncExecute(createYieldableQuery(maxRows, false, null, target, useResultCache));
+    }
+
+    @Override
+    public Result queryNoCache(int maxRows) {
+        return query(maxRows, null, false);
+    }
+
+    public Result queryNoCache(int maxRows, ResultTarget target) {
+        return query(maxRows, target, false);
     }
 
     @Override
     public YieldableBase<Result> createYieldableQuery(int maxRows, boolean scrollable,
             AsyncResultHandler<Result> asyncHandler) {
         return createYieldableQuery(maxRows, scrollable, asyncHandler, null);
+    }
+
+    @Override
+    public YieldableBase<Result> createYieldableQueryNoCache(int maxRows, boolean scrollable,
+            AsyncResultHandler<Result> asyncHandler) {
+        return createYieldableQuery(maxRows, scrollable, asyncHandler, null, false);
+    }
+
+    public YieldableBase<Result> createYieldableQuery(int maxRows, boolean scrollable,
+            AsyncResultHandler<Result> asyncHandler, ResultTarget target, boolean useResultCache) {
+        return createYieldableQuery(maxRows, scrollable, asyncHandler, target);
     }
 
     public abstract YieldableBase<Result> createYieldableQuery(int maxRows, boolean scrollable,

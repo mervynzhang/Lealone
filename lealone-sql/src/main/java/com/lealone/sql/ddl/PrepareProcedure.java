@@ -31,6 +31,13 @@ public class PrepareProcedure extends DefinitionStatement {
         return SQLStatement.PREPARE;
     }
 
+    @Override
+    public boolean isDDL() {
+        // PREPARE本身只缓存语句定义，不执行DDL；真正执行DDL时由
+        // ExecuteProcedure.isDDL()动态识别并在savepoint防护中拦截。
+        return false;
+    }
+
     public void setProcedureName(String name) {
         this.procedureName = name;
     }

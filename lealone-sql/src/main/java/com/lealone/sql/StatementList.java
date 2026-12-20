@@ -69,13 +69,15 @@ public class StatementList extends StatementBase {
 
     @Override
     public Result query(int maxRows) {
-        Result result = firstStatement.query(maxRows);
+        session.checkDdlAllowed(firstStatement);
+        Result result = firstStatement.queryNoCache(maxRows);
         executeRemaining();
         return result;
     }
 
     @Override
     public int update() {
+        session.checkDdlAllowed(firstStatement);
         int updateCount = firstStatement.update();
         executeRemaining();
         return updateCount;
@@ -83,8 +85,9 @@ public class StatementList extends StatementBase {
 
     private void executeRemaining() {
         StatementBase remainingStatement = (StatementBase) session.prepareStatement(remaining, -1);
+        session.checkDdlAllowed(remainingStatement);
         if (remainingStatement.isQuery()) {
-            remainingStatement.query(0);
+            remainingStatement.queryNoCache(0);
         } else {
             remainingStatement.update();
         }
@@ -135,11 +138,16 @@ public class StatementList extends StatementBase {
                         onComplete(null);
                     } else {
                         nestedSession.getSessionInfo().submitTask(() -> {
-                            PreparedSQLStatement s = nestedSession.prepareStatement(statements[index++]);
-                            if (s.isQuery())
-                                createYieldableQuery(s, -1, false);
-                            else
-                                createYieldableUpdate(s);
+                            try {
+                                PreparedSQLStatement s = nestedSession
+                                        .prepareStatement(statements[index++]);
+                                if (s.isQuery())
+                                    createYieldableQuery(s, -1, false);
+                                else
+                                    createYieldableUpdate(s);
+                            } catch (Throwable t) {
+                                onComplete(t);
+                            }
                         });
                     }
                 } else {
@@ -151,7 +159,7 @@ public class StatementList extends StatementBase {
         }
 
         private void createYieldableQuery(PreparedSQLStatement stmt, int maxRows, boolean scrollable) {
-            yieldable = stmt.createYieldableQuery(maxRows, scrollable, ar -> {
+            AsyncResultHandler<Result> handler = ar -> {
                 if (ar.isSucceeded()) {
                     if (result == null)
                         result = ar.getResult();
@@ -159,17 +167,27 @@ public class StatementList extends StatementBase {
                         onComplete(null);
                     } else {
                         nestedSession.getSessionInfo().submitTask(() -> {
-                            PreparedSQLStatement s = nestedSession.prepareStatement(statements[index++]);
-                            if (s.isQuery())
-                                createYieldableQuery(s, maxRows, scrollable);
-                            else
-                                createYieldableUpdate(s);
+                            try {
+                                PreparedSQLStatement s = nestedSession
+                                        .prepareStatement(statements[index++]);
+                                if (s.isQuery())
+                                    createYieldableQuery(s, maxRows, scrollable);
+                                else
+                                    createYieldableUpdate(s);
+                            } catch (Throwable t) {
+                                onComplete(t);
+                            }
                         });
                     }
                 } else {
                     onComplete(ar.getCause());
                 }
-            });
+            };
+            if (stmt instanceof StatementBase)
+                yieldable = ((StatementBase) stmt).createYieldableQueryNoCache(maxRows, scrollable,
+                        handler);
+            else
+                yieldable = stmt.createYieldableQuery(maxRows, scrollable, handler);
             YieldableCommand c = new YieldableCommand(-1, yieldable, -1);
             nestedSession.setYieldableCommand(c);
         }
@@ -177,15 +195,41 @@ public class StatementList extends StatementBase {
         private void onComplete(Throwable t) {
             yieldable = null;
             statements = null;
-            session.setStatus(SessionStatus.STATEMENT_COMPLETED);
-            if (t != null)
-                setPendingException(t);
+            Throwable failure = t;
             if (session.isAutoCommit()) {
-                if (t != null)
+                if (failure == null) {
+                    try {
+                        nestedSession.asyncCommit();
+                    } catch (Throwable commitError) {
+                        failure = commitError;
+                    }
+                }
+                if (failure != null) {
+                    try {
+                        nestedSession.rollback();
+                    } catch (Throwable rollbackError) {
+                        if (failure != rollbackError)
+                            failure.addSuppressed(rollbackError);
+                    }
+                }
+            } else if (failure != null) {
+                // 手动事务下 StatementList 作为一条命令执行；任一子语句失败时，
+                // 必须先回滚 nestedSession 的事务，否则前面已成功子语句的写入/锁
+                // 会残留，且外层命令回滚(只回滚外层事务)无法撤销这些写入。
+                try {
                     nestedSession.rollback();
-                else
-                    nestedSession.asyncCommit();
+                } catch (Throwable rollbackError) {
+                    if (failure != rollbackError)
+                        failure.addSuppressed(rollbackError);
+                }
             }
+            if (failure != null)
+                setPendingException(failure);
+            session.setStatus(SessionStatus.STATEMENT_COMPLETED);
+            // onComplete可能由异步回调线程触发，唤醒外层调度器确保外层yieldable
+            // 能立刻以pendingException完成错误响应，而不是让客户端看到成功。
+            if (session.getScheduler() != null)
+                session.getScheduler().wakeUp();
         }
 
         @Override

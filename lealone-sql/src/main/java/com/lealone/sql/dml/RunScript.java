@@ -85,8 +85,12 @@ public class RunScript extends ScriptBase {
     private void execute(String sql) {
         try {
             StatementBase command = (StatementBase) session.prepareStatement(sql);
+            // RUNSCRIPT内部直接调用command.update()/queryNoCache()，不经过
+            // startCurrentCommand的DDL检查；统一走session.checkDdlAllowed，
+            // 它会识别EXECUTE预编译DDL链并检查父事务链上的savepoint。
+            session.checkDdlAllowed(command);
             if (command.isQuery()) {
-                command.query(0);
+                command.queryNoCache(0);
             } else {
                 command.update();
             }
@@ -97,4 +101,5 @@ public class RunScript extends ScriptBase {
             throw e.addSQL(sql);
         }
     }
+
 }

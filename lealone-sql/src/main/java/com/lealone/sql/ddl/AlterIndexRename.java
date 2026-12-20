@@ -51,7 +51,8 @@ public class AlterIndexRename extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findIndex(session, newIndexName) != null || newIndexName.equals(oldIndex.getName())) {
+        if (schema.findIndexForDdl(session, newIndexName) != null
+                || newIndexName.equals(oldIndex.getName())) {
             throw DbException.get(ErrorCode.INDEX_ALREADY_EXISTS_1, newIndexName);
         }
         schema.rename(session, oldIndex, newIndexName, lock);

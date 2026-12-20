@@ -19,6 +19,7 @@ import com.lealone.db.row.Row;
 import com.lealone.db.row.SearchRow;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Column;
+import com.lealone.db.table.StandardTable;
 import com.lealone.db.table.Table;
 import com.lealone.db.value.Value;
 import com.lealone.db.value.ValueNull;
@@ -164,6 +165,7 @@ public class IndexCursor implements Cursor {
                     inColumn = null;
                     inList = null;
                     inResult = null;
+                    inRowKeys = null;
                 }
                 if (!session.getDatabase().getSettings().optimizeIsNull) {
                     if (isStart && isEnd) {
@@ -180,6 +182,11 @@ public class IndexCursor implements Cursor {
     private boolean canUseIndexForIn(Column column) {
         if (inColumn != null) {
             // only one IN(..) condition can be used at the same time
+            return false;
+        }
+        // Virtual/function/range/meta cursors don't provide unique row keys and
+        // may ignore first/last bounds, so don't run one scan per IN value on them
+        if (!(table instanceof StandardTable)) {
             return false;
         }
         // The first column of the index must match this column,

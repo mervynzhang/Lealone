@@ -233,14 +233,14 @@ public class SelectUnion extends Query implements ISelectUnion {
 
     @Override
     public List<TableFilter> getFilters() {
-        List<TableFilter> filters = left.getFilters();
+        List<TableFilter> filters = new ArrayList<>(left.getFilters());
         filters.addAll(right.getFilters());
         return filters;
     }
 
     @Override
     public List<TableFilter> getTopFilters() {
-        List<TableFilter> filters = left.getTopFilters();
+        List<TableFilter> filters = new ArrayList<>(left.getTopFilters());
         filters.addAll(right.getTopFilters());
         return filters;
     }

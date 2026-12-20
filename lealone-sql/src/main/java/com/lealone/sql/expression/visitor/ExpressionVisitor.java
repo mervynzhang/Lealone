@@ -28,6 +28,7 @@ import com.lealone.sql.expression.condition.ConditionExists;
 import com.lealone.sql.expression.condition.ConditionIn;
 import com.lealone.sql.expression.condition.ConditionInConstantSet;
 import com.lealone.sql.expression.condition.ConditionInSelect;
+import com.lealone.sql.expression.condition.ConditionIsJson;
 import com.lealone.sql.expression.condition.ConditionNot;
 import com.lealone.sql.expression.function.Function;
 import com.lealone.sql.expression.function.JavaFunction;
@@ -87,6 +88,8 @@ public interface ExpressionVisitor<R> {
     R visitConditionInConstantSet(ConditionInConstantSet e);
 
     R visitConditionInSelect(ConditionInSelect e);
+
+    R visitConditionIsJson(ConditionIsJson e);
 
     R visitConditionNot(ConditionNot e);
 

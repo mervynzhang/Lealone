@@ -10,10 +10,12 @@ import java.util.ArrayList;
 import com.lealone.common.exceptions.DbException;
 import com.lealone.db.Database;
 import com.lealone.db.DbObject;
+import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.auth.Right;
 import com.lealone.db.auth.RightOwner;
 import com.lealone.db.auth.Role;
+import com.lealone.db.auth.User;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.schema.Schema;
 import com.lealone.db.service.Service;
@@ -39,6 +41,8 @@ public class GrantRevoke extends AuthStatement {
     private ArrayList<String> roleNames;
     private Schema schema;
     private RightOwner grantee;
+    private String granteeName;
+    private String grantorName;
 
     public GrantRevoke(ServerSession session) {
         super(session);
@@ -75,12 +79,106 @@ public class GrantRevoke extends AuthStatement {
     }
 
     public void setGranteeName(String granteeName) {
-        Database db = session.getDatabase();
-        grantee = db.findUser(session, granteeName);
+        this.granteeName = granteeName;
+    }
+
+    private void resolveGrantee(Database db) {
+        grantee = findCurrentUser(session, db, granteeName);
         if (grantee == null) {
-            grantee = db.findRole(session, granteeName);
+            grantee = findCurrentRole(session, db, granteeName);
             if (grantee == null) {
                 throw DbException.get(ErrorCode.USER_OR_ROLE_NOT_FOUND_1, granteeName);
+            }
+        }
+    }
+
+    static User findCurrentUser(Database db, String name) {
+        return (User) db.getTransactionalDbObjectsArray()[DbObjectType.USER.value]
+                .find(null, name);
+    }
+
+    static User findCurrentUser(ServerSession session, Database db, String name) {
+        // DDL view: latest committed + own transaction changes, never an RR read snapshot.
+        if (session == null) {
+            return findCurrentUser(db, name);
+        }
+        return (User) db.getTransactionalDbObjectsArray()[DbObjectType.USER.value]
+                .findForDdl(session, name);
+    }
+
+    static Role findCurrentRole(Database db, String name) {
+        return (Role) db.getTransactionalDbObjectsArray()[DbObjectType.ROLE.value]
+                .find(null, name);
+    }
+
+    static Role findCurrentRole(ServerSession session, Database db, String name) {
+        if (session == null) {
+            return findCurrentRole(db, name);
+        }
+        return (Role) db.getTransactionalDbObjectsArray()[DbObjectType.ROLE.value]
+                .findForDdl(session, name);
+    }
+
+    public void setGrantorName(String grantorName) {
+        this.grantorName = grantorName;
+    }
+
+    public String getGrantorName() {
+        return grantorName;
+    }
+
+    private boolean validateGrantor(String name) {
+        Database db = session.getDatabase();
+        User current = session.getUser();
+        if (db.equalsIdentifiers(current.getName(), name)) {
+            return true;
+        }
+        User grantorUser = findCurrentUser(session, db, name);
+        Role grantorRole = findCurrentRole(session, db, name);
+        if (grantorUser == null && grantorRole == null) {
+            if (db.isStarting()) {
+                // A persisted GRANT may reference a grantor that was later dropped or
+                // renamed before the metadata was rewritten. Ignore it on replay.
+                return false;
+            }
+            throw DbException.get(ErrorCode.USER_OR_ROLE_NOT_FOUND_1, name);
+        }
+        // The grantor must be the current user or a role granted to the current user.
+        // Lealone's GRANT/REVOKE requires admin rights, so an admin acting on behalf of
+        // an existing role/user is also allowed (matching superuser behavior in PostgreSQL).
+        if (grantorRole != null && current.isRoleGranted(grantorRole)) {
+            return true;
+        }
+        if (!current.isAdmin()) {
+            throw DbException.get(ErrorCode.NOT_ENOUGH_RIGHTS_FOR_1,
+                    "GRANTED BY " + name);
+        }
+        return true;
+    }
+
+    static void clearGrantor(ServerSession session, Database db, String grantorName,
+            DbObjectLock lock) {
+        if (grantorName == null) {
+            return;
+        }
+        for (Right right : db.getAllRightsForDdl(session)) {
+            String g = right.getGrantor();
+            if (g != null && db.equalsIdentifiers(g, grantorName)) {
+                Right.snapshotBeforeChange(session, lock, right);
+                right.setGrantor(null);
+                db.updateMeta(session, right);
+            }
+        }
+    }
+
+    static void renameGrantor(ServerSession session, Database db, String oldName, String newName,
+            DbObjectLock lock) {
+        for (Right right : db.getAllRightsForDdl(session)) {
+            String g = right.getGrantor();
+            if (g != null && db.equalsIdentifiers(g, oldName)) {
+                Right.snapshotBeforeChange(session, lock, right);
+                right.setGrantorFromCurrentTransaction(newName);
+                db.updateMeta(session, right);
             }
         }
     }
@@ -128,10 +226,13 @@ public class GrantRevoke extends AuthStatement {
         DbObjectLock lock = db.tryExclusiveAuthLock(session);
         if (lock == null)
             return -1;
-
+        resolveGrantee(db);
+        if (grantorName != null && !validateGrantor(grantorName)) {
+            grantorName = null;
+        }
         if (roleNames != null) {
             for (String name : roleNames) {
-                Role grantedRole = db.findRole(session, name);
+                Role grantedRole = findCurrentRole(session, db, name);
                 if (grantedRole == null) {
                     throw DbException.get(ErrorCode.ROLE_NOT_FOUND_1, name);
                 }
@@ -170,10 +271,18 @@ public class GrantRevoke extends AuthStatement {
         if (right == null) {
             int id = getObjectId();
             right = new Right(db, id, grantee, rightMask, object);
+            Right.snapshotBeforeChange(session, lock, right);
+            right.setGrantorFromCurrentTransaction(grantorName);
             grantee.grantRight(object, right);
             db.addDatabaseObject(session, right, lock);
         } else {
+            db.checkObjectLiveForDdl(session, right);
+            db.trackInPlaceObjectUpdate(session, right, lock);
+            Right.snapshotBeforeChange(session, lock, right);
             right.setRightMask(right.getRightMask() | rightMask);
+            if (grantorName != null) {
+                right.setGrantorFromCurrentTransaction(grantorName);
+            }
             db.updateMeta(session, right);
         }
     }
@@ -192,6 +301,8 @@ public class GrantRevoke extends AuthStatement {
         Database db = session.getDatabase();
         int id = getObjectId();
         Right right = new Right(db, id, grantee, grantedRole);
+        Right.snapshotBeforeChange(session, lock, right);
+        right.setGrantorFromCurrentTransaction(grantorName);
         db.addDatabaseObject(session, right, lock);
         grantee.grantRole(grantedRole, right);
     }
@@ -210,12 +321,15 @@ public class GrantRevoke extends AuthStatement {
         if (right == null) {
             return;
         }
+        Right.snapshotBeforeChange(session, lock, right);
         int mask = right.getRightMask();
         int newRight = mask & ~rightMask;
         Database db = session.getDatabase();
         if (newRight == 0) {
             db.removeDatabaseObject(session, right, lock);
         } else {
+            db.checkObjectLiveForDdl(session, right);
+            db.trackInPlaceObjectUpdate(session, right, lock);
             right.setRightMask(newRight);
             db.updateMeta(session, right);
         }
@@ -226,6 +340,7 @@ public class GrantRevoke extends AuthStatement {
         if (right == null) {
             return;
         }
+        Right.snapshotBeforeChange(session, lock, right);
         Database db = session.getDatabase();
         db.removeDatabaseObject(session, right, lock);
     }

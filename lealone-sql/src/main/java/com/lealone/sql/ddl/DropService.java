@@ -47,7 +47,7 @@ public class DropService extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        Service service = schema.findService(session, serviceName);
+        Service service = schema.findServiceForDdl(session, serviceName);
         if (service == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.SERVICE_NOT_FOUND_1, serviceName);

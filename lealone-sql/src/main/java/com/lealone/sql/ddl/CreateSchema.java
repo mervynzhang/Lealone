@@ -56,12 +56,12 @@ public class CreateSchema extends DefinitionStatement {
         if (lock == null)
             return -1;
 
-        User user = db.getUser(session, authorization);
+        User user = db.getUserForDdl(session, authorization);
         // during DB startup, the Right/Role records have not yet been loaded
         if (!db.isStarting()) {
             user.checkSchemaAdmin();
         }
-        if (db.findSchema(session, schemaName) != null) {
+        if (db.findSchemaForDdl(session, schemaName) != null) {
             if (ifNotExists) {
                 return 0;
             }

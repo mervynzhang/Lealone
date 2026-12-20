@@ -50,7 +50,7 @@ public class DropFunctionAlias extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        FunctionAlias functionAlias = schema.findFunction(session, aliasName);
+        FunctionAlias functionAlias = schema.findFunctionForDdl(session, aliasName);
         if (functionAlias == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.FUNCTION_ALIAS_NOT_FOUND_1, aliasName);

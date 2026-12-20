@@ -60,7 +60,8 @@ public class CreateAggregate extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findAggregate(session, name) != null || schema.findFunction(session, name) != null) {
+        if (schema.findAggregateForDdl(session, name) != null
+                || schema.findFunctionForDdl(session, name) != null) {
             if (!ifNotExists) {
                 throw DbException.get(ErrorCode.FUNCTION_ALIAS_ALREADY_EXISTS_1, name);
             }

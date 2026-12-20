@@ -11,6 +11,7 @@ import com.lealone.db.api.ErrorCode;
 import com.lealone.db.auth.User;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.session.ServerSession;
+import com.lealone.transaction.Transaction;
 import com.lealone.sql.SQLStatement;
 
 /**
@@ -50,7 +51,7 @@ public class DropUser extends AuthStatement {
         if (lock == null)
             return -1;
 
-        User user = db.findUser(session, userName);
+        User user = GrantRevoke.findCurrentUser(session, db, userName);
         if (user == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.USER_NOT_FOUND_1, userName);
@@ -58,7 +59,7 @@ public class DropUser extends AuthStatement {
         } else {
             if (user == session.getUser()) {
                 int adminUserCount = 0;
-                for (User u : db.getAllUsers()) {
+                for (User u : db.getAllUsersForDdl(session)) {
                     if (u.isAdmin()) {
                         adminUserCount++;
                     }
@@ -70,7 +71,22 @@ public class DropUser extends AuthStatement {
                 }
             }
             user.checkOwnsNoSchemas(session); // 删除用户前需要删除它拥有的所有Schema，否则不允许删
+            GrantRevoke.clearGrantor(session, db, user.getName(), lock);
             db.removeDatabaseObject(session, user, lock);
+            final User droppedUser = user;
+            final Transaction handlerOwner = session.getTransaction();
+            final long handlerCommandSerial = session.getCurrentCommandSerial();
+            lock.addHandler(ar -> {
+                if (!session.isCommandValid(handlerCommandSerial)) {
+                    return;
+                }
+                if (Database.isHandlerCommitted(session, handlerOwner, ar)) {
+                    // 与并发CREATE SCHEMA AUTHORIZATION arbitration：若schema在
+                    // checkOwnsNoSchemas之后才提交，必须在DROP USER提交时清理，
+                    // 不能留下owner已失效的schema。
+                    db.cleanupSchemasOwnedByDroppedUser(droppedUser);
+                }
+            });
         }
         return 0;
     }

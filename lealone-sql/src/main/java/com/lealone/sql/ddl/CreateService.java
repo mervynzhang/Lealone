@@ -121,7 +121,7 @@ public class CreateService extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findService(session, serviceName) != null) {
+        if (schema.findServiceForDdl(session, serviceName) != null) {
             if (ifNotExists) {
                 return 0;
             }

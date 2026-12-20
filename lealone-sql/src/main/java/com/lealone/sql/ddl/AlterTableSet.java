@@ -6,6 +6,7 @@
 package com.lealone.sql.ddl;
 
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.Database;
 import com.lealone.db.auth.Right;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.session.ServerSession;
@@ -48,10 +49,23 @@ public class AlterTableSet extends SchemaStatement {
         DbObjectLock lock = tryAlterTable(table);
         if (lock == null)
             return -1;
+        Database db = session.getDatabase();
+        db.checkObjectLiveForDdl(session, table);
+        db.trackInPlaceObjectUpdate(session, table, lock);
 
         switch (type) {
         case SQLStatement.ALTER_TABLE_SET_REFERENTIAL_INTEGRITY:
+            boolean oldValue = table.getCheckForeignKeyConstraints();
+            if (oldValue != value) {
+                table.addDdlAction(session, lock, () -> {
+                    table.setCheckForeignKeyConstraints(session, oldValue, false);
+                    table.setModified();
+                }, null);
+            }
             table.setCheckForeignKeyConstraints(session, value, value ? checkExisting : false);
+            if (oldValue != value) {
+                table.setModified();
+            }
             break;
         default:
             DbException.throwInternalError("type=" + type);

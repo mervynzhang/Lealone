@@ -53,8 +53,31 @@ public class TruncateTable extends SchemaStatement {
         }
         if (!table.tryExclusiveLock(session))
             return -1;
-
-        table.truncate(session);
+        boolean publishLocked = false;
+        try {
+            // Serialize with active statements (layout leases) and other DDL
+            // before checking writers/RR readers and clearing storage maps.
+            if (table.hasActiveWriteTransaction(session)) {
+                throw DbException.get(ErrorCode.CANNOT_TRUNCATE_1,
+                        table.getSQL() + " (another transaction has uncommitted changes)");
+            }
+            table.acquireLayoutPublishForDdl(session, "TRUNCATE TABLE");
+            publishLocked = true;
+            if (table.hasActiveWriteTransaction(session)) {
+                throw DbException.get(ErrorCode.CANNOT_TRUNCATE_1,
+                        table.getSQL() + " (another transaction has uncommitted changes)");
+            }
+            if (session.getDatabase().getTransactionEngine()
+                    .containsRepeatableReadTransactions()) {
+                throw DbException.get(ErrorCode.CANNOT_TRUNCATE_1, table.getSQL()
+                        + " (a repeatable read transaction is still active and could lose its snapshot)");
+            }
+            table.truncate(session);
+        } finally {
+            if (publishLocked) {
+                table.unlockLayoutPublish();
+            }
+        }
         return 0;
     }
 }

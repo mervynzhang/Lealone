@@ -50,11 +50,13 @@ public class DropIndex extends SchemaStatement {
 
     @Override
     public int update() {
-        DbObjectLock lock = schema.tryExclusiveLock(DbObjectType.INDEX, session);
-        if (lock == null)
+        boolean[] schemaLockNew = new boolean[1];
+        DbObjectLock lock = trySchemaLock(schema, DbObjectType.INDEX, session, schemaLockNew);
+        if (lock == null) {
             return -1;
+        }
 
-        Index index = schema.findIndex(session, indexName);
+        Index index = schema.findIndexForDdl(session, indexName);
         if (index == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.INDEX_NOT_FOUND_1, indexName);
@@ -62,6 +64,34 @@ public class DropIndex extends SchemaStatement {
         } else {
             Table table = index.getTable();
             session.getUser().checkRight(table, Right.ALL);
+            // Serialize with table-scoped DDL (ALTER TABLE DROP COLUMN, DROP
+            // CONSTRAINT, CREATE INDEX) so the index/constraint list snapshot
+            // stays stable while dropping.
+            boolean[] tableLockNew = new boolean[1];
+            if (!table.tryExclusiveLock(session, tableLockNew)) {
+                releaseSchemaLock(lock, schemaLockNew[0], session);
+                return -1;
+            }
+            Index current = schema.findIndexForDdl(session, indexName);
+            if (current == null) {
+                if (ifExists)
+                    return 0;
+                throw DbException.get(ErrorCode.INDEX_NOT_FOUND_1, indexName);
+            }
+            index = current;
+            if (index.getTable() != table) {
+                Table nextTable = index.getTable();
+                boolean[] nextTableLockNew = new boolean[1];
+                if (!nextTable.tryExclusiveLock(session, nextTableLockNew)) {
+                    if (tableLockNew[0]) {
+                        table.releaseExclusiveLock(session);
+                    }
+                    releaseSchemaLock(lock, schemaLockNew[0], session);
+                    return -1;
+                }
+                table = nextTable;
+                session.getUser().checkRight(table, Right.ALL);
+            }
             Constraint pkConstraint = null;
             ArrayList<Constraint> constraints = table.getConstraints();
             for (int i = 0; constraints != null && i < constraints.size(); i++) {
@@ -78,9 +108,9 @@ public class DropIndex extends SchemaStatement {
             }
             table.setModified();
             if (pkConstraint != null) {
-                schema.remove(session, pkConstraint, lock);
+                table.dropConstraintTransactionally(session, pkConstraint, lock);
             } else {
-                schema.remove(session, index, lock);
+                table.dropIndexTransactionally(session, index, lock);
             }
         }
         return 0;

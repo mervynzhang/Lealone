@@ -28,6 +28,10 @@ class QFlat extends QOperator {
 
     @Override
     public void run() {
+        if (canBreakLoop()) {
+            loopEnd = true;
+            return;
+        }
         TableFilter tf = select.getTopTableFilter();
         boolean single = tf.getJoin() == null && tf.getNestedJoin() == null && !select.isForUpdate
                 && tf.getTable() instanceof StandardTable;
@@ -44,8 +48,11 @@ class QFlat extends QOperator {
                         if (emittedKeys == null)
                             emittedKeys = new com.lealone.common.util.LongHashSet(16);
                         if (emittedKeys.size() < MAX_DEDUPE_KEYS) {
-                            if (!emittedKeys.add(key))
+                            if (!emittedKeys.add(key)) {
+                                if (yield)
+                                    return;
                                 continue;
+                            }
                         } else if (!dedupeLimitWarned) {
                             // 超过上限就不再记录key(不能为了去重让内存无界增长), 但必须留痕:
                             // 这条语句之后的重复行不会再被去掉, 出现重复时才知道是这里放弃了去重
@@ -55,8 +62,10 @@ class QFlat extends QOperator {
                         }
                     }
                 }
-                result.addRow(row);
+                // 先计数：插入目标 wait/retry 会抛出 LOCKED_EXCEPTION 中断本次 run，
+                // 恢复后由上层重放当前输出行，不能重复计数或漏掉 limit/sample 判断。
                 rowCount++;
+                result.addRow(row);
                 if (canBreakLoop()) {
                     break;
                 }

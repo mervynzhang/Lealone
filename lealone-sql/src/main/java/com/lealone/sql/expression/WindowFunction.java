@@ -77,9 +77,21 @@ public class WindowFunction extends Expression {
     public static final int MAX = 8;
     public static final int AVG = 9;
 
+    // 取值类窗口函数
+    public static final int LEAD = 10;
+    public static final int LAG = 11;
+    public static final int FIRST_VALUE = 12;
+    public static final int LAST_VALUE = 13;
+    public static final int NTH_VALUE = 14;
+
     private final int type;
-    // 聚合窗口的参数，COUNT(*) 时为 null
+    // 聚合/取值窗口的参数，COUNT(*) 时为 null
     private final Expression on;
+    // lead/lag 的可选 offset/default、nth_value 的 n
+    private Expression offset;
+    private Expression defaultValue;
+    private Expression nth;
+    private boolean ignoreNulls;
 
     private ArrayList<Expression> partitionBy;
     private ArrayList<SelectOrderBy> orderBy;
@@ -91,8 +103,12 @@ public class WindowFunction extends Expression {
 
     // 在 select 表达式列表中的位置（可见列）
     private int outputColumnIndex;
-    // 聚合参数对应的隐藏列，-1 表示没有（COUNT(*)）
+    // 聚合/取值参数对应的隐藏列，-1 表示没有（COUNT(*)）
     private int argColumnIndex = -1;
+    // lead/lag 的 offset/default、nth_value 的 n 对应的隐藏列
+    private int offsetColumnIndex = -1;
+    private int defaultValueColumnIndex = -1;
+    private int nthColumnIndex = -1;
     // 分区键、排序键对应的隐藏列
     private int[] partitionColumnIndexes;
     private int[] orderColumnIndexes;
@@ -155,6 +171,38 @@ public class WindowFunction extends Expression {
         return on;
     }
 
+    public Expression getOffset() {
+        return offset;
+    }
+
+    public void setOffset(Expression offset) {
+        this.offset = offset;
+    }
+
+    public Expression getDefaultValue() {
+        return defaultValue;
+    }
+
+    public void setDefaultValue(Expression defaultValue) {
+        this.defaultValue = defaultValue;
+    }
+
+    public Expression getNth() {
+        return nth;
+    }
+
+    public void setNth(Expression nth) {
+        this.nth = nth;
+    }
+
+    public boolean isIgnoreNulls() {
+        return ignoreNulls;
+    }
+
+    public void setIgnoreNulls(boolean ignoreNulls) {
+        this.ignoreNulls = ignoreNulls;
+    }
+
     public ArrayList<Expression> getPartitionBy() {
         return partitionBy;
     }
@@ -172,7 +220,11 @@ public class WindowFunction extends Expression {
     }
 
     public boolean isAggregate() {
-        return type >= COUNT_ALL;
+        return type >= COUNT_ALL && type <= AVG;
+    }
+
+    private boolean isValueFunction() {
+        return type >= LEAD && type <= NTH_VALUE;
     }
 
     /**
@@ -206,6 +258,16 @@ public class WindowFunction extends Expression {
             ArrayList<String> expressionSQL) {
         if (on != null) {
             argColumnIndex = addHiddenColumn(expressions, on, db, expressionSQL);
+        }
+        if (offset != null) {
+            offsetColumnIndex = addHiddenColumn(expressions, offset, db, expressionSQL);
+        }
+        if (defaultValue != null) {
+            defaultValueColumnIndex = addHiddenColumn(expressions, defaultValue, db,
+                    expressionSQL);
+        }
+        if (nth != null) {
+            nthColumnIndex = addHiddenColumn(expressions, nth, db, expressionSQL);
         }
         if (partitionBy != null && !partitionBy.isEmpty()) {
             int size = partitionBy.size();
@@ -394,6 +456,24 @@ public class WindowFunction extends Expression {
         private Value aggValue;
         private Value aggResult;
 
+        // 取值类窗口函数(lead/lag/first_value/last_value/nth_value)的状态
+        private static final int VALUE_INIT = 0, VALUE_SCAN = 1, VALUE_DONE = 2;
+        private int valueState = VALUE_INIT;
+        private Value valueResult;
+        private int scanPos;
+        private int scanDir;
+        private int scanMin;
+        private int scanMax;
+        private int scanRemaining;
+        private Value scanFallback;
+        // 当前分区边界，以及窗口帧结束位置（当前 peer group 的末尾）
+        private int vPartStart = -1;
+        private int vPartEnd = -1;
+        private int vPartScanPos = -1;
+        private int peerGroupStart = -1;
+        private int peerEnd = -1;
+        private int peerScanPos = -1;
+
         Computation(ArrayList<Value[]> rows, ServerSession session,
                 YieldController yieldController) {
             this.rows = rows;
@@ -518,6 +598,9 @@ public class WindowFunction extends Expression {
             if (aggregate) {
                 return stepAggregate();
             }
+            if (isValueFunction()) {
+                return stepValueFunction();
+            }
             int i = computePos;
             Value[] row = rows.get(order[i]);
             if (i == partStart) {
@@ -546,12 +629,202 @@ public class WindowFunction extends Expression {
                 value = denseRank;
                 break;
             }
-            setWindowValue(row, ValueInt.get(value));
+            setWindowValue(session, row, ValueInt.get(value));
             computePos++;
             if (computePos >= rowCount) {
                 done = true;
             }
             return yieldNow();
+        }
+
+        private boolean stepValueFunction() {
+            int i = computePos;
+            Value[] row = rows.get(order[i]);
+            // 检测分区边界；同一个分区在让出恢复后不会重复初始化（vPartStart == i）
+            if (vPartStart < 0 || (i != vPartStart && partitionSortOrder != null
+                    && partitionSortOrder.compare(rows.get(order[vPartStart]), row) != 0)) {
+                vPartStart = i;
+                vPartEnd = -1;
+                vPartScanPos = i + 1;
+                peerGroupStart = -1;
+                peerEnd = -1;
+                peerScanPos = -1;
+                valueState = VALUE_INIT;
+            }
+            if (vPartEnd < 0) {
+                if (partitionSortOrder == null) {
+                    vPartEnd = rowCount;
+                } else {
+                    Value[] first = rows.get(order[vPartStart]);
+                    int p = vPartScanPos;
+                    while (p < rowCount && partitionSortOrder.compare(first, rows.get(order[p])) == 0) {
+                        p++;
+                        vPartScanPos = p;
+                        if (yieldNow()) {
+                            return true;
+                        }
+                    }
+                    vPartEnd = p;
+                }
+            }
+            // 默认窗口帧：分区开始到当前 peer group 的末尾（没有 ORDER BY 时整个分区都是 peers）
+            int frameEnd = vPartEnd;
+            if (type != LEAD && type != LAG && orderSortOrder != null) {
+                if (peerGroupStart < 0
+                        || (peerGroupStart != i && !isPeer(rows.get(order[peerGroupStart]), row))) {
+                    peerGroupStart = i;
+                    peerEnd = -1;
+                    peerScanPos = i + 1;
+                }
+                if (peerEnd < 0) {
+                    int p = peerScanPos;
+                    while (p < vPartEnd && isPeer(row, rows.get(order[p]))) {
+                        p++;
+                        peerScanPos = p;
+                        if (yieldNow()) {
+                            return true;
+                        }
+                    }
+                    peerEnd = p;
+                }
+                frameEnd = peerEnd;
+            }
+            if (valueState == VALUE_INIT) {
+                initValueCompute(i, row, frameEnd);
+            }
+            if (valueState == VALUE_SCAN) {
+                while (true) {
+                    if (scanPos < scanMin || scanPos >= scanMax) {
+                        valueResult = scanFallback;
+                        valueState = VALUE_DONE;
+                        break;
+                    }
+                    Value v = rows.get(order[scanPos])[argColumnIndex];
+                    if (v != ValueNull.INSTANCE) {
+                        if (--scanRemaining == 0) {
+                            valueResult = v;
+                            valueState = VALUE_DONE;
+                            break;
+                        }
+                    }
+                    scanPos += scanDir;
+                    if (yieldNow()) {
+                        return true;
+                    }
+                }
+            }
+            setWindowValue(session, row, valueResult);
+            computePos++;
+            valueState = VALUE_INIT;
+            if (computePos >= rowCount) {
+                done = true;
+            }
+            return yieldNow();
+        }
+
+        private void startScan(int start, int dir, int count, int min, int max, Value fallback) {
+            scanPos = start;
+            scanDir = dir;
+            scanRemaining = count;
+            scanMin = min;
+            scanMax = max;
+            scanFallback = fallback;
+            valueState = VALUE_SCAN;
+        }
+
+        private void initValueCompute(int i, Value[] row, int frameEnd) {
+            valueResult = ValueNull.INSTANCE;
+            switch (type) {
+            case LEAD:
+            case LAG: {
+                long offsetValue = 1;
+                if (offsetColumnIndex >= 0) {
+                    Value ov = row[offsetColumnIndex];
+                    if (ov == ValueNull.INSTANCE) {
+                        // PostgreSQL: NULL offset 直接返回 NULL（即使提供了 default）
+                        valueState = VALUE_DONE;
+                        return;
+                    }
+                    offsetValue = ov.getLong();
+                }
+                Value fallback = defaultValueColumnIndex >= 0 ? row[defaultValueColumnIndex]
+                        : ValueNull.INSTANCE;
+                if (offsetValue == 0) {
+                    valueResult = row[argColumnIndex];
+                    valueState = VALUE_DONE;
+                    return;
+                }
+                if (offsetValue == Long.MIN_VALUE) {
+                    throw DbException.getInvalidValueException("offset", offsetValue);
+                }
+                int dir = (type == LEAD ? 1 : -1) * (offsetValue < 0 ? -1 : 1);
+                long countLong = offsetValue < 0 ? -offsetValue : offsetValue;
+                if (countLong > rowCount || countLong > Integer.MAX_VALUE) {
+                    valueResult = fallback;
+                    valueState = VALUE_DONE;
+                    return;
+                }
+                int count = (int) countLong;
+                if (!ignoreNulls) {
+                    long target = (long) i + (long) dir * count;
+                    if (target < vPartStart || target >= vPartEnd) {
+                        valueResult = fallback;
+                    } else {
+                        valueResult = rows.get(order[(int) target])[argColumnIndex];
+                    }
+                    valueState = VALUE_DONE;
+                } else {
+                    startScan(i + dir, dir, count, vPartStart, vPartEnd, fallback);
+                }
+                break;
+            }
+            case FIRST_VALUE:
+                if (!ignoreNulls) {
+                    valueResult = rows.get(order[vPartStart])[argColumnIndex];
+                    valueState = VALUE_DONE;
+                } else {
+                    startScan(vPartStart, 1, 1, vPartStart, frameEnd, ValueNull.INSTANCE);
+                }
+                break;
+            case LAST_VALUE:
+                if (!ignoreNulls) {
+                    valueResult = rows.get(order[frameEnd - 1])[argColumnIndex];
+                    valueState = VALUE_DONE;
+                } else {
+                    startScan(frameEnd - 1, -1, 1, vPartStart, frameEnd, ValueNull.INSTANCE);
+                }
+                break;
+            case NTH_VALUE: {
+                Value nv = row[nthColumnIndex];
+                if (nv == ValueNull.INSTANCE) {
+                    valueResult = ValueNull.INSTANCE;
+                    valueState = VALUE_DONE;
+                    return;
+                }
+                long n = nv.getLong();
+                if (n <= 0) {
+                    throw DbException.getInvalidValueException("nth_value n", n);
+                }
+                long available = (long) frameEnd - vPartStart;
+                if (n > available || n > Integer.MAX_VALUE) {
+                    valueResult = ValueNull.INSTANCE;
+                    valueState = VALUE_DONE;
+                    return;
+                }
+                int nthValue = (int) n;
+                if (!ignoreNulls) {
+                    long target = (long) vPartStart + nthValue - 1L;
+                    valueResult = target < frameEnd ? rows.get(order[(int) target])[argColumnIndex]
+                            : ValueNull.INSTANCE;
+                    valueState = VALUE_DONE;
+                } else {
+                    startScan(vPartStart, 1, nthValue, vPartStart, frameEnd, ValueNull.INSTANCE);
+                }
+                break;
+            }
+            default:
+                DbException.throwInternalError("type=" + type);
+            }
         }
 
         private boolean stepAggregate() {
@@ -579,7 +852,7 @@ public class WindowFunction extends Expression {
                 return yieldNow();
             }
             // 把聚合结果写到分区内的每一行
-            setWindowValue(rows.get(order[aggWritePos]), aggResult);
+            setWindowValue(session, rows.get(order[aggWritePos]), aggResult);
             aggWritePos++;
             if (aggWritePos >= partEnd) {
                 partStart = partEnd;
@@ -653,7 +926,19 @@ public class WindowFunction extends Expression {
         }
     }
 
-    private void setWindowValue(Value[] row, Value value) {
+    private void setWindowValue(ServerSession session, Value[] row, Value value) {
+        if (isValueFunction() && value != ValueNull.INSTANCE && value != null) {
+            if (value.getType() != dataType) {
+                value = value.convertTo(dataType);
+            }
+            if (dataType == Value.DECIMAL) {
+                value = value.convertScale(
+                        session.getDatabase().getMode().convertOnlyToSmallerScale, scale);
+                if (precision > 0) {
+                    value = value.convertPrecision(precision, false);
+                }
+            }
+        }
         row[outputColumnIndex] = value;
     }
 
@@ -800,6 +1085,18 @@ public class WindowFunction extends Expression {
             }
             break;
         }
+        case LEAD:
+        case LAG:
+            optimizeLeadLagType(session, arg);
+            break;
+        case FIRST_VALUE:
+        case LAST_VALUE:
+        case NTH_VALUE:
+            dataType = arg.getType();
+            scale = arg.getScale();
+            precision = arg.getPrecision();
+            displaySize = arg.getDisplaySize();
+            break;
         case AVG: {
             dataType = arg.getType();
             scale = arg.getScale();
@@ -827,11 +1124,125 @@ public class WindowFunction extends Expression {
         return this;
     }
 
+    private void optimizeLeadLagType(ServerSession session, Expression arg) {
+        int onType = arg.getType();
+        int onScale = arg.getScale();
+        long onPrecision = arg.getPrecision();
+        int onDisplaySize = arg.getDisplaySize();
+        Expression def = defaultValue != null ? defaultValue.optimize(session) : null;
+        if (def != null) {
+            defaultValue = def;
+        }
+        int defType = def != null ? def.getType() : Value.NULL;
+        int resultType;
+        if (def == null || defType == Value.NULL || defType == Value.UNKNOWN) {
+            resultType = onType;
+        } else if (onType == Value.NULL || onType == Value.UNKNOWN) {
+            resultType = defType;
+        } else if (onType == defType) {
+            resultType = onType;
+        } else if (isNumericType(onType) && isNumericType(defType)) {
+            resultType = Value.getHigherOrder(onType, defType);
+        } else if (isStringCompatible(onType) && isStringCompatible(defType)) {
+            resultType = Value.getHigherOrder(onType, defType);
+        } else if ((onType == Value.DATE && defType == Value.TIMESTAMP)
+                || (onType == Value.TIMESTAMP && defType == Value.DATE)) {
+            resultType = Value.TIMESTAMP;
+        } else if (def.isConstant() && defType == Value.STRING
+                && !isStringCompatible(onType)) {
+            // PostgreSQL treats an untyped string literal default as unknown and coerces it
+            // to the type of the value argument; reject it if that conversion is impossible.
+            Value v = def.getValue(session);
+            try {
+                v.convertTo(onType);
+            } catch (DbException e) {
+                throw DbException.get(ErrorCode.DATA_CONVERSION_ERROR_1, v.getString());
+            }
+            resultType = onType;
+        } else {
+            throw DbException.getInvalidValueException("LEAD/LAG default value",
+                    def.getSQL() + " for result type " + DataType.getDataType(onType).name);
+        }
+        dataType = resultType;
+        if (resultType == onType) {
+            scale = onScale;
+            precision = onPrecision;
+            displaySize = onDisplaySize;
+            if (resultType == Value.DECIMAL && def != null && isNumericType(defType)) {
+                // DECIMAL precision is total digits, not max(input precisions): when scales
+                // differ, align to the result scale first and then add the largest integer part.
+                int defScale = def.getScale();
+                scale = Math.max(scale, defScale);
+                long integerDigits = Math.max(decimalIntegerDigits(onPrecision, onScale),
+                        decimalIntegerDigits(def.getPrecision(), defScale));
+                precision = integerDigits + scale;
+                displaySize = decimalDisplaySize(precision);
+            } else if (def != null
+                    && (resultType == Value.DECIMAL || isStringCompatible(resultType))) {
+                scale = Math.max(scale, def.getScale());
+                precision = Math.max(precision, def.getPrecision());
+                displaySize = Math.max(displaySize, def.getDisplaySize());
+            }
+        } else if (resultType == defType && (onType == Value.NULL || onType == Value.UNKNOWN)) {
+            scale = def.getScale();
+            precision = def.getPrecision();
+            displaySize = def.getDisplaySize();
+        } else if (resultType == Value.DECIMAL) {
+            int defScale = def != null ? def.getScale() : 0;
+            scale = Math.max(onScale, defScale);
+            long integerDigits = decimalIntegerDigits(onPrecision, onScale);
+            if (def != null) {
+                integerDigits = Math.max(integerDigits,
+                        decimalIntegerDigits(def.getPrecision(), defScale));
+            }
+            precision = integerDigits + scale;
+            displaySize = decimalDisplaySize(precision);
+        } else if (isStringCompatible(resultType)) {
+            scale = 0;
+            precision = Math.max(onPrecision, def != null ? def.getPrecision() : 0);
+            displaySize = Math.max(onDisplaySize, def != null ? def.getDisplaySize() : 0);
+        } else {
+            DataType dt = DataType.getDataType(resultType);
+            scale = dt.defaultScale;
+            precision = dt.defaultPrecision;
+            displaySize = dt.defaultDisplaySize;
+        }
+    }
+
+    private static long decimalIntegerDigits(long precision, int scale) {
+        return Math.max(0, precision - scale);
+    }
+
+    private static int decimalDisplaySize(long precision) {
+        return com.lealone.common.util.MathUtils.convertLongToInt(precision + 2);
+    }
+
+    private static boolean isNumericType(int type) {
+        if (type < 0 || type >= Value.TYPE_COUNT || type == Value.NULL
+                || type == Value.UNKNOWN || type == Value.BOOLEAN) {
+            return false;
+        }
+        return DataType.getDataType(type).decimal;
+    }
+
+    private static boolean isStringCompatible(int type) {
+        return DataType.isStringType(type) || type == Value.CLOB;
+    }
+
     @Override
     public int getCost() {
         int cost = 1;
         if (on != null) {
             cost += on.getCost();
+        }
+        if (offset != null) {
+            cost += offset.getCost();
+        }
+        if (defaultValue != null) {
+            cost += defaultValue.getCost();
+        }
+        if (nth != null) {
+            cost += nth.getCost();
         }
         if (partitionBy != null) {
             for (Expression e : partitionBy) {
@@ -866,6 +1277,16 @@ public class WindowFunction extends Expression {
             return "MAX";
         case AVG:
             return "AVG";
+        case LEAD:
+            return "LEAD";
+        case LAG:
+            return "LAG";
+        case FIRST_VALUE:
+            return "FIRST_VALUE";
+        case LAST_VALUE:
+            return "LAST_VALUE";
+        case NTH_VALUE:
+            return "NTH_VALUE";
         default:
             return super.getAlias();
         }
@@ -904,8 +1325,39 @@ public class WindowFunction extends Expression {
         case AVG:
             appendFunction("AVG", buff);
             break;
+        case LEAD:
+        case LAG: {
+            buff.append(type == LEAD ? "LEAD(" : "LAG(");
+            buff.append(on.getSQL());
+            if (offset != null) {
+                buff.append(", ");
+                buff.append(offset.getSQL());
+                if (defaultValue != null) {
+                    buff.append(", ");
+                    buff.append(defaultValue.getSQL());
+                }
+            }
+            buff.append(')');
+            break;
+        }
+        case FIRST_VALUE:
+        case LAST_VALUE:
+            buff.append(type == FIRST_VALUE ? "FIRST_VALUE(" : "LAST_VALUE(");
+            buff.append(on.getSQL());
+            buff.append(')');
+            break;
+        case NTH_VALUE:
+            buff.append("NTH_VALUE(");
+            buff.append(on.getSQL());
+            buff.append(", ");
+            buff.append(nth.getSQL());
+            buff.append(')');
+            break;
         default:
             DbException.throwInternalError("type=" + type);
+        }
+        if (ignoreNulls) {
+            buff.append(" IGNORE NULLS");
         }
         buff.append(" OVER (");
         boolean needSpace = false;

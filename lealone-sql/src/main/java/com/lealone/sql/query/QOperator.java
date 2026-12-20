@@ -203,6 +203,19 @@ public abstract class QOperator implements Operator {
         }
     }
 
+    // 异常/取消路径直接丢弃结果，不做排序/去重等收尾计算，避免在句柄已经失效时
+    // 继续消耗大量CPU或抛出二次异常导致会话命令计数无法归还。
+    public void discardLocalResult() {
+        abortWindow();
+        if (localResult != null) {
+            try {
+                localResult.close();
+            } catch (Throwable ignore) {
+            }
+            localResult = null;
+        }
+    }
+
     @Override
     public boolean isStopped() {
         return loopEnd;

@@ -38,6 +38,7 @@ public class FunctionTable extends Table {
     private final Expression functionExpr;
     private LocalResult cachedResult;
     private Value cachedValue;
+    private String[] columnAliases;
 
     public FunctionTable(Schema schema, ServerSession session, Function function) {
         super(schema, 0, function.getName(), false, true);
@@ -87,7 +88,12 @@ public class FunctionTable extends Table {
             }
             newColumns[i] = c;
         }
+        this.columnAliases = columnAliases;
         setColumns(newColumns);
+    }
+
+    public String[] getColumnAliases() {
+        return columnAliases;
     }
 
     @Override

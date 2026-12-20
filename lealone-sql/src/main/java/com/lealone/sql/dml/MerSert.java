@@ -14,12 +14,15 @@ import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.StatementBuilder;
 import com.lealone.db.DataHandler;
 import com.lealone.db.api.ErrorCode;
+import com.lealone.db.async.AsyncResult;
 import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.command.CommandParameter;
+import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.result.Result;
 import com.lealone.db.result.ResultTarget;
 import com.lealone.db.row.Row;
 import com.lealone.db.session.ServerSession;
+import com.lealone.db.session.SessionStatus;
 import com.lealone.db.table.Column;
 import com.lealone.db.table.Table;
 import com.lealone.db.value.Value;
@@ -32,6 +35,8 @@ import com.lealone.sql.expression.visitor.DeterministicVisitor;
 import com.lealone.sql.expression.visitor.ExpressionVisitorFactory;
 import com.lealone.sql.optimizer.TableFilter;
 import com.lealone.sql.query.Query;
+import com.lealone.sql.query.Select;
+import com.lealone.sql.query.YieldableSelect;
 
 // merge和insert的基类
 public abstract class MerSert extends ManipulationStatement {
@@ -54,6 +59,21 @@ public abstract class MerSert extends ManipulationStatement {
 
     public void setTable(Table table) {
         this.table = table;
+    }
+
+    @Override
+    protected java.util.ArrayList<Table> getLayoutTables() {
+        java.util.ArrayList<Table> tables = super.getLayoutTables();
+        if (table == null) {
+            return tables;
+        }
+        if (tables == null) {
+            tables = new java.util.ArrayList<>(1);
+            tables.add(table);
+        } else if (!tables.contains(table)) {
+            tables.add(table);
+        }
+        return tables;
     }
 
     @Override
@@ -202,6 +222,17 @@ public abstract class MerSert extends ManipulationStatement {
         return syncExecute(createYieldableUpdate(null));
     }
 
+    @Override
+    protected void collectLayoutExpressionDependencies(java.util.Set<com.lealone.db.DbObject> deps) {
+        if (query != null) {
+            for (Table t : query.getTables()) {
+                if (t != null) {
+                    deps.add(t);
+                }
+            }
+        }
+    }
+
     protected static abstract class YieldableMerSert extends YieldableLoopUpdateBase
             implements ResultTarget {
 
@@ -211,6 +242,20 @@ public abstract class MerSert extends ManipulationStatement {
 
         int index;
         YieldableBase<Result> yieldableQuery;
+        private boolean rowInProgress;
+        private boolean rowRetry;
+        private boolean rowStarted;
+        private boolean rowCompleted;
+        private Row pendingRow;
+        private Value[] pendingSelectValues;
+        private boolean rowPrepared;
+        private boolean preparedFireRow;
+        private int rowSavepoint = -1;
+        private boolean queryStarted;
+        private boolean queryCompleted;
+        private boolean queryResultTaken;
+        private Result materializedResult;
+        private boolean nestedCleanupDone;
 
         public YieldableMerSert(MerSert statement, AsyncResultHandler<Integer> asyncHandler) {
             super(statement, asyncHandler);
@@ -218,13 +263,56 @@ public abstract class MerSert extends ManipulationStatement {
             table = statement.table;
             listSize = statement.batchParameterValues != null ? statement.batchParameterValues.size()
                     : statement.list.size();
+            pinTableLayout(table);
+            pinStatementLayoutTables();
         }
 
         @Override
         protected void startInternal() {
             merSertStatement.setCurrentRowNumber(0);
             if (merSertStatement.query != null) {
-                yieldableQuery = merSertStatement.query.createYieldableQuery(0, false, null, this);
+                // 嵌套 SELECT 的结果由 MerSert 消费/释放，本次执行不能读写 Select.resultCache，
+                // 但不能永久修改共享 Select 的 noCache 状态。
+                // 只有最简单的单表 QFlat 才直接流式写入目标；DISTINCT/GROUP BY/ORDER BY/
+                // LIMIT/OFFSET/窗口/连接等都会先物化成 LocalResult，再由 MerSert 逐行消费，
+                // 这样插入等待/重试不会破坏算子内部状态，也不会丢掉/重复输出行。
+                ResultTarget target = canStreamQueryToTarget() ? this : null;
+                Query query = merSertStatement.query;
+                if (query instanceof Select) {
+                    yieldableQuery = ((Select) query).createYieldableQuery(0, false, null, target,
+                            false);
+                } else {
+                    yieldableQuery = query.createYieldableQuery(0, false, null, target);
+                }
+            }
+        }
+
+        @Override
+        public void stop() {
+            if (nestedCleanupDone) {
+                super.stop();
+                return;
+            }
+            nestedCleanupDone = true;
+            try {
+                YieldableBase<Result> query = yieldableQuery;
+                if (query != null) {
+                    try {
+                        if (queryStarted && !query.isStopped()) {
+                            if (query instanceof YieldableSelect) {
+                                ((YieldableSelect) query).abort();
+                            } else {
+                                query.stop();
+                            }
+                        }
+                    } finally {
+                        // 即使嵌套查询 stop/abort 抛异常，也显式、幂等地归还它占用的命令计数
+                        query.releaseCurrentCommand();
+                    }
+                }
+            } finally {
+                closeMaterializedResult();
+                super.stop();
             }
         }
 
@@ -244,20 +332,333 @@ public abstract class MerSert extends ManipulationStatement {
             }
         }
 
+        private void beginRowOperation() {
+            rowInProgress = true;
+            rowRetry = false;
+        }
+
+        private void onRowOperationRetry() {
+            rowRetry = true;
+            rowInProgress = true;
+        }
+
+        private void onRowOperationComplete() {
+            rowInProgress = false;
+        }
+
+        private void clearRow() {
+            pendingRow = null;
+            rowStarted = false;
+            rowCompleted = false;
+            rowPrepared = false;
+            preparedFireRow = false;
+            rowSavepoint = -1;
+        }
+
+        private boolean rollbackRowSavepoint() {
+            int sp = rowSavepoint;
+            rowSavepoint = -1;
+            if (sp >= 0) {
+                try {
+                    session.rollbackTo(sp);
+                } catch (Throwable t) {
+                    setPendingException(t);
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private void executeLoopUpdate0() {
             if (yieldableQuery == null) {
-                while (pendingException == null && index < listSize) {
-                    merSert(createNewRow());
+                executeListLoop();
+            } else {
+                executeSelectLoop();
+            }
+        }
+
+        private void executeListLoop() {
+            while (pendingException == null && index < listSize) {
+                if (rowStarted) {
+                    if (rowRetry) {
+                        // 保留当前 index 和准备好的 row，重试同一行（不重跑表达式/触发器）
+                        rowRetry = false;
+                        rowInProgress = false;
+                    }
+                    if (rowInProgress) {
+                        if (hasPendingOperation()) {
+                            suspendForPendingOperation();
+                        }
+                        return;
+                    }
+                    if (pendingException != null) {
+                        return;
+                    }
+                    if (rowCompleted) {
+                        clearRow();
+                        if (yieldIfNeeded(++index)) {
+                            return;
+                        }
+                        continue;
+                    }
+                    // wait/retry 之后重放同一行
+                    merSert(pendingRow);
+                    if (pendingException != null) {
+                        return;
+                    }
+                    if (rowInProgress) {
+                        if (hasPendingOperation()) {
+                            suspendForPendingOperation();
+                        }
+                        return;
+                    }
+                    if (rowRetry) {
+                        if (!session.needYieldOrWait()) {
+                            session.setStatus(SessionStatus.STATEMENT_YIELDED);
+                        }
+                        return;
+                    }
+                    // 没有走异步 addRow 的路径(例如 MERGE 只做了 UPDATE)或者已完成
+                    clearRow();
+                    // 只有成功且没有挂起异常时才推进 index
                     if (yieldIfNeeded(++index)) {
                         return;
                     }
+                    continue;
                 }
+                Row row = createNewRow();
+                pendingRow = row;
+                rowStarted = true;
+                rowCompleted = false;
+                rowPrepared = false;
+                preparedFireRow = false;
+                rowSavepoint = -1;
+                merSert(row);
+                if (pendingException != null) {
+                    // 异常时不推进 index，交给语句错误处理
+                    return;
+                }
+                if (rowInProgress) {
+                    if (hasPendingOperation()) {
+                        suspendForPendingOperation();
+                    }
+                    return;
+                }
+                if (rowRetry) {
+                    if (!session.needYieldOrWait()) {
+                        session.setStatus(SessionStatus.STATEMENT_YIELDED);
+                    }
+                    return;
+                }
+                // 只有当前行真正完成后才推进 index
+                clearRow();
+                if (yieldIfNeeded(++index)) {
+                    return;
+                }
+            }
+            if (pendingException == null && !rowInProgress && !rowRetry && !rowStarted) {
                 onLoopEnd();
-            } else {
-                yieldableQuery.run();
-                if (yieldableQuery.isStopped()) {
-                    onLoopEnd();
+            }
+        }
+
+        private void executeSelectLoop() {
+            if (rowRetry) {
+                // 调度器重新执行本语句：当前行已经保留好，清掉等待标记后重放
+                rowRetry = false;
+                rowInProgress = false;
+            }
+            while (pendingException == null) {
+                if (pendingSelectValues != null) {
+                    Value[] values = pendingSelectValues;
+                    Row row;
+                    try {
+                        row = createNewRow(values);
+                    } catch (RuntimeException e) {
+                        if (e == DbObjectLock.LOCKED_EXCEPTION) {
+                            ensureYieldStatus();
+                            return;
+                        }
+                        throw e;
+                    }
+                    pendingSelectValues = null;
+                    pendingRow = row;
+                    rowStarted = true;
+                    rowCompleted = false;
+                    rowPrepared = false;
+                    preparedFireRow = false;
+                    rowSavepoint = -1;
+                    if (!processPendingRow()) {
+                        return;
+                    }
+                    continue;
                 }
+                if (rowStarted) {
+                    if (rowRetry) {
+                        ensureYieldStatus();
+                        return;
+                    }
+                    if (rowInProgress) {
+                        if (hasPendingOperation()) {
+                            suspendForPendingOperation();
+                        } else {
+                            ensureYieldStatus();
+                        }
+                        return;
+                    }
+                    if (pendingException != null) {
+                        return;
+                    }
+                    if (rowCompleted) {
+                        clearRow();
+                        if (yieldIfNeeded(updateCount)) {
+                            return;
+                        }
+                        continue;
+                    }
+                    if (pendingRow == null) {
+                        clearRow();
+                        continue;
+                    }
+                    // wait/retry 失败的行在这里重放，复用 pendingRow/保存点
+                    if (!processPendingRow()) {
+                        return;
+                    }
+                    continue;
+                }
+                if (materializedResult != null) {
+                    boolean hasRow;
+                    try {
+                        hasRow = materializedResult.next();
+                    } catch (Throwable t) {
+                        setPendingException(t);
+                        return;
+                    }
+                    if (!hasRow) {
+                        closeMaterializedResult();
+                        onLoopEnd();
+                        return;
+                    }
+                    pendingSelectValues = copyValues(materializedResult.currentRow());
+                    continue;
+                }
+                if (queryCompleted) {
+                    if (!queryResultTaken) {
+                        queryResultTaken = true;
+                        Result result = yieldableQuery != null ? yieldableQuery.getResult() : null;
+                        if (result != null) {
+                            materializedResult = result;
+                            continue;
+                        }
+                    }
+                    onLoopEnd();
+                    return;
+                }
+                if (yieldableQuery == null) {
+                    onLoopEnd();
+                    return;
+                }
+                queryStarted = true;
+                try {
+                    yieldableQuery.run();
+                } catch (Throwable t) {
+                    if (t == DbObjectLock.LOCKED_EXCEPTION) {
+                        ensureYieldStatus();
+                        return;
+                    }
+                    setPendingException(t);
+                    return;
+                }
+                if (pendingException != null) {
+                    return;
+                }
+                if (yieldableQuery.isStopped()) {
+                    queryCompleted = true;
+                    if (session.getStatus() == SessionStatus.STATEMENT_COMPLETED) {
+                        session.setStatus(SessionStatus.STATEMENT_RUNNING);
+                    }
+                    continue;
+                }
+                if (rowStarted) {
+                    if (rowRetry) {
+                        ensureYieldStatus();
+                        return;
+                    }
+                    if (rowInProgress) {
+                        if (hasPendingOperation()) {
+                            suspendForPendingOperation();
+                        } else {
+                            ensureYieldStatus();
+                        }
+                        return;
+                    }
+                    if (rowCompleted) {
+                        continue;
+                    }
+                    return;
+                }
+                if (pendingSelectValues != null) {
+                    ensureYieldStatus();
+                    return;
+                }
+                if (session.needYieldOrWait()) {
+                    return;
+                }
+                return;
+            }
+        }
+
+        private boolean processPendingRow() {
+            try {
+                merSert(pendingRow);
+            } catch (RuntimeException e) {
+                if (e == DbObjectLock.LOCKED_EXCEPTION) {
+                    ensureYieldStatus();
+                    return false;
+                }
+                throw e;
+            }
+            if (pendingException != null) {
+                return false;
+            }
+            if (rowRetry) {
+                ensureYieldStatus();
+                return false;
+            }
+            if (rowInProgress) {
+                if (hasPendingOperation()) {
+                    suspendForPendingOperation();
+                } else {
+                    ensureYieldStatus();
+                }
+                return false;
+            }
+            // 没有走异步 addRow 的路径（例如 MERGE 只做了 UPDATE）也算当前行完成
+            clearRow();
+            if (yieldIfNeeded(updateCount)) {
+                return false;
+            }
+            return true;
+        }
+
+        private void ensureYieldStatus() {
+            if (!session.needYieldOrWait()) {
+                session.setStatus(SessionStatus.STATEMENT_YIELDED);
+            }
+        }
+
+        private static Value[] copyValues(Value[] values) {
+            Value[] copy = new Value[values.length];
+            System.arraycopy(values, 0, copy, 0, values.length);
+            return copy;
+        }
+
+        private void closeMaterializedResult() {
+            if (materializedResult != null) {
+                try {
+                    materializedResult.close();
+                } catch (Throwable ignore) {
+                }
+                materializedResult = null;
             }
         }
 
@@ -268,6 +669,19 @@ public abstract class MerSert extends ManipulationStatement {
                 expr = merSertStatement.list.get(0);
                 Value[] parameters = merSertStatement.batchParameterValues.get(index);
                 List<? extends CommandParameter> params = merSertStatement.getParameters();
+                if (parameters == null) {
+                    throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                            "Batch parameter values is null");
+                }
+                if (params == null) {
+                    throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                            "Prepared statement has no parameters");
+                }
+                if (parameters.length != params.size()) {
+                    throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                            "Parameter count mismatch for prepared statement: expected "
+                                    + params.size() + " but got " + parameters.length);
+                }
                 for (int i = 0, size = parameters.length; i < size; i++) {
                     CommandParameter p = params.get(i);
                     p.setValue(parameters[i]);
@@ -310,28 +724,185 @@ public abstract class MerSert extends ManipulationStatement {
         }
 
         protected void addRowInternal(Row newRow) {
-            table.validateConvertUpdateSequence(session, newRow);
-            boolean done = false;
-            boolean fireRow = table.fireRow();
-            if (fireRow)
-                done = fireBeforeRow(table, null, newRow);
-            if (!done) { // add row
-                onPendingOperationStart();
-                table.addRow(session, newRow, ar -> {
-                    if (fireRow && ar.isSucceeded()) {
-                        fireAfterRow(table, null, newRow);
+            if (pendingRow == null) {
+                pendingRow = newRow;
+                rowStarted = true;
+            }
+            final Row pendingNewRow = pendingRow;
+            if (!rowPrepared) {
+                // 默认值/序列/计算列/BEFORE触发器只执行一次，重试时复用 pendingNewRow
+                table.validateConvertUpdateSequence(session, pendingNewRow);
+                boolean done = false;
+                boolean fireRow = table.fireRow();
+                if (fireRow) {
+                    done = fireBeforeRow(table, null, pendingNewRow);
+                }
+                if (pendingException != null) {
+                    clearRow();
+                    return;
+                }
+                preparedFireRow = fireRow;
+                if (done) {
+                    rowCompleted = true;
+                    return;
+                }
+                rowPrepared = true;
+            }
+            final boolean fireRow = preparedFireRow;
+            beginRowOperation();
+            rowSavepoint = session.getTransaction().getSavepointId();
+            onPendingOperationStart();
+            boolean[] completed = new boolean[1];
+            try {
+                table.addRow(session, pendingNewRow, ar -> {
+                    if (completed[0]) {
+                        return;
+                    }
+                    completed[0] = true;
+                    if (isWaitOrRetryResult(ar)) {
+                        if (!rollbackRowSavepoint()) {
+                            clearRow();
+                            onRowOperationComplete();
+                            onPendingOperationComplete(new AsyncResult<>(pendingException));
+                            return;
+                        }
+                        onRowOperationRetry();
+                    } else {
+                        if (fireRow && ar.isSucceeded() && pendingException == null) {
+                            fireAfterRow(table, null, pendingNewRow);
+                        }
+                        if (ar.isSucceeded() && pendingException == null) {
+                            rowCompleted = true;
+                        } else {
+                            clearRow();
+                        }
+                        if (ar.isSucceeded() && pendingException != null) {
+                            ar = new AsyncResult<>(pendingException);
+                        }
+                        onRowOperationComplete();
                     }
                     onPendingOperationComplete(ar);
                 });
+            } catch (Throwable t) {
+                if (!completed[0]) {
+                    if (t == DbObjectLock.LOCKED_EXCEPTION) {
+                        if (!rollbackRowSavepoint()) {
+                            clearRow();
+                            onRowOperationComplete();
+                            onPendingOperationComplete(new AsyncResult<>(pendingException));
+                        } else {
+                            onRowOperationRetry();
+                            onPendingOperationAbortedForRetry();
+                        }
+                    } else {
+                        clearRow();
+                        onRowOperationComplete();
+                        onPendingOperationComplete(new AsyncResult<>(t));
+                    }
+                }
+                throw t;
             }
         }
 
         protected abstract void merSert(Row row);
 
+        // 只有最简单的单表 QFlat/QDistinct 才直接流式写到目标；复杂查询改走 LocalResult
+        // 物化后再逐行消费，避免等待/重试中断算子内部状态。
+        private boolean canStreamQueryToTarget() {
+            Query q = merSertStatement.query;
+            if (!(q instanceof Select)) {
+                return false;
+            }
+            Select sel = (Select) q;
+            if (!optimizeInsertFromSelect()
+                    || !session.getDatabase().getSettings().optimizeInsertFromSelect) {
+                return false;
+            }
+            if (!sel.isDistinctQuery() && sel.isDistinct()) {
+                return false;
+            }
+            if (sel.isForUpdate() || sel.isQuickAggregateQuery() || sel.hasWindowFunctions()
+                    || sel.isGroupQuery() || sel.isGroupSortedQuery()
+                    || sel.getSortOrder() != null || sel.getLimit() != null
+                    || sel.getOffset() != null) {
+                return false;
+            }
+            TableFilter tf = sel.getTopTableFilter();
+            if (tf == null || tf.getJoin() != null || tf.getNestedJoin() != null) {
+                return false;
+            }
+            return true;
+        }
+
+        // 流式查询的当前源行已经完成投影，如果目标插入 wait/retry 暂停，
+        // 恢复查询时要把源游标前移一行，避免重新计算 SELECT 表达式（如 NEXTVAL）或重复输出。
+        // QDistinct 的游标在产生输出前已经前进，恢复时直接 next() 即可。
+        private void advanceStreamingQuerySourceRow() {
+            Query q = merSertStatement.query;
+            if (!(q instanceof Select)) {
+                return;
+            }
+            Select sel = (Select) q;
+            if (!canStreamQueryToTarget() || sel.isDistinctQuery()) {
+                return;
+            }
+            sel.getTopTableFilter().next();
+        }
+
         // 以下实现ResultTarget接口，可以在执行查询时，边查边增加新记录
         @Override
         public boolean addRow(Value[] values) {
-            merSert(createNewRow(values));
+            if (rowStarted || pendingSelectValues != null) {
+                // 前一行还没完成(理论上查询已经被挂起)，让出控制权等它重试/回调完成
+                ensureYieldStatus();
+                throw DbObjectLock.LOCKED_EXCEPTION;
+            }
+            Row row;
+            try {
+                row = createNewRow(values);
+            } catch (RuntimeException e) {
+                if (e == DbObjectLock.LOCKED_EXCEPTION) {
+                    pendingSelectValues = copyValues(values);
+                    ensureYieldStatus();
+                    advanceStreamingQuerySourceRow();
+                }
+                throw e;
+            }
+            pendingRow = row;
+            rowStarted = true;
+            rowCompleted = false;
+            rowPrepared = false;
+            preparedFireRow = false;
+            rowSavepoint = -1;
+            try {
+                merSert(row);
+            } catch (RuntimeException e) {
+                if (e == DbObjectLock.LOCKED_EXCEPTION) {
+                    ensureYieldStatus();
+                    advanceStreamingQuerySourceRow();
+                }
+                throw e;
+            }
+            if (pendingException != null) {
+                Throwable t = pendingException;
+                if (t instanceof RuntimeException) {
+                    throw (RuntimeException) t;
+                }
+                throw DbException.convert(t);
+            }
+            if (rowRetry) {
+                ensureYieldStatus();
+                advanceStreamingQuerySourceRow();
+                throw DbObjectLock.LOCKED_EXCEPTION;
+            }
+            if (rowInProgress) {
+                // 查询算子忽略 addRow 的返回值，必须用控制异常中断本次 run 才能等异步回调；
+                // 当前行已保留在 pendingRow，源游标前移后恢复查询不会重复处理这一行。
+                ensureYieldStatus();
+                advanceStreamingQuerySourceRow();
+                throw DbObjectLock.LOCKED_EXCEPTION;
+            }
+            clearRow();
             if (yieldIfNeeded(updateCount + 1)) {
                 return true;
             }

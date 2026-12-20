@@ -26,6 +26,7 @@ public class AlterUser extends UserStatement {
 
     private int type;
     private User user;
+    private String userName;
     private String newName;
     private boolean admin;
 
@@ -46,6 +47,10 @@ public class AlterUser extends UserStatement {
         this.user = user;
     }
 
+    public void setUserName(String userName) {
+        this.userName = userName;
+    }
+
     public void setNewName(String newName) {
         this.newName = newName;
     }
@@ -60,6 +65,17 @@ public class AlterUser extends UserStatement {
         DbObjectLock lock = db.tryExclusiveAuthLock(session);
         if (lock == null)
             return -1;
+        if (user == null) {
+            user = GrantRevoke.findCurrentUser(session, db, userName);
+            if (user == null) {
+                throw DbException.get(ErrorCode.USER_NOT_FOUND_1, userName);
+            }
+        }
+        db.checkObjectLiveForDdl(session, user);
+        final User trackedUser = user;
+        final User.InPlaceState inPlaceState = trackedUser.captureInPlaceState();
+        db.trackInPlaceObjectUpdate(session, trackedUser, lock,
+                () -> trackedUser.restoreInPlaceState(inPlaceState), null);
 
         switch (type) {
         case SQLStatement.ALTER_USER_SET_PASSWORD:
@@ -73,13 +89,20 @@ public class AlterUser extends UserStatement {
             }
             db.updateMeta(session, user);
             break;
-        case SQLStatement.ALTER_USER_RENAME:
+        case SQLStatement.ALTER_USER_RENAME: {
             session.getUser().checkAdmin();
-            if (db.findUser(session, newName) != null || newName.equals(user.getName())) {
+            if (GrantRevoke.findCurrentUser(session, db, newName) != null
+                    || newName.equals(user.getName())) {
                 throw DbException.get(ErrorCode.USER_ALREADY_EXISTS_1, newName);
             }
+            if (GrantRevoke.findCurrentRole(session, db, newName) != null) {
+                throw DbException.get(ErrorCode.ROLE_ALREADY_EXISTS_1, newName);
+            }
+            String oldName = user.getName();
             db.renameDatabaseObject(session, user, newName, lock);
+            GrantRevoke.renameGrantor(session, db, oldName, newName, lock);
             break;
+        }
         case SQLStatement.ALTER_USER_ADMIN:
             session.getUser().checkAdmin();
             if (!admin) {

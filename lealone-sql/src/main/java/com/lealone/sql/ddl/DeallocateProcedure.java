@@ -25,6 +25,12 @@ public class DeallocateProcedure extends DefinitionStatement {
         return SQLStatement.DEALLOCATE;
     }
 
+    @Override
+    public boolean isDDL() {
+        // DEALLOCATE只移除会话级prepared statement，不产生DDL副作用。
+        return false;
+    }
+
     public void setProcedureName(String name) {
         this.procedureName = name;
     }

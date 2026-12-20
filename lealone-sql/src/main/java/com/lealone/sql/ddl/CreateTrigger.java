@@ -6,6 +6,7 @@
 package com.lealone.sql.ddl;
 
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.Database;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.api.Trigger;
@@ -15,6 +16,7 @@ import com.lealone.db.schema.TriggerObject;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Table;
 import com.lealone.sql.SQLStatement;
+import com.lealone.transaction.Transaction;
 
 /**
  * This class represents the statement
@@ -106,7 +108,18 @@ public class CreateTrigger extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        if (schema.findTrigger(session, triggerName) != null) {
+        Table table = schema.getTableOrViewForDdl(session, tableName);
+        boolean localTemp = table.isTemporary() && !table.isGlobalTemporary();
+        if (localTemp) {
+            if (session.findLocalTempTrigger(triggerName) != null
+                    || schema.findTriggerForDdl(session, triggerName) != null) {
+                if (ifNotExists) {
+                    return 0;
+                }
+                throw DbException.get(ErrorCode.TRIGGER_ALREADY_EXISTS_1, triggerName);
+            }
+        } else if (schema.findTriggerForDdl(session, triggerName) != null
+                || session.findLocalTempTrigger(triggerName) != null) {
             if (ifNotExists) {
                 return 0;
             }
@@ -116,7 +129,6 @@ public class CreateTrigger extends SchemaStatement {
             throw DbException.get(ErrorCode.TRIGGER_SELECT_AND_ROW_BASED_NOT_SUPPORTED, triggerName);
         }
         int id = getObjectId();
-        Table table = schema.getTableOrView(session, tableName);
         TriggerObject trigger = new TriggerObject(schema, id, triggerName, table);
         trigger.setInsteadOf(insteadOf);
         trigger.setBefore(before);
@@ -130,8 +142,41 @@ public class CreateTrigger extends SchemaStatement {
         } else {
             trigger.setTriggerSource(triggerSource, force);
         }
+        final Transaction handlerOwner = session.getTransaction();
+        final long handlerCommandSerial = session.getCurrentCommandSerial();
+        if (localTemp) {
+            session.getDatabase().registerObjectIdOwner(trigger);
+            session.addLocalTempTrigger(trigger);
+            table.addTrigger(trigger);
+            final int triggerId = trigger.getId();
+            final long triggerToken = session.getDatabase().getObjectIdToken(triggerId);
+            lock.addHandler(ar -> {
+                if (!session.isCommandValid(handlerCommandSerial)) {
+                    return;
+                }
+                if (!Database.isHandlerCommitted(session, handlerOwner, ar)) {
+                    session.removeLocalTempTrigger(trigger);
+                    if (trigger.getTable() == table) {
+                        table.removeTrigger(trigger);
+                    }
+                    trigger.invalidate();
+                    if (triggerId > 0) {
+                        try {
+                            session.getDatabase().clearObjectId(triggerId, trigger, triggerToken);
+                        } catch (Throwable ignore) {
+                        }
+                    }
+                }
+            });
+            return 0;
+        }
         lock.addHandler(ar -> {
-            if (ar.isSucceeded())
+            if (!session.isCommandValid(handlerCommandSerial)) {
+                return;
+            }
+            if (Database.isHandlerCommitted(session, handlerOwner, ar)
+                    && !trigger.isInvalid()
+                    && trigger.getTable() == table)
                 table.addTrigger(trigger);
         });
         schema.add(session, trigger, lock);

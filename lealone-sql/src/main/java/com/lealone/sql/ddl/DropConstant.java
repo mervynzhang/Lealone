@@ -50,7 +50,7 @@ public class DropConstant extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        Constant constant = schema.findConstant(session, constantName);
+        Constant constant = schema.findConstantForDdl(session, constantName);
         if (constant == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.CONSTANT_NOT_FOUND_1, constantName);

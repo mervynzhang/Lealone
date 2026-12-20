@@ -14,7 +14,6 @@ import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Column;
 import com.lealone.db.table.Table;
 import com.lealone.sql.SQLStatement;
-import com.lealone.sql.expression.Expression;
 import com.lealone.sql.optimizer.SingleColumnResolver;
 
 /**
@@ -58,19 +57,44 @@ public class AlterTableRenameColumn extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        table.checkSupportAlter();
-        // we need to update CHECK constraint
-        // since it might reference the name of the column
-        Expression newCheckExpr = (Expression) column.getCheckConstraint(session, newName);
-        table.renameColumn(column, newName);
-        column.removeCheckConstraint();
-        SingleColumnResolver resolver = new SingleColumnResolver(column);
-        column.addCheckConstraint(session, newCheckExpr, resolver);
-        table.setModified();
         Database db = session.getDatabase();
+        db.checkObjectLiveForDdl(session, table);
+        db.trackInPlaceObjectUpdate(session, table, lock);
+        table.checkSupportAlter();
+        String oldName = column.getName();
+        long identity = column.getIdentity();
+        Column snapshot = column.getClone();
+        table.addDdlAction(session, lock, () -> {
+            Column current = table.findColumnByIdentity(identity);
+            if (current != null) {
+                current.restoreFromSnapshot(snapshot);
+                if (!oldName.equals(current.getName())) {
+                    table.renameColumn(current, oldName);
+                }
+            }
+            db.getNextModificationMetaId();
+            table.setModified();
+        }, null);
+        try {
+            table.renameColumn(column, newName);
+            // Re-map all column-level CHECK constraints while preserving each
+            // constraint's individual ENFORCED / NOT ENFORCED state.
+            column.renameCheckConstraints(session, newName, new SingleColumnResolver(column));
+        } catch (RuntimeException e) {
+            column.restoreFromSnapshot(snapshot);
+            if (!oldName.equals(column.getName())) {
+                table.renameColumn(column, oldName);
+            }
+            throw e;
+        }
+        table.setModified();
         db.updateMeta(session, table);
-        for (DbObject child : table.getChildren()) {
+        for (DbObject child : table.getChildren(session)) {
             if (child.getCreateSQL() != null) {
+                // renameColumn/renameCheckConstraints mutate index and
+                // constraint column metadata in place; track them so a
+                // concurrent DROP cannot leave orphaned meta rows.
+                db.trackInPlaceObjectUpdate(session, child, lock);
                 db.updateMeta(session, child);
             }
         }

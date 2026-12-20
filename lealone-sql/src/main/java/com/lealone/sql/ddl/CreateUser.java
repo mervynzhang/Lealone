@@ -63,10 +63,10 @@ public class CreateUser extends UserStatement {
         if (lock == null)
             return -1;
 
-        if (db.findRole(session, userName) != null) {
+        if (GrantRevoke.findCurrentRole(session, db, userName) != null) {
             throw DbException.get(ErrorCode.ROLE_ALREADY_EXISTS_1, userName);
         }
-        if (db.findUser(session, userName) != null) {
+        if (GrantRevoke.findCurrentUser(session, db, userName) != null) {
             if (ifNotExists) {
                 return 0;
             }

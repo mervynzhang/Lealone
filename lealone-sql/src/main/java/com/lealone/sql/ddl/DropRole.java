@@ -54,12 +54,13 @@ public class DropRole extends AuthStatement {
         if (roleName.equals(Constants.PUBLIC_ROLE_NAME)) {
             throw DbException.get(ErrorCode.ROLE_CAN_NOT_BE_DROPPED_1, roleName);
         }
-        Role role = db.findRole(session, roleName);
+        Role role = GrantRevoke.findCurrentRole(session, db, roleName);
         if (role == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.ROLE_NOT_FOUND_1, roleName);
             }
         } else {
+            GrantRevoke.clearGrantor(session, db, role.getName(), lock);
             db.removeDatabaseObject(session, role, lock);
         }
         return 0;

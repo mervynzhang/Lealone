@@ -7,11 +7,13 @@ package com.lealone.sql.ddl;
 
 import com.lealone.common.exceptions.DbException;
 import com.lealone.db.Database;
+import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.schema.Schema;
 import com.lealone.db.session.ServerSession;
 import com.lealone.sql.SQLStatement;
+import com.lealone.transaction.Transaction;
 
 /**
  * This class represents the statement
@@ -50,7 +52,7 @@ public class DropSchema extends DefinitionStatement {
         if (lock == null)
             return -1;
 
-        Schema schema = db.findSchema(session, schemaName);
+        Schema schema = db.findSchemaForDdl(session, schemaName);
         if (schema == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1, schemaName);
@@ -59,7 +61,37 @@ public class DropSchema extends DefinitionStatement {
             if (!schema.canDrop()) {
                 throw DbException.get(ErrorCode.SCHEMA_CAN_NOT_BE_DROPPED_1, schemaName);
             }
-            db.removeDatabaseObject(session, schema, lock);
+            if (schema.isDroppingByOther(session)) {
+                throw DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1, schemaName);
+            }
+            Transaction dropTx = schema.beginDrop(session);
+            // 与CREATE/ALTER按schema对象类型串行化。若已有更早开始的事务持有
+            // 某类DDL锁则跳过并在提交时reconcile(不能阻塞等待，否则与旧事务
+            // 形成单线程/回滚语义死锁)；并发抢占释放锁时返回LOCK_WAIT让本语句yield。
+            boolean[] skippedTypes = new boolean[DbObjectType.TYPES.length];
+            int lockResult = schema.tryExclusiveLockForAllForDrop(session, skippedTypes);
+            if (lockResult == Schema.LOCK_WAIT) {
+                schema.clearDropTransaction(dropTx);
+                return -1;
+            }
+            if (skippedTypes[DbObjectType.TABLE_OR_VIEW.value]) {
+                // 表类型锁被其它活动事务持有(ALTER TABLE等)时，表上的
+                // INDEX/CONSTRAINT/TRIGGER/SEQUENCE元数据行/内存结构也可能
+                // 正被该事务更新，不能在这里直接删除/失效；一并延迟到持有者结束。
+                skippedTypes[DbObjectType.INDEX.value] = true;
+                skippedTypes[DbObjectType.CONSTRAINT.value] = true;
+                skippedTypes[DbObjectType.TRIGGER.value] = true;
+                skippedTypes[DbObjectType.SEQUENCE.value] = true;
+            }
+            schema.setDropSkippedTypes(skippedTypes);
+            try {
+                db.removeDatabaseObject(session, schema, lock);
+            } catch (RuntimeException e) {
+                schema.clearDropTransaction(dropTx);
+                throw e;
+            } finally {
+                schema.clearDropSkippedTypes();
+            }
         }
         return 0;
     }

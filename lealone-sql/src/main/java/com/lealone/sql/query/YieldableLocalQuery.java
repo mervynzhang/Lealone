@@ -15,6 +15,9 @@ public class YieldableLocalQuery extends YieldableQueryBase {
     public YieldableLocalQuery(StatementBase statement, int maxRows, boolean scrollable,
             AsyncResultHandler<Result> asyncHandler) {
         super(statement, maxRows, scrollable, asyncHandler);
+        if (statement.getTableFilter() != null) {
+            pinTableLayout(statement.getTableFilter().getTable());
+        }
     }
 
     @Override

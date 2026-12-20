@@ -61,7 +61,7 @@ public class DropView extends SchemaStatement {
         if (lock == null)
             return -1;
 
-        Table view = schema.findTableOrView(session, viewName);
+        Table view = schema.findTableOrViewForDdl(session, viewName);
         if (view == null) {
             if (!ifExists) {
                 throw DbException.get(ErrorCode.VIEW_NOT_FOUND_1, viewName);
@@ -73,7 +73,7 @@ public class DropView extends SchemaStatement {
             session.getUser().checkRight(view, Right.ALL);
 
             if (dropAction == ConstraintReferential.RESTRICT) {
-                for (DbObject child : view.getChildren()) {
+                for (DbObject child : ((Table) view).getChildren(session)) {
                     if (child instanceof TableView) {
                         throw DbException.get(ErrorCode.CANNOT_DROP_2, viewName, child.getName());
                     }

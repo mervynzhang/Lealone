@@ -34,6 +34,7 @@ import com.lealone.sql.StatementBase;
 import com.lealone.sql.expression.Expression;
 import com.lealone.sql.expression.condition.Comparison;
 import com.lealone.sql.expression.condition.ConditionAndOr;
+import com.lealone.sql.expression.function.FunctionTable;
 import com.lealone.sql.query.Select;
 import com.lealone.storage.page.PageKey;
 
@@ -382,6 +383,12 @@ public class TableFilter extends ColumnResolverBase {
                     }
                     state = currentSearchRow == null ? AFTER_LAST : FOUND;
                 } else {
+                    // 游标已经到末尾，清掉旧行快照；否则 INSERT...SELECT 在最后一行
+                    // wait/retry 后重试时 getRow() 仍会返回最后一行，导致 QFlat 重新
+                    // 计算一次 SELECT 表达式（例如额外消费 NEXTVAL）。
+                    current = null;
+                    currentSearchRow = null;
+                    rowSnapshot = null;
                     state = AFTER_LAST;
                 }
             }
@@ -649,24 +656,22 @@ public class TableFilter extends ColumnResolverBase {
             return buff.toString();
         }
         buff.append(table.getSQL());
+        String[] columnNames = getDerivedColumnNames();
         if (alias != null) {
             buff.append(' ').append(session.getDatabase().quoteIdentifier(alias));
-        } else if (isDerivedTable()) {
+        } else if (columnNames != null) {
             // 派生表的列别名列表必须跟在别名后面，没有别名时补一个
             buff.append(' ').append(session.getDatabase().quoteIdentifier(table.getName()));
         }
-        if (isDerivedTable()) {
+        if (columnNames != null) {
             // 派生表的列别名列表也要出现在SQL里，否则重新编译时列名就丢了
-            String[] columnNames = ((TableView) table).getColumnNames();
-            if (columnNames != null) {
-                buff.append('(');
-                for (int i = 0; i < columnNames.length; i++) {
-                    if (i > 0)
-                        buff.append(", ");
-                    buff.append(session.getDatabase().quoteIdentifier(columnNames[i]));
-                }
-                buff.append(')');
+            buff.append('(');
+            for (int i = 0; i < columnNames.length; i++) {
+                if (i > 0)
+                    buff.append(", ");
+                buff.append(session.getDatabase().quoteIdentifier(columnNames[i]));
             }
+            buff.append(')');
         }
         if (index != null) {
             buff.append('\n');
@@ -708,9 +713,14 @@ public class TableFilter extends ColumnResolverBase {
     }
 
     // 派生表(临时的视图)支持列别名列表，如 (SELECT 1, 2) t(a, b)
-    private boolean isDerivedTable() {
-        return table instanceof TableView && table.isTemporary()
-                && ((TableView) table).getColumnNames() != null;
+    private String[] getDerivedColumnNames() {
+        if (table instanceof TableView) {
+            return table.isTemporary() ? ((TableView) table).getColumnNames() : null;
+        }
+        if (table instanceof FunctionTable) {
+            return ((FunctionTable) table).getColumnAliases();
+        }
+        return null;
     }
 
     /**

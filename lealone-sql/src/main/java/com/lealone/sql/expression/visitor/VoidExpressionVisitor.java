@@ -31,6 +31,7 @@ import com.lealone.sql.expression.condition.ConditionExists;
 import com.lealone.sql.expression.condition.ConditionIn;
 import com.lealone.sql.expression.condition.ConditionInConstantSet;
 import com.lealone.sql.expression.condition.ConditionInSelect;
+import com.lealone.sql.expression.condition.ConditionIsJson;
 import com.lealone.sql.expression.condition.ConditionNot;
 import com.lealone.sql.expression.function.Function;
 import com.lealone.sql.expression.function.JavaFunction;
@@ -174,6 +175,12 @@ public class VoidExpressionVisitor extends ExpressionVisitorBase<Void> {
     }
 
     @Override
+    public Void visitConditionIsJson(ConditionIsJson e) {
+        e.getExpression().accept(this);
+        return null;
+    }
+
+    @Override
     public Void visitConditionNot(ConditionNot e) {
         e.getCondition().accept(this);
         return null;
@@ -183,6 +190,12 @@ public class VoidExpressionVisitor extends ExpressionVisitorBase<Void> {
     public Void visitWindowFunction(WindowFunction e) {
         if (e.getOn() != null)
             e.getOn().accept(this);
+        if (e.getOffset() != null)
+            e.getOffset().accept(this);
+        if (e.getDefaultValue() != null)
+            e.getDefaultValue().accept(this);
+        if (e.getNth() != null)
+            e.getNth().accept(this);
         if (e.getPartitionBy() != null) {
             for (Expression e2 : e.getPartitionBy()) {
                 e2.accept(this);
