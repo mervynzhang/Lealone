@@ -221,6 +221,24 @@ public class JdbcResultSet extends JdbcWrapper implements ResultSet {
     }
 
     /**
+     * Marks this result set closed and releases local references without
+     * invoking Result.close()/Command.close(). Used only for the bounded
+     * snapshot-failure fallback from a caller thread, where a remote result
+     * close would send a protocol packet from the wrong thread.
+     */
+    void closeLocalOnly() {
+        if (result != null) {
+            columnCount = 0;
+            result = null;
+            stat = null;
+            conn = null;
+            insertRow = null;
+            updateRow = null;
+            command = null;
+        }
+    }
+
+    /**
      * Returns the statement that created this object.
      *
      * @return the statement or prepared statement, or null if created by a

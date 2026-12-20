@@ -8,29 +8,89 @@ package com.lealone.net;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.MapUtils;
 import com.lealone.common.util.ShutdownHookUtils;
 import com.lealone.db.ConnectionSetting;
 import com.lealone.db.Constants;
 import com.lealone.db.async.AsyncCallback;
+import com.lealone.db.async.AsyncHandler;
+import com.lealone.db.async.AsyncResult;
+import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.async.Future;
 import com.lealone.db.scheduler.Scheduler;
 
 public abstract class NetClientBase implements NetClient {
 
+    // Wraps a callback so a misbehaving connection setup (or a late catch block)
+    // can never complete the same createConnection future twice. AsyncCallback
+    // implementations intentionally allow multiple setAsyncResult calls for
+    // replication scenarios, so the once guarantee belongs at this API boundary.
+    private static final class OnceAsyncCallback<T> extends AsyncCallback<T> {
+        private final AsyncCallback<T> delegate;
+        private final AtomicBoolean completed = new AtomicBoolean();
+
+        OnceAsyncCallback(AsyncCallback<T> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        protected T await(long timeoutMillis) {
+            return delegate.get(timeoutMillis);
+        }
+
+        @Override
+        public void setAsyncResult(AsyncResult<T> asyncResult) {
+            if (completed.compareAndSet(false, true))
+                delegate.setAsyncResult(asyncResult);
+        }
+
+        @Override
+        public void setDbException(DbException e, boolean cancel) {
+            if (completed.compareAndSet(false, true))
+                delegate.setDbException(e, cancel);
+        }
+
+        @Override
+        public AsyncResult<T> getAsyncResult() {
+            return delegate.getAsyncResult();
+        }
+
+        @Override
+        public Future<T> onSuccess(AsyncHandler<T> handler) {
+            delegate.onSuccess(handler);
+            return this;
+        }
+
+        @Override
+        public Future<T> onFailure(AsyncHandler<Throwable> handler) {
+            delegate.onFailure(handler);
+            return this;
+        }
+
+        @Override
+        public Future<T> onComplete(AsyncResultHandler<T> handler) {
+            delegate.onComplete(handler);
+            return this;
+        }
+    }
+
+    private final Thread shutdownHook;
+
     public NetClientBase() {
-        ShutdownHookUtils.addShutdownHook(this, () -> {
+        shutdownHook = ShutdownHookUtils.addShutdownHook(this, () -> {
             close();
         });
     }
 
     // 使用InetSocketAddress为key而不是字符串，是因为像localhost和127.0.0.1这两种不同格式实际都是同一个意思，
     // 如果用字符串，就会产生两条AsyncConnection，这是没必要的。
-    private final Map<InetSocketAddress, AsyncConnectionPool> asyncConnections = new HashMap<>();
+    private final Map<InetSocketAddress, AsyncConnectionPool> asyncConnections = new ConcurrentHashMap<>();
+    private final Object poolLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     protected abstract void createConnectionInternal(Map<String, String> config, NetNode node, //
@@ -43,7 +103,8 @@ public abstract class NetClientBase implements NetClient {
         InetSocketAddress inetSocketAddress = node.getInetSocketAddress();
         AsyncConnection asyncConnection = getConnection(config, inetSocketAddress);
         if (asyncConnection == null) {
-            AsyncCallback<AsyncConnection> ac = AsyncCallback.create(true);
+            AsyncCallback<AsyncConnection> ac = new OnceAsyncCallback<>(
+                    AsyncCallback.create(true));
             createConnectionInternal(config, node, connectionManager, ac, scheduler);
             return ac;
         } else {
@@ -53,25 +114,40 @@ public abstract class NetClientBase implements NetClient {
 
     @Override
     public AsyncConnection getConnection(InetSocketAddress inetSocketAddress) {
-        AsyncConnectionPool pool = asyncConnections.get(inetSocketAddress);
-        return pool == null ? null : pool.getConnection();
+        if (inetSocketAddress == null) {
+            return null;
+        }
+        synchronized (poolLock) {
+            AsyncConnectionPool pool = asyncConnections.get(inetSocketAddress);
+            return pool == null ? null : pool.getConnection();
+        }
     }
 
     private AsyncConnection getConnection(Map<String, String> config,
             InetSocketAddress inetSocketAddress) {
-        AsyncConnectionPool pool = asyncConnections.get(inetSocketAddress);
-        return pool == null ? null : pool.getConnection(config);
+        if (inetSocketAddress == null) {
+            return null;
+        }
+        synchronized (poolLock) {
+            AsyncConnectionPool pool = asyncConnections.get(inetSocketAddress);
+            return pool == null ? null : pool.getConnection(config);
+        }
     }
 
     @Override
     public void removeConnection(AsyncConnection conn) {
         if (conn == null)
             return;
-        AsyncConnectionPool pool = asyncConnections.get(conn.getInetSocketAddress());
-        if (pool != null) {
-            pool.removeConnection(conn);
-            if (pool.isEmpty()) {
-                asyncConnections.remove(conn.getInetSocketAddress());
+        InetSocketAddress address = conn.getInetSocketAddress();
+        if (address != null) {
+            synchronized (poolLock) {
+                AsyncConnectionPool pool = asyncConnections.get(address);
+                if (pool != null) {
+                    pool.removeConnection(conn);
+                    if (pool.isEmpty()) {
+                        asyncConnections.remove(address, pool);
+                    }
+                }
             }
         }
         if (!conn.isClosed())
@@ -80,7 +156,12 @@ public abstract class NetClientBase implements NetClient {
 
     @Override
     public void removeConnection(InetSocketAddress inetSocketAddress) {
-        AsyncConnectionPool pool = asyncConnections.remove(inetSocketAddress);
+        if (inetSocketAddress == null)
+            return;
+        AsyncConnectionPool pool;
+        synchronized (poolLock) {
+            pool = asyncConnections.remove(inetSocketAddress);
+        }
         if (pool != null) {
             pool.close();
         }
@@ -88,15 +169,18 @@ public abstract class NetClientBase implements NetClient {
 
     @Override
     public void addConnection(InetSocketAddress inetSocketAddress, AsyncConnection conn) {
-        checkClosed();
-        AsyncConnectionPool pool = asyncConnections.get(inetSocketAddress);
-        if (pool == null) {
-            pool = new AsyncConnectionPool();
-            AsyncConnectionPool old = asyncConnections.putIfAbsent(inetSocketAddress, pool);
-            if (old != null)
-                pool = old;
+        if (inetSocketAddress == null) {
+            throw new IllegalArgumentException("inetSocketAddress is null");
         }
-        pool.addConnection(conn);
+        synchronized (poolLock) {
+            checkClosed();
+            AsyncConnectionPool pool = asyncConnections.get(inetSocketAddress);
+            if (pool == null) {
+                pool = new AsyncConnectionPool();
+                asyncConnections.put(inetSocketAddress, pool);
+            }
+            pool.addConnection(conn);
+        }
     }
 
     @Override
@@ -106,12 +190,23 @@ public abstract class NetClientBase implements NetClient {
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true))
-            return;
-        for (AsyncConnectionPool pool : asyncConnections.values()) {
+        java.util.ArrayList<AsyncConnectionPool> pools;
+        synchronized (poolLock) {
+            if (!closed.compareAndSet(false, true))
+                return;
+            pools = new java.util.ArrayList<>(asyncConnections.values());
+            asyncConnections.clear();
+        }
+        if (shutdownHook != null) {
+            try {
+                Runtime.getRuntime().removeShutdownHook(shutdownHook);
+            } catch (IllegalStateException ignore) {
+                // JVM is already shutting down
+            }
+        }
+        for (AsyncConnectionPool pool : pools) {
             pool.close();
         }
-        asyncConnections.clear();
     }
 
     protected void checkClosed() {

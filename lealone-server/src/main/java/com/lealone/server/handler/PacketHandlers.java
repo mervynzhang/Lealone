@@ -7,9 +7,12 @@ package com.lealone.server.handler;
 
 import java.util.List;
 
+import com.lealone.common.exceptions.DbException;
+import com.lealone.db.api.ErrorCode;
 import com.lealone.db.command.CommandParameter;
 import com.lealone.db.result.Result;
 import com.lealone.db.session.ServerSession;
+import com.lealone.db.table.Table;
 import com.lealone.db.value.Value;
 import com.lealone.server.protocol.Packet;
 import com.lealone.server.protocol.PacketType;
@@ -52,15 +55,20 @@ public class PacketHandlers {
     private static abstract class UpdateBase<P extends Packet> implements PacketHandler<P> {
 
         protected void createYieldableUpdate(PacketHandleTask task, PreparedSQLStatement stmt) {
-            PreparedSQLStatement.Yieldable<?> yieldable = stmt.createYieldableUpdate(ar -> {
-                if (ar.isSucceeded()) {
-                    int updateCount = ar.getResult();
-                    task.sendResponse(createAckPacket(task, updateCount));
-                } else {
-                    task.sendError(ar.getCause());
-                }
-            });
-            task.submitYieldableCommand(yieldable);
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement.Yieldable<?> yieldable = stmt.createYieldableUpdate(ar -> {
+                    if (ar.isSucceeded()) {
+                        int updateCount = ar.getResult();
+                        task.sendResponse(createAckPacket(task, updateCount));
+                    } else {
+                        task.sendError(ar.getCause());
+                    }
+                });
+                task.submitYieldableCommand(yieldable);
+            } finally {
+                Table.unlockLayoutPrepare();
+            }
         }
 
         protected Packet createAckPacket(PacketHandleTask task, int updateCount) {
@@ -71,9 +79,14 @@ public class PacketHandlers {
     static abstract class UpdatePacketHandler<P extends StatementUpdate> extends UpdateBase<P> {
 
         protected Packet handlePacket(PacketHandleTask task, StatementUpdate packet) {
-            PreparedSQLStatement stmt = prepareStatement(task, packet.sql, -1);
-            createYieldableUpdate(task, stmt);
-            return null;
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement stmt = prepareStatement(task, packet.sql, -1);
+                createYieldableUpdate(task, stmt);
+                return null;
+            } finally {
+                Table.unlockLayoutPrepare();
+            }
         }
     }
 
@@ -81,10 +94,19 @@ public class PacketHandlers {
             extends UpdateBase<P> {
 
         protected Packet handlePacket(PacketHandleTask task, PreparedStatementUpdate packet) {
-            PreparedSQLStatement stmt = getPreparedSQLStatementFromCache(task, packet.commandId,
-                    packet.parameters);
-            createYieldableUpdate(task, stmt);
-            return null;
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement stmt = getPreparedSQLStatementFromCache(task,
+                        packet.commandId, packet.parameters);
+                if (stmt == null) {
+                    task.sendError(DbException.get(ErrorCode.OBJECT_CLOSED));
+                    return null;
+                }
+                createYieldableUpdate(task, stmt);
+                return null;
+            } finally {
+                Table.unlockLayoutPrepare();
+            }
         }
     }
 
@@ -92,30 +114,35 @@ public class PacketHandlers {
 
         protected void createYieldableQuery(PacketHandleTask task, PreparedSQLStatement stmt,
                 QueryPacket packet) {
-            PreparedSQLStatement.Yieldable<?> yieldable;
-            if (stmt.isQuery()) {
-                yieldable = stmt.createYieldableQuery(packet.maxRows, packet.scrollable, ar -> {
-                    if (ar.isSucceeded()) {
-                        Result result = ar.getResult();
-                        sendResult(task, packet, result, result.getRowCount(),
-                                result.getVisibleColumnCount());
-                    } else {
-                        task.sendError(ar.getCause());
-                    }
-                });
-            } else {
-                // 从lealone 8.0.0开始可以用executeQuery执行JdbcStatement.execute
-                // 如果返回的RowCount为-2，就代表是一条非查询语句
-                yieldable = stmt.createYieldableUpdate(ar -> {
-                    if (ar.isSucceeded()) {
-                        int updateCount = ar.getResult();
-                        sendResult(task, packet, null, -2, updateCount);
-                    } else {
-                        task.sendError(ar.getCause());
-                    }
-                });
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement.Yieldable<?> yieldable;
+                if (stmt.isQuery()) {
+                    yieldable = stmt.createYieldableQuery(packet.maxRows, packet.scrollable, ar -> {
+                        if (ar.isSucceeded()) {
+                            Result result = ar.getResult();
+                            sendResult(task, packet, result, result.getRowCount(),
+                                    result.getVisibleColumnCount());
+                        } else {
+                            task.sendError(ar.getCause());
+                        }
+                    });
+                } else {
+                    // 从lealone 8.0.0开始可以用executeQuery执行JdbcStatement.execute
+                    // 如果返回的RowCount为-2，就代表是一条非查询语句
+                    yieldable = stmt.createYieldableUpdate(ar -> {
+                        if (ar.isSucceeded()) {
+                            int updateCount = ar.getResult();
+                            sendResult(task, packet, null, -2, updateCount);
+                        } else {
+                            task.sendError(ar.getCause());
+                        }
+                    });
+                }
+                task.submitYieldableCommand(yieldable);
+            } finally {
+                Table.unlockLayoutPrepare();
             }
-            task.submitYieldableCommand(yieldable);
         }
 
         protected void sendResult(PacketHandleTask task, QueryPacket packet, Result result, int rowCount,
@@ -145,9 +172,14 @@ public class PacketHandlers {
     static abstract class QueryPacketHandler<P extends StatementQuery> extends QueryBase<P> {
 
         protected Packet handlePacket(PacketHandleTask task, StatementQuery packet) {
-            PreparedSQLStatement stmt = prepareStatement(task, packet.sql, packet.fetchSize);
-            createYieldableQuery(task, stmt, packet);
-            return null;
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement stmt = prepareStatement(task, packet.sql, packet.fetchSize);
+                createYieldableQuery(task, stmt, packet);
+                return null;
+            } finally {
+                Table.unlockLayoutPrepare();
+            }
         }
     }
 
@@ -155,10 +187,19 @@ public class PacketHandlers {
             extends QueryBase<P> {
 
         protected Packet handlePacket(PacketHandleTask task, PreparedStatementQuery packet) {
-            PreparedSQLStatement stmt = getPreparedSQLStatementFromCache(task, packet.commandId,
-                    packet.parameters);
-            createYieldableQuery(task, stmt, packet);
-            return null;
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement stmt = getPreparedSQLStatementFromCache(task,
+                        packet.commandId, packet.parameters);
+                if (stmt == null) {
+                    task.sendError(DbException.get(ErrorCode.OBJECT_CLOSED));
+                    return null;
+                }
+                createYieldableQuery(task, stmt, packet);
+                return null;
+            } finally {
+                Table.unlockLayoutPrepare();
+            }
         }
     }
 
@@ -174,7 +215,30 @@ public class PacketHandlers {
     private static PreparedSQLStatement getPreparedSQLStatementFromCache(PacketHandleTask task,
             int commandId, Value[] parameters) {
         PreparedSQLStatement stmt = getPreparedSQLStatementFromCache(task.session, commandId);
+        if (stmt == null) {
+            return null;
+        }
         List<? extends CommandParameter> params = stmt.getParameters();
+        if (params == null) {
+            if (parameters == null || parameters.length == 0) {
+                return stmt;
+            }
+            throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                    "Prepared statement has no parameters");
+        }
+        if (parameters == null) {
+            if (params.isEmpty()) {
+                return stmt;
+            }
+            throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                    "Parameter count mismatch for prepared statement: expected " + params.size()
+                            + " but got 0");
+        }
+        if (parameters.length != params.size()) {
+            throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                    "Parameter count mismatch for prepared statement: expected " + params.size()
+                            + " but got " + parameters.length);
+        }
         for (int i = 0, size = parameters.length; i < size; i++) {
             CommandParameter p = params.get(i);
             p.setValue(parameters[i]);
@@ -184,8 +248,25 @@ public class PacketHandlers {
 
     static PreparedSQLStatement getPreparedSQLStatementFromCache(ServerSession session,
             int commandId) {
-        PreparedSQLStatement stmt = (PreparedSQLStatement) session.getCache(commandId);
+        PreparedSQLStatement stmt;
+        try {
+            stmt = (PreparedSQLStatement) session.getCache(commandId);
+        } catch (DbException e) {
+            if (e.getErrorCode() == ErrorCode.OBJECT_CLOSED) {
+                return null;
+            }
+            throw e;
+        } catch (NullPointerException e) {
+            // 嵌入式/测试session可能还没有初始化cache，等价于语句不存在
+            return null;
+        }
+        if (stmt == null) {
+            return null;
+        }
         PreparedSQLStatement newStmt = stmt.recompileIfRequired();
+        if (newStmt == null) {
+            return null;
+        }
         if (newStmt != stmt) {
             // DDL修改了元数据(表结构等)，缓存中的语句需要换成重新编译后的
             newStmt.setId(commandId);

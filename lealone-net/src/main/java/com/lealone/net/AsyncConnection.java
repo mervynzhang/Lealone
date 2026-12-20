@@ -19,7 +19,7 @@ public abstract class AsyncConnection {
     protected final WritableChannel writableChannel;
     protected final boolean isServer;
     protected InetSocketAddress inetSocketAddress;
-    protected boolean closed;
+    protected volatile boolean closed;
 
     public AsyncConnection(WritableChannel writableChannel, boolean isServer) {
         this.writableChannel = writableChannel;
@@ -62,6 +62,17 @@ public abstract class AsyncConnection {
 
     public boolean isClosed() {
         return closed;
+    }
+
+    public boolean isClosing() {
+        return false;
+    }
+
+    public boolean tryReserveForReuse(boolean exclusive) {
+        return true;
+    }
+
+    public void releaseReservedSessionSlot() {
     }
 
     public void checkClosed() {

@@ -25,18 +25,24 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.lealone.client.ClientLobSnapshot;
 import com.lealone.client.command.ClientPreparedSQLCommand;
+import com.lealone.client.session.ClientSession;
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.trace.TraceObjectType;
 import com.lealone.common.util.DateTimeUtils;
 import com.lealone.common.util.IOUtils;
 import com.lealone.common.util.Utils;
+import com.lealone.db.DataHandler;
 import com.lealone.db.api.ErrorCode;
+import com.lealone.db.async.AsyncCallback;
 import com.lealone.db.async.Future;
 import com.lealone.db.command.CommandParameter;
 import com.lealone.db.command.SQLCommand;
 import com.lealone.db.result.Result;
+import com.lealone.db.session.Session;
 import com.lealone.db.value.BlobBase;
 import com.lealone.db.value.ClobBase;
 import com.lealone.db.value.DataType;
@@ -66,7 +72,22 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
 
     protected SQLCommand command;
     private ArrayList<Value[]> batchParameters;
+    private ClientLobSnapshot.Snapshots batchLobSnapshots;
     private HashMap<String, Integer> cachedColumnLabelMap;
+
+    private static final class ParameterSnapshot {
+        final Value[] values;
+        final ClientLobSnapshot.Snapshots snapshots;
+
+        ParameterSnapshot(Value[] values, ClientLobSnapshot.Snapshots snapshots) {
+            this.values = values;
+            this.snapshots = snapshots;
+        }
+
+        void close() {
+            snapshots.close();
+        }
+    }
 
     JdbcPreparedStatement(JdbcConnection conn, String sql, int id, int resultSetType,
             int resultSetConcurrency, boolean closedByResultSet, SQLCommand command) {
@@ -110,28 +131,53 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     }
 
     private JdbcFuture<ResultSet> executeQueryInternal(boolean async) {
-        Value[] values = toValues();
-        return executeTask(async, ac -> {
+        final ParameterSnapshot parameterSnapshot;
+        try {
+            // 在调用线程捕获参数快照，避免异步任务在调度线程上读可变的参数列表
+            parameterSnapshot = snapshotParameters();
+        } catch (Exception t) {
+            closeOldResultSetAfterSnapshotFailure(t);
+            return failedJdbcFuture(t);
+        }
+        JdbcFuture<ResultSet> jf = executeTask(async, ac -> {
+            checkAndClose();
+            SQLCommand cmd = getOpenCommand();
             int id = getNextTraceId(TraceObjectType.RESULT_SET);
             if (isDebugEnabled()) {
                 debugCodeAssign(TraceObjectType.RESULT_SET, id,
                         async ? "executeQueryAsync()" : "executeQuery()");
             }
-            checkAndClose();
-            setExecutingStatement(command);
-            command.executeQuery(maxRows, isScrollable(), values).onComplete(ar -> {
+            setExecutingStatement(cmd);
+            Future<Result> future;
+            try {
+                future = cmd.executeQuery(maxRows, isScrollable(), parameterSnapshot.values);
+            } catch (Throwable t) {
+                parameterSnapshot.close();
+                setExecutingStatement(null);
+                setAsyncResult(ac, t);
+                return;
+            }
+            future.onComplete(ar -> {
+                parameterSnapshot.close();
                 setExecutingStatement(null);
                 if (ar.isSucceeded()) {
                     Result r = ar.getResult();
                     JdbcResultSet resultSet = new JdbcResultSet(JdbcPreparedStatement.this, r, id,
                             cachedColumnLabelMap);
                     // resultSet.setCommand(command); //不能这样做，command是被重用的
+                    JdbcPreparedStatement.this.setResultSet(resultSet);
                     ac.setAsyncResult(resultSet);
                 } else {
                     setAsyncResult(ac, ar.getCause());
                 }
             });
         });
+        Future<ResultSet> future = jf.getFuture();
+        if (future != null)
+            future.onComplete(ar -> parameterSnapshot.close());
+        else
+            parameterSnapshot.close();
+        return jf;
     }
 
     /**
@@ -169,27 +215,71 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     @Override
     public int executeUpdate() throws SQLException {
         debugCodeCall("executeUpdate");
-        return executeUpdateInternal(toValues(), false).get();
+        return executeUpdateInternal(false).get();
     }
 
     public Future<Integer> executeUpdateAsync() {
         debugCodeCall("executeUpdateAsync");
-        return executeUpdateInternal(toValues(), true).getFuture();
+        return executeUpdateInternal(true).getFuture();
+    }
+
+    private JdbcFuture<Integer> executeUpdateInternal(boolean async) {
+        final ParameterSnapshot parameterSnapshot;
+        try {
+            // 在调用线程捕获参数快照，避免异步任务在调度线程上读可变的参数列表
+            parameterSnapshot = snapshotParameters();
+        } catch (Exception t) {
+            closeOldResultSetAfterSnapshotFailure(t);
+            return failedJdbcFuture(t);
+        }
+        JdbcFuture<Integer> jf = executeTask(async,
+                ac -> executeUpdateInternal(ac, parameterSnapshot));
+        Future<Integer> future = jf.getFuture();
+        if (future != null)
+            future.onComplete(ar -> parameterSnapshot.close());
+        else
+            parameterSnapshot.close();
+        return jf;
     }
 
     private JdbcFuture<Integer> executeUpdateInternal(Value[] parameterValues, boolean async) {
-        return executeTask(async, ac -> {
-            checkAndClose();
-            setExecutingStatement(command);
-            command.executeUpdate(parameterValues).onComplete(ar -> {
-                setExecutingStatement(null);
-                if (ar.isFailed()) {
-                    setAsyncResult(ac, ar.getCause());
-                } else {
-                    ac.setAsyncResult(ar);
-                }
-            });
+        return executeTask(async, ac -> executeUpdateInternal(ac, parameterValues, null));
+    }
+
+    private void executeUpdateInternal(AsyncCallback<Integer> ac, ParameterSnapshot parameterSnapshot)
+            throws SQLException {
+        executeUpdateInternal(ac, parameterSnapshot.values, parameterSnapshot);
+    }
+
+    private void executeUpdateInternal(AsyncCallback<Integer> ac, Value[] parameterValues,
+            ParameterSnapshot parameterSnapshot) throws SQLException {
+        checkAndClose();
+        SQLCommand cmd = getOpenCommand();
+        setExecutingStatement(cmd);
+        Future<Integer> future;
+        try {
+            future = cmd.executeUpdate(parameterValues);
+        } catch (Throwable t) {
+            if (parameterSnapshot != null)
+                parameterSnapshot.close();
+            setExecutingStatement(null);
+            setAsyncResult(ac, t);
+            return;
+        }
+        future.onComplete(ar -> {
+            if (parameterSnapshot != null)
+                parameterSnapshot.close();
+            setExecutingStatement(null);
+            if (ar.isFailed()) {
+                setAsyncResult(ac, ar.getCause());
+            } else {
+                ac.setAsyncResult(ar);
+            }
         });
+    }
+
+    private <T> JdbcFuture<T> failedJdbcFuture(Throwable t) {
+        return new JdbcFuture<>(Future.failedFuture(DbException.toSQLException(t)), this);
     }
 
     /**
@@ -273,7 +363,11 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         if (isDebugEnabled()) {
             debugCodeCall("execute");
         }
-        return executeInternal(false).get().booleanValue();
+        try {
+            return executeInternal(false).get().booleanValue();
+        } catch (Exception e) {
+            throw DbException.toSQLException(e);
+        }
     }
 
     public Future<Boolean> executeAsync() {
@@ -284,10 +378,25 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     }
 
     private Future<Boolean> executeInternal(boolean async) {
-        return conn.<Boolean> executeJdbcTask(async, this, ac -> {
+        final ParameterSnapshot parameterSnapshot;
+        try {
+            // 在调用线程捕获参数快照，避免异步任务在调度线程上读可变的参数列表
+            parameterSnapshot = snapshotParameters();
+        } catch (Exception t) {
+            closeOldResultSetAfterSnapshotFailure(t);
+            return this.<Boolean> failedJdbcFuture(t).getFuture();
+        }
+        JdbcFuture<Boolean> jf = executeTask(async, ac -> {
             checkAndClose();
-            executeInternal(ac, command, true);
-        }).getFuture();
+            executeInternal(ac, getOpenCommand(), true, parameterSnapshot.values,
+                    parameterSnapshot::close);
+        });
+        Future<Boolean> future = jf.getFuture();
+        if (future != null)
+            future.onComplete(ar -> parameterSnapshot.close());
+        else
+            parameterSnapshot.close();
+        return jf.getFuture();
     }
 
     /**
@@ -365,25 +474,57 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
      */
     @Override
     public int[] executeBatch() throws SQLException {
-        return conn.<int[]> executeJdbcTask(false, this, ac -> {
-            debugCodeCall("executeBatch");
-            checkAndClose();
-            if (batchParameters == null || batchParameters.isEmpty()) {
-                ac.setAsyncResult(new int[0]);
-                return;
-            }
-            if (command instanceof ClientPreparedSQLCommand) {
-                setExecutingStatement(command);
-                ((ClientPreparedSQLCommand) command).executeBatchPreparedSQLCommands(batchParameters)
-                        .onComplete(ar -> {
+        final ClientLobSnapshot.Snapshots snapshotOwner = batchLobSnapshots;
+        try {
+            return this.<int[]> executeTask(false, ac -> {
+                debugCodeCall("executeBatch");
+                try {
+                    checkAndClose();
+                    if (batchParameters == null || batchParameters.isEmpty()) {
+                        batchParameters = null;
+                        batchLobSnapshots = null;
+                        if (snapshotOwner != null)
+                            snapshotOwner.close();
+                        ac.setAsyncResult(new int[0]);
+                        return;
+                    }
+                    SQLCommand cmd = getOpenCommand();
+                    final ArrayList<Value[]> parameters = batchParameters;
+                    if (cmd instanceof ClientPreparedSQLCommand) {
+                        batchParameters = null;
+                        batchLobSnapshots = null;
+                        setExecutingStatement(cmd);
+                        Future<int[]> batchFuture = ((ClientPreparedSQLCommand) cmd)
+                                .executeBatchPreparedSQLCommands(parameters);
+                        batchFuture.onComplete(ar -> {
+                            // 快照必须在真实 encode 完成后才关闭；send 返回的 future
+                            // 完成时 encode 已经结束（或任务已被取消）。
+                            if (snapshotOwner != null)
+                                snapshotOwner.close();
                             setExecutingStatement(null);
                             ac.setAsyncResult(ar);
                         });
-            } else {
-                executeBatch(ac, batchParameters.size());
+                    } else {
+                        executeBatch(ac, parameters.size());
+                        batchParameters = null;
+                        batchLobSnapshots = null;
+                    }
+                } catch (Throwable t) {
+                    batchParameters = null;
+                    batchLobSnapshots = null;
+                    if (snapshotOwner != null)
+                        snapshotOwner.close();
+                    setAsyncResult(ac, t);
+                }
+            }).get();
+        } finally {
+            if (snapshotOwner != null)
+                snapshotOwner.close();
+            if (batchLobSnapshots == snapshotOwner) {
+                batchParameters = null;
+                batchLobSnapshots = null;
             }
-            batchParameters = null;
-        }).get();
+        }
     }
 
     @Override
@@ -406,25 +547,128 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             debugCodeCall("addBatch");
             checkClosed();
-            if (batchParameters == null) {
+            if (batchParameters == null)
                 batchParameters = Utils.newSmallArrayList();
-            }
-            batchParameters.add(toValues());
+            if (batchLobSnapshots == null)
+                batchLobSnapshots = new ClientLobSnapshot.Snapshots();
+            batchParameters.add(toValues(getOpenCommand(), batchLobSnapshots));
         } catch (Exception e) {
             throw logAndConvert(e);
         }
     }
 
-    private Value[] toValues() {
-        List<? extends CommandParameter> parameters = command.getParameters();
+    private ParameterSnapshot snapshotParameters() {
+        checkClosed();
+        SQLCommand cmd = getOpenCommand();
+        List<? extends CommandParameter> parameters = cmd.getParameters();
         int size = parameters.size();
         Value[] set = new Value[size];
         for (int i = 0; i < size; i++) {
             CommandParameter param = parameters.get(i);
-            Value value = param.getValue();
-            set[i] = value;
+            param.checkSet();
+            set[i] = param.getValue();
         }
-        return set;
+        // 参数快照会给异步任务稍后使用；如果调用方随后替换/清空参数，原LOB会被close删除临时文件。
+        ClientLobSnapshot.Snapshots snapshots = new ClientLobSnapshot.Snapshots();
+        try {
+            Value[] values = snapshots.snapshotValues(set, getDataHandler());
+            return new ParameterSnapshot(values, snapshots);
+        } catch (RuntimeException e) {
+            snapshots.close();
+            throw e;
+        } catch (Error e) {
+            snapshots.close();
+            throw e;
+        }
+    }
+
+    private void closeOldResultSetAfterSnapshotFailure(Throwable t) {
+        // Capture the exact old result set and its generation before scheduling
+        // anything: a late queued task must never close a newer result set.
+        final ResultSetSnapshot snapshot = captureResultSetSnapshot();
+        Throwable closeError = null;
+        AtomicBoolean taskRan = new AtomicBoolean(false);
+        boolean fallback = true;
+        Session s = session;
+        if (s != null && conn != null && conn.isCurrentSession(s)
+                && !JdbcConnection.isSessionUnavailable(s)) {
+            try {
+                AsyncCallback<Void> ac = s.createCallback(false);
+                if (ac != null) {
+                    s.execute(false, ac, () -> {
+                        taskRan.set(true);
+                        try {
+                            closeResultSetIfCurrent(snapshot);
+                            ac.setAsyncResult((Void) null);
+                        } catch (Throwable e) {
+                            ac.setAsyncResult(e);
+                        }
+                    });
+                    // execute() may fail before submitting/running the task and
+                    // complete ac with the failure; wait boundedly either way.
+                    try {
+                        ac.get(ClientSession.SCHEDULER_TASK_TIMEOUT_MS);
+                        fallback = !taskRan.get();
+                    } catch (Throwable e) {
+                        closeError = appendCloseError(closeError, e);
+                        fallback = !taskRan.get();
+                    }
+                }
+            } catch (Throwable e) {
+                fallback = !taskRan.get();
+                closeError = appendCloseError(closeError, e);
+            }
+        }
+        if (fallback) {
+            try {
+                // Embedded sessions close result sets purely locally. For a
+                // remote session the fallback runs on the caller thread, so
+                // only detach local state and never send a ResultClose packet
+                // from the wrong thread; any still-queued task will observe
+                // the bumped generation and become a no-op.
+                if (s != null && s.isServer()) {
+                    closeResultSetIfCurrent(snapshot);
+                } else {
+                    closeResultSetLocallyIfCurrent(snapshot);
+                }
+            } catch (Throwable e) {
+                closeError = appendCloseError(closeError, e);
+            }
+        }
+        if (closeError != null && closeError != t)
+            t.addSuppressed(closeError);
+    }
+
+    private static Throwable appendCloseError(Throwable error, Throwable e) {
+        if (error == null)
+            return e;
+        if (error != e)
+            error.addSuppressed(e);
+        return error;
+    }
+
+    private DataHandler getDataHandler() {
+        Session s = session;
+        return s == null ? null : s.getDataHandler();
+    }
+
+    private Value[] toValues(SQLCommand cmd, ClientLobSnapshot.Snapshots snapshots) {
+        List<? extends CommandParameter> parameters = cmd.getParameters();
+        int size = parameters.size();
+        Value[] set = new Value[size];
+        for (int i = 0; i < size; i++) {
+            CommandParameter param = parameters.get(i);
+            set[i] = param.getValue();
+        }
+        return snapshots.snapshotValues(set, getDataHandler());
+    }
+
+    private SQLCommand getOpenCommand() {
+        SQLCommand cmd = command;
+        if (cmd == null) {
+            throw DbException.get(ErrorCode.OBJECT_CLOSED);
+        }
+        return cmd;
     }
 
     /**
@@ -451,9 +695,11 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             debugCodeCall("clearBatch");
             checkClosed();
-            batchParameters = null;
         } catch (Exception e) {
             throw logAndConvert(e);
+        } finally {
+            batchParameters = null;
+            closeBatchSnapshots();
         }
     }
 
@@ -467,7 +713,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             debugCodeCall("clearParameters");
             checkClosed();
-            List<? extends CommandParameter> parameters = command.getParameters();
+            List<? extends CommandParameter> parameters = getOpenCommand().getParameters();
             for (int i = 0, size = parameters.size(); i < size; i++) {
                 CommandParameter param = parameters.get(i);
                 // can only delete old temp files if they are not in the batch
@@ -485,27 +731,148 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
      */
     @Override
     public void close() throws SQLException {
-        if (command == null)
+        if (command == null && conn == null)
             return;
+        SQLException failure = null;
         try {
-            conn.<Boolean> executeJdbcTask(false, this, ac -> {
-                try {
-                    setExecutingStatement(null);
-                    super.close();
-                    batchParameters = null;
-                    if (command != null) {
-                        command.close();
-                        command = null;
+            Session s = session;
+            if (s != null && conn != null && conn.isCurrentSession(s)
+                    && !JdbcConnection.isSessionUnavailable(s)) {
+                long timeoutMs = conn.getCloseWaitTimeoutMs();
+                if (timeoutMs > 0) {
+                    try {
+                        JdbcFuture<Boolean> future = this.<Boolean> executeCloseTask(false, ac -> {
+                            Throwable closeError = null;
+                            try {
+                                closeResourcesLocal();
+                            } catch (Throwable t) {
+                                closeError = t;
+                            }
+                            if (closeError != null) {
+                                setAsyncResult(ac, closeError);
+                            } else {
+                                ac.setAsyncResult(true);
+                            }
+                        });
+                        future.getFuture().get(timeoutMs);
+                    } catch (Throwable e) {
+                        failure = toSQLException(e);
                     }
-                } catch (Throwable t) {
-                    ac.setAsyncResult(t);
-                } finally {
-                    ac.setAsyncResult(true);
                 }
-            }).get();
-        } catch (Exception e) {
-            throw logAndConvert(e);
+            }
+        } finally {
+            // Ensure local resources (batch snapshot temp files, reusable command
+            // parameters) are released even if the session is closed/quarantined
+            // and the scheduler task could not run.
+            try {
+                Session s = session;
+                if (s != null && s.isServer()) {
+                    // Embedded/local sessions have no remote protocol stream, so
+                    // normal close stays on the caller thread exactly as before.
+                    closeResourcesLocal();
+                } else {
+                    // Timeout/stale/expired-deadline fallback for a remote session
+                    // runs on the caller thread: only detach local state and never
+                    // send ResultClose/PreparedStatementClose into the shared
+                    // connection's protocol output stream.
+                    closeResourcesLocalOnly();
+                }
+            } catch (Throwable el) {
+                SQLException se = toSQLException(el);
+                if (failure == null) {
+                    failure = se;
+                } else if (failure != se) {
+                    failure.addSuppressed(se);
+                }
+            }
         }
+        if (failure != null)
+            throw failure;
+    }
+
+    private SQLException toSQLException(Throwable t) {
+        if (t instanceof SQLException)
+            return (SQLException) t;
+        if (t instanceof Exception)
+            return logAndConvert((Exception) t);
+        return DbException.toSQLException(t);
+    }
+
+    private void closeResourcesLocal() throws SQLException {
+        closeResources(true);
+    }
+
+    private void closeResourcesLocalOnly() throws SQLException {
+        closeResources(false);
+    }
+
+    private void closeResources(boolean normal) throws SQLException {
+        SQLException closeError = null;
+        try {
+            setExecutingStatement(null);
+        } catch (Throwable t) {
+            closeError = toSQLException(t);
+        }
+        try {
+            if (normal)
+                super.close();
+            else
+                super.closeLocalOnly();
+        } catch (SQLException e) {
+            if (closeError == null) {
+                closeError = e;
+            } else if (closeError != e) {
+                closeError.addSuppressed(e);
+            }
+        } catch (Throwable t) {
+            SQLException se = toSQLException(t);
+            if (closeError == null) {
+                closeError = se;
+            } else {
+                closeError.addSuppressed(se);
+            }
+        }
+        batchParameters = null;
+        closeBatchSnapshots();
+        SQLCommand cmd;
+        synchronized (this) {
+            cmd = command;
+            command = null;
+        }
+        if (cmd != null) {
+            try {
+                if (normal)
+                    cmd.close();
+                else
+                    closeCommandLocalOnly(cmd);
+            } catch (Throwable t) {
+                SQLException se = toSQLException(t);
+                if (closeError == null) {
+                    closeError = se;
+                } else if (closeError != se) {
+                    closeError.addSuppressed(se);
+                }
+            }
+        }
+        if (closeError != null)
+            throw closeError;
+    }
+
+    private static void closeCommandLocalOnly(SQLCommand cmd) {
+        if (cmd instanceof ClientPreparedSQLCommand)
+            ((ClientPreparedSQLCommand) cmd).closeLocalOnly();
+        else
+            cmd.close();
+    }
+
+    private void closeBatchSnapshots() {
+        ClientLobSnapshot.Snapshots snapshots;
+        synchronized (this) {
+            snapshots = batchLobSnapshots;
+            batchLobSnapshots = null;
+        }
+        if (snapshots != null)
+            snapshots.close();
     }
 
     // =============================================================
@@ -1075,7 +1442,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
             if (x == null) {
                 v = ValueNull.INSTANCE;
             } else {
-                v = DataType.convertToValue(session, x.getArray(), Value.ARRAY);
+                v = DataType.convertToValue(session, x, Value.ARRAY);
             }
             setParameter(parameterIndex, v);
         } catch (Exception e) {
@@ -1280,9 +1647,10 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
         debugCodeCall("getMetaData");
-        return conn.<ResultSetMetaData> executeJdbcTask(false, this, ac -> {
+        return this.<ResultSetMetaData> executeTask(false, ac -> {
             checkClosed();
-            command.getMetaData().onComplete(ar -> {
+            SQLCommand cmd = getOpenCommand();
+            cmd.getMetaData().onComplete(ar -> {
                 if (ar.isFailed()) {
                     setAsyncResult(ac, ar.getCause());
                     return;
@@ -1319,7 +1687,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
                 debugCodeAssign(TraceObjectType.PARAMETER_META_DATA, id, "getParameterMetaData()");
             }
             checkClosed();
-            JdbcParameterMetaData meta = new JdbcParameterMetaData(this, command, id);
+            JdbcParameterMetaData meta = new JdbcParameterMetaData(this, getOpenCommand(), id);
             return meta;
         } catch (Exception e) {
             throw logAndConvert(e);
@@ -1331,7 +1699,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     private void setParameter(int parameterIndex, Value value) {
         checkClosed();
         parameterIndex--;
-        List<? extends CommandParameter> parameters = command.getParameters();
+        List<? extends CommandParameter> parameters = getOpenCommand().getParameters();
         if (parameterIndex < 0 || parameterIndex >= parameters.size()) {
             throw DbException.getInvalidValueException("parameterIndex", parameterIndex + 1);
         }

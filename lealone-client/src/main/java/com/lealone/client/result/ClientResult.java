@@ -7,12 +7,15 @@ package com.lealone.client.result;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.lealone.client.session.ClientSession;
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.Utils;
 import com.lealone.db.SysProperties;
+import com.lealone.db.api.ErrorCode;
 import com.lealone.db.async.AsyncCallback;
+import com.lealone.db.async.Future;
 import com.lealone.db.result.Result;
 import com.lealone.db.result.ResultColumn;
 import com.lealone.db.value.Value;
@@ -35,7 +38,7 @@ import com.lealone.server.protocol.result.ResultReset;
 public abstract class ClientResult implements Result {
 
     protected int fetchSize;
-    protected ClientSession session;
+    protected volatile ClientSession session;
     protected TransferInputStream in;
     protected int resultId; // 如果为负数，表示后端没有缓存任何东西
     protected final ResultColumn[] columns;
@@ -43,6 +46,9 @@ public abstract class ClientResult implements Result {
     protected final int rowCount;
     protected int rowId, rowOffset;
     protected ArrayList<Value[]> result;
+    // Set only when a failed send/response detaches the result; keeps later
+    // operations reporting the same failure instead of throwing NPEs.
+    private volatile Throwable detachCause;
 
     public ClientResult(ClientSession session, TransferInputStream in, int resultId, int columnCount,
             int rowCount, int fetchSize) throws IOException {
@@ -117,19 +123,49 @@ public abstract class ClientResult implements Result {
 
     @Override
     public void reset() {
+        checkNotDetachedByFailure();
         rowId = -1;
         currentRow = null;
-        if (session == null) {
+        ClientSession s = session;
+        if (s == null) {
             return;
         }
         if (resultId > 0) {
-            session.checkClosed();
             try {
-                session.send(new ResultReset(resultId));
+                s.checkClosed();
+                Future<?> future = s.send(new ResultReset(resultId));
+                if (future != null) {
+                    future.onFailure(e -> {
+                        markDetached(e);
+                        if (s.getTrace() != null)
+                            s.getTrace().error(e, "reset");
+                    });
+                }
             } catch (Exception e) {
+                // 发送失败/超时后本地 detach，避免后续操作继续使用已不可用的共享连接。
+                markDetached(e);
                 throw DbException.convert(e);
             }
         }
+    }
+
+    private void markDetached(Throwable cause) {
+        detachCause = cause;
+        session = null;
+    }
+
+    protected void checkNotDetachedByFailure() {
+        Throwable cause = detachCause;
+        if (cause != null)
+            throw DbException.convert(cause);
+    }
+
+    protected ClientSession requireSession() {
+        checkNotDetachedByFailure();
+        ClientSession s = session;
+        if (s == null)
+            throw DbException.get(ErrorCode.OBJECT_CLOSED, "result set is closed");
+        return s;
     }
 
     @Override
@@ -158,42 +194,92 @@ public abstract class ClientResult implements Result {
 
     // 调度线程和外部线程都会调用
     protected void sendClose() {
-        if (session == null) {
+        ClientSession s;
+        int id;
+        synchronized (this) {
+            s = session;
+            id = resultId;
+            // 先 detach 再发送：即使调度线程繁忙或连接已关闭，也不在结果集里
+            // 留下可重试的会话引用，避免重复 ResultClose 或失败后仍被使用。
+            session = null;
+        }
+        if (s == null) {
             return;
         }
-        try {
-            if (resultId > 0) {
-                if (session != null) {
-                    session.send(new ResultClose(resultId));
-                    session = null;
+        if (id > 0) {
+            final ClientSession fs = s;
+            try {
+                Future<?> future = s.send(new ResultClose(id));
+                if (future != null) {
+                    future.onFailure(e -> {
+                        if (fs.getTrace() != null)
+                            fs.getTrace().error(e, "close");
+                    });
                 }
-            } else {
-                session = null;
+            } catch (Exception e) {
+                s.getTrace().error(e, "close");
             }
-        } catch (Exception e) {
-            session.getTrace().error(e, "close");
         }
     }
 
     protected abstract void readRows(TransferInputStream in, int fetchSize) throws IOException;
 
     protected void fetchAndReadRows(int fetchSize) {
-        AsyncCallback<Void> ac = session.createCallback();
-        session.execute(false, ac, () -> {
+        final ClientSession s = requireSession();
+        final AsyncCallback<Void> ac = s.createCallback();
+        final AtomicBoolean completed = new AtomicBoolean();
+        s.execute(false, ac, () -> {
             // 在调度线程中运行，总是线程安全的
             // 让客户端的调度线程负责从输入流中读取结果集
-            session.<Void, ResultFetchRowsAck> send(new ResultFetchRows(resultId, fetchSize), ack -> {
-                TransferInputStream in = (TransferInputStream) ack.in;
-                try {
-                    readRows(in, fetchSize);
-                    ac.setAsyncResult((Void) null);
-                } catch (Throwable t) {
-                    ac.setAsyncResult(t);
-                }
-                return null;
+            Future<Void> sendFuture;
+            try {
+                sendFuture = s.<Void, ResultFetchRowsAck> send(
+                        new ResultFetchRows(resultId, fetchSize), ack -> {
+                            TransferInputStream in = (TransferInputStream) ack.in;
+                            try {
+                                readRows(in, fetchSize);
+                                completeFetch(ac, completed, null);
+                            } catch (Throwable t) {
+                                completeFetch(ac, completed, t);
+                            }
+                            return null;
+                        });
+            } catch (Throwable t) {
+                completeFetch(ac, completed, t);
+                return;
+            }
+            if (sendFuture == null) {
+                completeFetch(ac, completed, DbException.get(ErrorCode.CONNECTION_BROKEN_1,
+                        "ResultFetchRows send did not return a future"));
+                return;
+            }
+            sendFuture.onComplete(ar -> {
+                if (ar.isFailed())
+                    completeFetch(ac, completed, ar.getCause());
+                else
+                    completeFetch(ac, completed, null);
             });
         });
-        ac.get();
+        try {
+            ac.get();
+        } catch (Throwable t) {
+            markDetached(t);
+            if (t instanceof RuntimeException)
+                throw (RuntimeException) t;
+            if (t instanceof Error)
+                throw (Error) t;
+            throw DbException.convert(t);
+        }
+    }
+
+    private static void completeFetch(AsyncCallback<Void> ac, AtomicBoolean completed,
+            Throwable error) {
+        if (completed.compareAndSet(false, true)) {
+            if (error != null)
+                ac.setAsyncResult(error);
+            else
+                ac.setAsyncResult((Void) null);
+        }
     }
 
     @Override
@@ -203,18 +289,29 @@ public abstract class ClientResult implements Result {
     }
 
     protected void remapIfOld() {
-        if (session == null) {
+        checkNotDetachedByFailure();
+        ClientSession s = session;
+        if (s == null) {
             return;
         }
         try {
             if (resultId > 0
-                    && resultId <= session.getCurrentId() - SysProperties.SERVER_CACHED_OBJECTS / 2) {
+                    && resultId <= s.getCurrentId() - SysProperties.SERVER_CACHED_OBJECTS / 2) {
                 // object is too old - we need to map it to a new id
-                int newId = session.getNextId();
-                session.send(new ResultChangeId(resultId, newId)); // 不需要响应
+                int newId = s.getNextId();
+                Future<?> future = s.send(new ResultChangeId(resultId, newId)); // 不需要响应
+                if (future != null) {
+                    future.onFailure(e -> {
+                        markDetached(e);
+                        if (s.getTrace() != null)
+                            s.getTrace().error(e, "remap");
+                    });
+                }
                 resultId = newId;
             }
         } catch (Exception e) {
+            // 发送失败/超时后本地 detach，避免旧 resultId 继续被用于共享连接。
+            markDetached(e);
             throw DbException.convert(e);
         }
     }
@@ -248,6 +345,7 @@ public abstract class ClientResult implements Result {
 
         @Override
         public boolean next() {
+            checkNotDetachedByFailure();
             if (rowId < rowCount) {
                 rowId++;
                 remapIfOld();
@@ -265,7 +363,7 @@ public abstract class ClientResult implements Result {
 
         @Override
         protected void fetchRows(boolean sendFetch) {
-            session.checkClosed();
+            requireSession().checkClosed();
             try {
                 rowOffset += result.size();
                 result.clear();
@@ -313,6 +411,7 @@ public abstract class ClientResult implements Result {
 
         @Override
         public boolean next() {
+            checkNotDetachedByFailure();
             if (isEnd && rowId - rowOffset >= result.size() - 1) {
                 currentRow = null;
                 return false;
@@ -341,7 +440,7 @@ public abstract class ClientResult implements Result {
 
         @Override
         protected void fetchRows(boolean sendFetch) {
-            session.checkClosed();
+            requireSession().checkClosed();
             try {
                 rowOffset += result.size();
                 result.clear();

@@ -202,16 +202,51 @@ public class TcpServerConnection extends AsyncServerConnection {
 
     private void closeSession(ServerSessionInfo si, boolean isForLoop) {
         ServerSession s = si.getSession();
-        if (s.getYieldableCommand() != null) // 复制模式中的操作没有执行完不能强行关闭
+        try {
+            // 协议COMMIT异步提交期间没有yieldableCommand，但session处于
+            // TRANSACTION_COMMITTING；此时登记commit完成后的关闭动作，不能静默
+            // return导致session永久泄漏。
+            if (!isPowerOff(s) && s.registerCloseAfterCommit(() -> finishCloseSession(si, false))) {
+                return;
+            }
+        } catch (Throwable e) {
+            logger.warn("Failed to register close-after-commit for session", e);
+        }
+        // 真正的未完成yieldable命令(例如复制操作)没有提交完成回调可挂钩，
+        // 保持原有不强关策略；与TRANSACTION_COMMITTING屏障不是同一回事。
+        if (s.hasActiveYieldableCommand())
             return;
+        finishCloseSession(si, isForLoop);
+    }
+
+    private static boolean isPowerOff(ServerSession s) {
+        try {
+            return s.getDatabase().isPowerOff();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void finishCloseSession(ServerSessionInfo si, boolean isForLoop) {
+        ServerSession s = si.getSession();
         try {
             // 执行SHUTDOWN IMMEDIATELY时会模拟PowerOff，此时不必再执行后续操作
-            if (!s.getDatabase().isPowerOff()) {
-                s.rollback();
-                s.close();
+            if (!isPowerOff(s)) {
+                // rollback可能抛出pendingDdlRollbackError或abort marker写入失败，
+                // 但无论rollback是否成功都必须执行close，否则database.userSessions
+                // 和closed标记会泄漏。
+                try {
+                    s.rollback();
+                } catch (Throwable e) {
+                    logger.error("Failed to rollback session before close", e);
+                } finally {
+                    try {
+                        s.close();
+                    } catch (Throwable e) {
+                        logger.error("Failed to close session", e);
+                    }
+                }
             }
-        } catch (Exception e) {
-            logger.error("Failed to close session", e);
         } finally {
             si.remove();
             if (!isForLoop) // 在循环中不能删除元素，否则会有并发更新异常

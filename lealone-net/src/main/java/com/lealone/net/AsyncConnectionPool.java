@@ -6,6 +6,8 @@
 package com.lealone.net;
 
 import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -16,7 +18,7 @@ import com.lealone.db.ConnectionSetting;
 public class AsyncConnectionPool {
 
     private static final AtomicInteger exclusiveSize = new AtomicInteger();
-    private static int maxExclusiveSize;
+    private static volatile int maxExclusiveSize;
 
     public static boolean isExceededMaxExclusiveSize() {
         return exclusiveSize.get() > maxExclusiveSize;
@@ -44,54 +46,83 @@ public class AsyncConnectionPool {
                 Runtime.getRuntime().availableProcessors() * 10);
     }
 
-    private final List<AsyncConnection> list = new ArrayList<>();
+    private final List<AsyncConnection> list = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final Object lock = new Object();
 
-    // 直接取第一条
     public AsyncConnection getConnection() {
         if (list == null || list.isEmpty()) {
             return null;
-        } else {
-            return list.get(0);
         }
+        for (AsyncConnection c : list) {
+            synchronized (c) {
+                if (!c.isClosed() && !c.isClosing())
+                    return c;
+            }
+        }
+        return null;
     }
 
     public AsyncConnection getConnection(Map<String, String> config) {
+        if (list == null || list.isEmpty())
+            return null;
         if (!isShared(config)) {
-            // 专用连接如果空闲了也可以直接复用
+            // 专用连接如果空闲了也可以直接复用；通过连接级预留保证选路与
+            // markClosing/removeSession 原子化。
             for (AsyncConnection c : list) {
-                if (c.getMaxSharedSize() == 1 && c.getSharedSize() == 0)
+                if (c.tryReserveForReuse(true)) {
                     return c;
+                }
             }
             return null;
         }
-        AsyncConnection best = null;
-        int min = Integer.MAX_VALUE;
-        for (AsyncConnection c : list) {
-            int maxSharedSize = c.getMaxSharedSize();
-            if (maxSharedSize == 1)
-                continue;
-            int size = c.getSharedSize();
-            if (maxSharedSize > 0 && size >= maxSharedSize)
-                continue;
-            if (size < min) {
-                best = c;
-                min = size;
+        ArrayList<AsyncConnection> candidates = new ArrayList<>(list);
+        while (!candidates.isEmpty()) {
+            AsyncConnection best = null;
+            int min = Integer.MAX_VALUE;
+            for (AsyncConnection c : candidates) {
+                if (c.isClosed() || c.isClosing())
+                    continue;
+                int maxSharedSize = c.getMaxSharedSize();
+                if (maxSharedSize == 1)
+                    continue;
+                int size = c.getSharedSize();
+                if (maxSharedSize > 0 && size >= maxSharedSize)
+                    continue;
+                if (size < min) {
+                    best = c;
+                    min = size;
+                }
             }
+            if (best == null) {
+                return null;
+            }
+            if (best.tryReserveForReuse(false)) {
+                return best;
+            }
+            candidates.remove(best);
         }
-        return best;
+        return null;
     }
 
     public void addConnection(AsyncConnection conn) {
-        if (!conn.isShared())
-            incrementExclusiveSize();
-        list.add(conn);
+        synchronized (lock) {
+            if (closed.get())
+                return;
+            if (!conn.isShared())
+                incrementExclusiveSize();
+            list.add(conn);
+        }
     }
 
     public void removeConnection(AsyncConnection conn) {
         // 删除已经存在的连接才递减计数器
-        if (list.remove(conn)) {
-            if (!conn.isShared())
-                decrementExclusiveSize();
+        boolean removed;
+        synchronized (lock) {
+            removed = list.remove(conn);
+        }
+        if (removed && !conn.isShared()) {
+            decrementExclusiveSize();
         }
     }
 
@@ -100,7 +131,14 @@ public class AsyncConnectionPool {
     }
 
     public void close() {
-        for (AsyncConnection c : list) {
+        ArrayList<AsyncConnection> snapshot;
+        synchronized (lock) {
+            if (!closed.compareAndSet(false, true))
+                return;
+            snapshot = new ArrayList<>(list);
+            list.clear();
+        }
+        for (AsyncConnection c : snapshot) {
             if (!c.isShared())
                 decrementExclusiveSize();
             try {
@@ -108,7 +146,6 @@ public class AsyncConnectionPool {
             } catch (Throwable e) {
             }
         }
-        list.clear();
     }
 
     public void checkTimeout(long currentTime) {

@@ -108,6 +108,9 @@ public class ServerSessionInfo extends LinkableBase<ServerSessionInfo>
         if (sessionTimeout <= 0)
             return;
         if (lastActiveTime + sessionTimeout < currentTime) {
+            // 异步提交期间的关闭已登记过时，下一轮timeout检查不能重复登记/重复告警。
+            if (session.isCloseRequested())
+                return;
             conn.closeSession(this);
             logger.warn("Client session timeout, session id: " + sessionId //
                     + ", host: " + conn.getWritableChannel().getHost() //

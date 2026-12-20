@@ -5,7 +5,13 @@
  */
 package com.lealone.server.handler;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.api.ErrorCode;
+import com.lealone.db.async.AsyncResult;
+import com.lealone.db.async.AsyncResultHandler;
+import com.lealone.db.scheduler.InternalScheduler;
 import com.lealone.db.session.ServerSession;
 import com.lealone.server.protocol.Packet;
 import com.lealone.server.protocol.PacketType;
@@ -59,11 +65,12 @@ class SessionPacketHandlers extends PacketHandlers {
     }
 
     private static class TStatement implements PacketHandler<SessionTransactionStatement> {
-        @Override
-        public Packet handle(ServerSession session, SessionTransactionStatement packet) {
+
+        private static void executeSync(ServerSession session, SessionTransactionStatement packet) {
             int type = packet.getStatementType();
             switch (type) {
             case SQLStatement.COMMIT:
+                // null-handler路径退化为同步提交，失败会直接抛出而不会丢失
                 session.asyncCommit();
                 break;
             case SQLStatement.ROLLBACK:
@@ -78,7 +85,57 @@ class SessionPacketHandlers extends PacketHandlers {
             default:
                 DbException.throwInternalError("type=" + type);
             }
+        }
+
+        @Override
+        public Packet handle(ServerSession session, SessionTransactionStatement packet) {
+            executeSync(session, packet);
             return new StatementUpdateAck(0);
+        }
+
+        @Override
+        public Packet handle(PacketHandleTask task, SessionTransactionStatement packet) {
+            final ServerSession session = task.session;
+            int type = packet.getStatementType();
+            if (type == SQLStatement.COMMIT) {
+                final AtomicBoolean responded = new AtomicBoolean();
+                AsyncResultHandler<Integer> handler = ar -> {
+                    if (!responded.compareAndSet(false, true))
+                        return;
+                    if (ar != null && ar.isSucceeded()) {
+                        task.sendResponse(new StatementUpdateAck(0));
+                    } else {
+                        Throwable cause = ar == null ? null : ar.getCause();
+                        if (cause == null)
+                            cause = DbException.get(ErrorCode.GENERAL_ERROR_1, "Commit failed");
+                        task.sendError(cause);
+                    }
+                    InternalScheduler scheduler = session.getScheduler();
+                    if (scheduler != null)
+                        scheduler.wakeUp();
+                };
+                try {
+                    // 协议COMMIT不能在提交真正完成(commitFinal/失败清理)前提前ack；
+                    // 通过带handler/result的asyncCommit在完成或失败后发送响应。
+                    session.asyncCommit(handler, new AsyncResult<Integer>(0));
+                } catch (Throwable t) {
+                    if (responded.compareAndSet(false, true))
+                        task.sendError(t);
+                    InternalScheduler scheduler = session.getScheduler();
+                    if (scheduler != null)
+                        scheduler.wakeUp();
+                }
+                return null;
+            }
+            try {
+                executeSync(session, packet);
+                return new StatementUpdateAck(0);
+            } catch (Throwable t) {
+                // ROLLBACK的pendingDdlRollbackError、SAVEPOINT错误必须归属当前响应，
+                // 不能吞掉或污染下一条语句。
+                task.sendError(t);
+                return null;
+            }
         }
     }
 }

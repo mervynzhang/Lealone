@@ -43,6 +43,9 @@ public interface NetEventLoop {
 
     void handleSelectedKeys();
 
+    default void checkConnectionTimeouts() {
+    }
+
     void closeChannel(WritableChannel channel);
 
     void close();
@@ -50,4 +53,34 @@ public interface NetEventLoop {
     boolean isInLoop();
 
     boolean needWriteImmediately();
+
+    /**
+     * Whether the current thread is the event-loop thread that owns this loop's
+     * selector and channel state.
+     */
+    default boolean isEventLoopThread() {
+        return false;
+    }
+
+    /**
+     * Force all buffers queued on {@code channel} to be written and report
+     * whether the channel is now free of pending buffers. Used before publishing
+     * local session state that must not be updated when the write only entered
+     * the batch queue. Returns true when the channel has nothing left to write
+     * (or the event loop performs synchronous writes).
+     */
+    default boolean flushPendingWrites(WritableChannel channel) {
+        return true;
+    }
+
+    /**
+     * Three-state flush used by session writes that must publish local state only
+     * after the packet reached the socket. See
+     * {@link WritableChannel#flushPendingWritesResult(Runnable)}.
+     */
+    default WritableChannel.FlushResult flushPendingWrites(WritableChannel channel,
+            Runnable onDrained) {
+        return flushPendingWrites(channel) ? WritableChannel.FlushResult.FLUSHED
+                : WritableChannel.FlushResult.FAILED;
+    }
 }

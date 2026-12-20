@@ -28,6 +28,7 @@ import com.lealone.db.command.Command;
 import com.lealone.db.command.SQLCommand;
 import com.lealone.db.result.Result;
 import com.lealone.db.session.Session;
+import com.lealone.db.value.Value;
 
 /**
  * Represents a statement.
@@ -42,7 +43,9 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
     protected final int resultSetType;
     protected final int resultSetConcurrency;
     protected final boolean closedByResultSet;
-    protected JdbcResultSet resultSet;
+    protected volatile JdbcResultSet resultSet;
+    private final Object resultSetLock = new Object();
+    private long resultSetGeneration;
     protected int maxRows;
     protected int fetchSize = SysProperties.SERVER_RESULT_SET_FETCH_SIZE;
     protected int updateCount;
@@ -89,14 +92,31 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
                         "executeQuery" + (async ? "Async" : "") + "(" + quote(sql) + ")");
             }
             SQLCommand command = createSQLCommand(sql, false);
-            command.executeQuery(maxRows, isScrollable()).onComplete(ar -> {
+            Future<Result> future;
+            try {
+                future = command.executeQuery(maxRows, isScrollable());
+            } catch (Throwable t) {
+                try {
+                    command.close();
+                } catch (Throwable ignored) {
+                }
+                setExecutingStatement(null);
+                setAsyncResult(ac, t);
+                return;
+            }
+            future.onComplete(ar -> {
                 setExecutingStatement(null);
                 if (ar.isSucceeded()) {
                     Result r = ar.getResult();
                     JdbcResultSet resultSet = new JdbcResultSet(JdbcStatement.this, r, id);
                     resultSet.setCommand(command); // 关闭结果集时再关闭
+                    setResultSet(resultSet);
                     ac.setAsyncResult(resultSet);
                 } else {
+                    try {
+                        command.close();
+                    } catch (Throwable ignored) {
+                    }
                     setAsyncResult(ac, ar.getCause());
                 }
             });
@@ -227,7 +247,19 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
     private JdbcFuture<Integer> executeUpdateInternal(String sql, boolean async) {
         return executeTask(async, ac -> {
             SQLCommand command = createSQLCommand(sql, false);
-            command.executeUpdate().onComplete(ar -> {
+            Future<Integer> future;
+            try {
+                future = command.executeUpdate();
+            } catch (Throwable t) {
+                try {
+                    command.close();
+                } catch (Throwable ignored) {
+                }
+                setExecutingStatement(null);
+                setAsyncResult(ac, t);
+                return;
+            }
+            future.onComplete(ar -> {
                 setExecutingStatement(null);
                 command.close();
                 if (ar.isSucceeded()) {
@@ -335,29 +367,85 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
     }
 
     private Future<Boolean> executeInternal(String sql, boolean async) {
-        return conn.<Boolean> executeJdbcTask(async, this, ac -> {
+        return this.<Boolean> executeTask(async, ac -> {
             // 从lealone 8.0.0开始可以用executeQuery执行，如果返回的RowCount为-2，就代表是一条非查询语句
             if (conn.isClientProtocolVersionGte8() && session.getRunMode() != RunMode.REPLICATION) {
                 SQLCommand command = createSQLCommand(sql, false);
-                executeQueryInternal(ac, command, false);
+                executeQueryInternal(ac, command, false, null);
             } else {
                 SQLCommand command = createSQLCommand(sql, true);
-                command.prepare(false).onComplete(ar -> {
-                    if (ar.isSucceeded())
-                        executeInternal(ac, command, false);
-                    else
+                setExecutingStatement(command);
+                Future<Boolean> prepareFuture;
+                try {
+                    prepareFuture = command.prepare(false);
+                } catch (Throwable t) {
+                    setExecutingStatement(null);
+                    closeCommandQuietly(command);
+                    setAsyncResult(ac, t);
+                    return;
+                }
+                if (prepareFuture == null) {
+                    setExecutingStatement(null);
+                    closeCommandQuietly(command);
+                    setAsyncResult(ac, DbException.getInternalError(
+                            "command.prepare(false) returned null future"));
+                    return;
+                }
+                prepareFuture.onComplete(ar -> {
+                    if (ar.isSucceeded()) {
+                        executeInternal(ac, command, false, null);
+                    } else {
+                        setExecutingStatement(null);
+                        closeCommandQuietly(command);
                         setAsyncResult(ac, ar.getCause());
+                    }
                 });
             }
         }).getFuture();
     }
 
+    private static void closeCommandQuietly(SQLCommand command) {
+        try {
+            command.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
     void executeInternal(AsyncCallback<Boolean> ac, SQLCommand command, boolean prepared) {
+        executeInternal(ac, command, prepared, null, null);
+    }
+
+    void executeInternal(AsyncCallback<Boolean> ac, SQLCommand command, boolean prepared,
+            Value[] parameterValues) {
+        executeInternal(ac, command, prepared, parameterValues, null);
+    }
+
+    void executeInternal(AsyncCallback<Boolean> ac, SQLCommand command, boolean prepared,
+            Value[] parameterValues, Runnable cleanup) {
         setExecutingStatement(command);
         if (command.isQuery()) {
-            executeQueryInternal(ac, command, prepared);
+            executeQueryInternal(ac, command, prepared, parameterValues, cleanup);
         } else {
-            command.executeUpdate().onComplete(ar -> {
+            Future<Integer> future;
+            try {
+                future = parameterValues != null ? command.executeUpdate(parameterValues)
+                        : command.executeUpdate();
+            } catch (Throwable t) {
+                if (cleanup != null)
+                    cleanup.run();
+                setExecutingStatement(null);
+                if (!prepared) {
+                    try {
+                        command.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                setAsyncResult(ac, t);
+                return;
+            }
+            future.onComplete(ar -> {
+                if (cleanup != null)
+                    cleanup.run();
                 // 设置完后再调用close，否则有可能当前语句提前关闭了
                 setExecutingStatement(null);
                 if (!prepared)
@@ -372,11 +460,36 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
         }
     }
 
-    private void executeQueryInternal(AsyncCallback<Boolean> ac, SQLCommand command, boolean prepared) {
-        command.executeQuery(maxRows, isScrollable()).onComplete(ar -> {
+    private void executeQueryInternal(AsyncCallback<Boolean> ac, SQLCommand command,
+            boolean prepared, Value[] parameterValues) {
+        executeQueryInternal(ac, command, prepared, parameterValues, null);
+    }
+
+    private void executeQueryInternal(AsyncCallback<Boolean> ac, SQLCommand command,
+            boolean prepared, Value[] parameterValues, Runnable cleanup) {
+        Future<Result> future;
+        try {
+            future = command.executeQuery(maxRows, isScrollable(), parameterValues);
+        } catch (Throwable t) {
+            if (cleanup != null)
+                cleanup.run();
+            setExecutingStatement(null);
+            if (!prepared) {
+                try {
+                    command.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            setAsyncResult(ac, t);
+            return;
+        }
+        future.onComplete(ar -> {
+            if (cleanup != null)
+                cleanup.run();
             setExecutingStatement(null);
             if (ar.isFailed()) {
-                command.close();
+                if (!prepared)
+                    command.close();
                 setAsyncResult(ac, ar.getCause());
                 return;
             }
@@ -388,9 +501,12 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
                     command.close();
             } else {
                 int id = getNextTraceId(TraceObjectType.RESULT_SET);
-                resultSet = new JdbcResultSet(JdbcStatement.this, result, id);
-                resultSet.setCommand(command);
-                // 不能立即调用command.close()，当结果集还没获取完时还需要用command获取下一批记录
+                JdbcResultSet rs = new JdbcResultSet(JdbcStatement.this, result, id);
+                if (!prepared)
+                    rs.setCommand(command);
+                setResultSet(rs);
+                // 不能立即调用command.close()，当结果集还没获取完时还需要用command获取下一批记录；
+                // prepared时command由PreparedStatement重用，关闭结果集时不能关闭它
                 ac.setAsyncResult(true);
             }
         });
@@ -478,7 +594,7 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
      */
     @Override
     public int[] executeBatch() throws SQLException {
-        return conn.<int[]> executeJdbcTask(false, this, ac -> {
+        return this.<int[]> executeTask(false, ac -> {
             debugCodeCall("executeBatch");
             checkAndClose();
             if (batchCommands == null || batchCommands.isEmpty()) {
@@ -548,12 +664,26 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
         try {
             debugCodeCall("close");
             closeOldResultSet();
-            if (conn != null) {
-                conn = null;
-                session = null;
-            }
         } catch (Exception e) {
             throw logAndConvert(e);
+        } finally {
+            conn = null;
+            session = null;
+        }
+    }
+
+    /**
+     * INTERNAL.
+     * Mark this statement closed and detach local state without sending any
+     * protocol packets. Used only by bounded/stale close fallbacks on a caller
+     * thread for remote sessions.
+     */
+    void closeLocalOnly() throws SQLException {
+        try {
+            closeOldResultSetLocally();
+        } finally {
+            conn = null;
+            session = null;
         }
     }
 
@@ -1020,11 +1150,83 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
 
     // 语句关闭后conn会变成null，这里先判断再解引用，避免抛NPE
     <T> JdbcFuture<T> executeTask(boolean async, JdbcConnection.JdbcTask<T> task) {
-        if (conn == null) {
+        Session s = session;
+        if (conn == null || s == null) {
             return new JdbcFuture<>(Future.failedFuture(
                     DbException.toSQLException(DbException.get(ErrorCode.OBJECT_CLOSED))), this);
         }
-        return conn.executeJdbcTask(async, this, task);
+        return conn.executeJdbcTask(async, this, task, s);
+    }
+
+    // 连接关闭过程中仍需要把语句的关闭/协议清理任务交给会话线程执行
+    <T> JdbcFuture<T> executeCloseTask(boolean async, JdbcConnection.JdbcTask<T> task) {
+        Session s = session;
+        if (conn == null || s == null) {
+            return new JdbcFuture<>(Future.failedFuture(
+                    DbException.toSQLException(DbException.get(ErrorCode.OBJECT_CLOSED))), this);
+        }
+        return conn.executeJdbcTaskForClose(async, this, s, task);
+    }
+
+    static final class ResultSetSnapshot {
+        final JdbcResultSet resultSet;
+        final long generation;
+
+        ResultSetSnapshot(JdbcResultSet resultSet, long generation) {
+            this.resultSet = resultSet;
+            this.generation = generation;
+        }
+    }
+
+    protected ResultSetSnapshot captureResultSetSnapshot() {
+        synchronized (resultSetLock) {
+            return new ResultSetSnapshot(resultSet, resultSetGeneration);
+        }
+    }
+
+    protected void setResultSet(JdbcResultSet resultSet) {
+        synchronized (resultSetLock) {
+            this.resultSet = resultSet;
+            resultSetGeneration++;
+        }
+    }
+
+    private boolean claimResultSet(ResultSetSnapshot snapshot) {
+        synchronized (resultSetLock) {
+            if (resultSet != snapshot.resultSet || resultSetGeneration != snapshot.generation)
+                return false;
+            resultSet = null;
+            resultSetGeneration++;
+            updateCount = -1;
+            return true;
+        }
+    }
+
+    /**
+     * INTERNAL.
+     * Close the result set captured by snapshot only if it is still current.
+     */
+    protected boolean closeResultSetIfCurrent(ResultSetSnapshot snapshot) throws SQLException {
+        if (!claimResultSet(snapshot))
+            return false;
+        if (!closedByResultSet && snapshot.resultSet != null)
+            snapshot.resultSet.closeInternal();
+        return true;
+    }
+
+    /**
+     * INTERNAL.
+     * Detach the captured result set without performing any protocol I/O.
+     * Used only as a bounded fallback from a caller thread when the session
+     * scheduler task could not run.
+     */
+    protected boolean closeResultSetLocallyIfCurrent(ResultSetSnapshot snapshot)
+            throws SQLException {
+        if (!claimResultSet(snapshot))
+            return false;
+        if (!closedByResultSet && snapshot.resultSet != null)
+            snapshot.resultSet.closeLocalOnly();
+        return true;
     }
 
     /**
@@ -1032,13 +1234,20 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
      * Close an old result set if there is still one open.
      */
     protected void closeOldResultSet() throws SQLException {
-        try {
-            if (!closedByResultSet && resultSet != null) {
-                resultSet.closeInternal();
-            }
-        } finally {
-            resultSet = null;
-            updateCount = -1;
+        ResultSetSnapshot snapshot = captureResultSetSnapshot();
+        if (claimResultSet(snapshot) && !closedByResultSet && snapshot.resultSet != null) {
+            snapshot.resultSet.closeInternal();
+        }
+    }
+
+    /**
+     * INTERNAL.
+     * Detach an old result set locally without invoking any protocol I/O.
+     */
+    protected void closeOldResultSetLocally() throws SQLException {
+        ResultSetSnapshot snapshot = captureResultSetSnapshot();
+        if (claimResultSet(snapshot) && !closedByResultSet && snapshot.resultSet != null) {
+            snapshot.resultSet.closeLocalOnly();
         }
     }
 

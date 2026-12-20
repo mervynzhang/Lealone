@@ -57,11 +57,17 @@ public class TransferOutputStream implements NetOutputStream {
 
     private final DataOutputStream out;
     private final GlobalNetBufferOutputStream outBuffer;
+    private final NetBuffer writeBuffer;
     private Session session; // 每次写新的包时可以指定新的session
 
     public TransferOutputStream(WritableChannel writableChannel, NetBuffer buffer) {
+        writeBuffer = buffer;
         outBuffer = new GlobalNetBufferOutputStream(writableChannel, buffer);
         out = new DataOutputStream(outBuffer);
+    }
+
+    public java.util.concurrent.locks.ReentrantLock getWriteLock() {
+        return writeBuffer.getWriteLock();
     }
 
     public DataOutputStream getDataOutputStream() {
@@ -106,6 +112,15 @@ public class TransferOutputStream implements NetOutputStream {
     public void flush() throws IOException {
         if (session != null) // 一些场景允许为null
             session.checkClosed();
+        outBuffer.flush();
+    }
+
+    /**
+     * Write pending changes without checking whether the session is closed.
+     * Used only for internal packets such as SessionClose that are written
+     * while the client session is already marked as closing.
+     */
+    public void flushWithoutSessionCheck() throws IOException {
         outBuffer.flush();
     }
 

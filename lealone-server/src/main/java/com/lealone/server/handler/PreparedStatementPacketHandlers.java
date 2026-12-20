@@ -5,8 +5,11 @@
  */
 package com.lealone.server.handler;
 
+import com.lealone.common.exceptions.DbException;
+import com.lealone.db.api.ErrorCode;
 import com.lealone.db.result.Result;
 import com.lealone.db.session.ServerSession;
+import com.lealone.db.table.Table;
 import com.lealone.server.protocol.Packet;
 import com.lealone.server.protocol.PacketType;
 import com.lealone.server.protocol.ps.PreparedStatementClose;
@@ -73,10 +76,18 @@ class PreparedStatementPacketHandlers extends PacketHandlers {
     private static class GetMetaData implements PacketHandler<PreparedStatementGetMetaData> {
         @Override
         public Packet handle(ServerSession session, PreparedStatementGetMetaData packet) {
-            PreparedSQLStatement command = getPreparedSQLStatementFromCache(session,
-                    packet.commandId);
-            Result result = command.getMetaData().get();
-            return new PreparedStatementGetMetaDataAck(result);
+            Table.lockLayoutPrepare();
+            try {
+                PreparedSQLStatement command = getPreparedSQLStatementFromCache(session,
+                        packet.commandId);
+                if (command == null) {
+                    throw DbException.get(ErrorCode.OBJECT_CLOSED);
+                }
+                Result result = command.getMetaData().get();
+                return new PreparedStatementGetMetaDataAck(result);
+            } finally {
+                Table.unlockLayoutPrepare();
+            }
         }
     }
 

@@ -29,7 +29,10 @@ import java.time.LocalTime;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import com.lealone.client.session.ClientSession;
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.trace.Trace;
 import com.lealone.common.trace.TraceModuleType;
@@ -43,6 +46,7 @@ import com.lealone.db.api.ErrorCode;
 import com.lealone.db.async.AsyncCallback;
 import com.lealone.db.async.Future;
 import com.lealone.db.command.SQLCommand;
+import com.lealone.db.session.DelegatedSession;
 import com.lealone.db.session.Session;
 import com.lealone.db.value.CompareMode;
 import com.lealone.db.value.DataType;
@@ -52,6 +56,7 @@ import com.lealone.db.value.ValueLob;
 import com.lealone.db.value.ValueNull;
 import com.lealone.db.value.ValueTime;
 import com.lealone.db.value.ValueTimestamp;
+import com.lealone.net.TcpClientConnection;
 import com.lealone.server.protocol.session.SessionTransactionStatement;
 
 /**
@@ -74,7 +79,9 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
     private final String user;
     private String catalog;
 
-    private Session session;
+    private volatile Session session;
+    private volatile boolean closing;
+    private volatile long closeDeadlineMillis;
     private JdbcPreparedStatement commit, rollback;
     private JdbcPreparedStatement getReadOnly, getGeneratedKeys;
     private JdbcPreparedStatement setTIL, getTIL; // set/get transaction isolation level
@@ -122,15 +129,48 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
     }
 
     private <T> JdbcFuture<T> executeJdbcTask(boolean async, JdbcTask<T> task) {
-        return executeJdbcTask(async, this, task);
+        return executeJdbcTask(async, this, task, false, null);
     }
 
     <T> JdbcFuture<T> executeJdbcTask(boolean async, JdbcWrapper jw, JdbcTask<T> task) {
+        return executeJdbcTask(async, jw, task, false, null);
+    }
+
+    <T> JdbcFuture<T> executeJdbcTask(boolean async, JdbcWrapper jw, JdbcTask<T> task,
+            Session expectedSession) {
+        return executeJdbcTask(async, jw, task, false, expectedSession);
+    }
+
+    <T> JdbcFuture<T> executeJdbcTaskForClose(boolean async, JdbcWrapper jw, Session expectedSession,
+            JdbcTask<T> task) {
+        return executeJdbcTask(async, jw, task, true, expectedSession);
+    }
+
+    private <T> JdbcFuture<T> executeJdbcTask(boolean async, JdbcWrapper jw, JdbcTask<T> task,
+            boolean allowClosing, Session expectedSession) {
         try {
-            checkClosed();
-            AsyncCallback<T> ac = session.createCallback(async);
+            Session s;
+            synchronized (this) {
+                s = session;
+                if (s == null)
+                    throw DbException.get(ErrorCode.OBJECT_CLOSED);
+                if (!allowClosing && closing)
+                    throw DbException.get(ErrorCode.OBJECT_CLOSED);
+                if (expectedSession != null && s != expectedSession)
+                    throw DbException.get(ErrorCode.OBJECT_CLOSED);
+            }
+            if (allowClosing) {
+                // Close tasks must only run on the captured session while it is still
+                // current and actually usable (AutoReconnectSession.isClosed() alone
+                // cannot prove its underlying session is alive).
+                if (isSessionUnavailable(s))
+                    throw DbException.get(ErrorCode.OBJECT_CLOSED);
+            } else {
+                s.checkClosed();
+            }
+            AsyncCallback<T> ac = s.createCallback(async);
             JdbcFuture<T> jf = new JdbcFuture<>(ac, jw);
-            session.execute(async, ac, () -> {
+            s.execute(async, ac, () -> {
                 try {
                     task.run(ac);
                 } catch (Throwable t) {
@@ -139,8 +179,41 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
             });
             return jf;
         } catch (Exception e) {
-            return new JdbcFuture<>(Future.failedFuture(DbException.toSQLException(e)), this);
+            return new JdbcFuture<>(Future.failedFuture(DbException.toSQLException(e)), jw);
         }
+    }
+
+    // AutoReconnectSession.isClosed() always returns false, so unwrap delegated
+    // sessions when deciding whether a close task may still be sent.
+    static boolean isSessionUnavailable(Session s) {
+        if (s == null)
+            return true;
+        if (s.isClosed())
+            return true;
+        if (s instanceof DelegatedSession) {
+            Session delegate = ((DelegatedSession) s).getSession();
+            if (delegate == null || delegate == s)
+                return true;
+            return isSessionUnavailable(delegate);
+        }
+        return false;
+    }
+
+    boolean isCurrentSession(Session s) {
+        synchronized (this) {
+            return session == s;
+        }
+    }
+
+    // Remaining bounded wait shared by all cached prepared statements during close().
+    long getCloseWaitTimeoutMs() {
+        long deadline = closeDeadlineMillis;
+        if (deadline == 0L)
+            return ClientSession.SCHEDULER_TASK_TIMEOUT_MS;
+        long remaining = deadline - System.currentTimeMillis();
+        if (remaining <= 0L)
+            return 0L;
+        return Math.min(ClientSession.SCHEDULER_TASK_TIMEOUT_MS, remaining);
     }
 
     /**
@@ -419,7 +492,14 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
     }
 
     public void setSession(Session session) {
-        this.session = session;
+        synchronized (this) {
+            // Never clear an active closing lifecycle: close() may still be
+            // tearing down the previous session and another thread could
+            // otherwise start a second concurrent close or use the connection.
+            if (closing)
+                return;
+            this.session = session;
+        }
     }
 
     /**
@@ -429,48 +509,106 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
      * rolled back.
      */
     @Override
-    public synchronized void close() throws SQLException {
-        try {
-            debugCodeCall("close");
-            if (session == null) {
+    public void close() throws SQLException {
+        Session s;
+        synchronized (this) {
+            if (closing || session == null) {
                 return;
             }
-            session.cancel();
-            synchronized (session) {
-                try {
-                    if (!session.isClosed()) {
-                        try {
-                            closePreparedCommands();
-                        } finally {
-                            session.close();
-                        }
-                    }
-                } finally {
-                    session = null;
+            closing = true;
+            s = session;
+            closeDeadlineMillis = System.currentTimeMillis()
+                    + ClientSession.SCHEDULER_TASK_TIMEOUT_MS;
+        }
+        SQLException failure = null;
+        try {
+            debugCodeCall("close");
+            try {
+                s.cancel();
+            } catch (Exception e) {
+                failure = logAndConvert(e);
+            }
+            // Do not hold the session monitor here: ClientSession.close() may offload
+            // its cleanup to the scheduler, and holding the monitor would deadlock.
+            // Always close statement resources; a quarantined/closed session
+            // no longer accepts scheduler tasks, so close() must not skip them.
+            try {
+                closePreparedCommands();
+            } catch (Exception e) {
+                SQLException se = logAndConvert(e);
+                if (failure == null) {
+                    failure = se;
+                } else if (failure != se) {
+                    failure.addSuppressed(se);
+                }
+            }
+            try {
+                s.close();
+            } catch (Exception e) {
+                SQLException se = logAndConvert(e);
+                if (failure == null) {
+                    failure = se;
+                } else if (failure != se) {
+                    failure.addSuppressed(se);
                 }
             }
         } catch (Exception e) {
-            throw logAndConvert(e);
+            SQLException se = logAndConvert(e);
+            if (failure == null) {
+                failure = se;
+            } else if (failure != se) {
+                failure.addSuppressed(se);
+            }
+        } finally {
+            synchronized (this) {
+                if (session == s)
+                    session = null;
+                closing = false;
+                closeDeadlineMillis = 0L;
+            }
         }
+        if (failure != null)
+            throw failure;
     }
 
     private void closePreparedCommands() throws SQLException {
-        commit = closeAndSetNull(commit);
-        rollback = closeAndSetNull(rollback);
-        getReadOnly = closeAndSetNull(getReadOnly);
-        getGeneratedKeys = closeAndSetNull(getGeneratedKeys);
-        getTIL = closeAndSetNull(getTIL);
-        setTIL = closeAndSetNull(setTIL);
-        getQueryTimeout = closeAndSetNull(getQueryTimeout);
-        setQueryTimeout = closeAndSetNull(setQueryTimeout);
+        SQLException failure = null;
+        failure = closeAndSetNull(commit, failure);
+        commit = null;
+        failure = closeAndSetNull(rollback, failure);
+        rollback = null;
+        failure = closeAndSetNull(getReadOnly, failure);
+        getReadOnly = null;
+        failure = closeAndSetNull(getGeneratedKeys, failure);
+        getGeneratedKeys = null;
+        failure = closeAndSetNull(getTIL, failure);
+        getTIL = null;
+        failure = closeAndSetNull(setTIL, failure);
+        setTIL = null;
+        failure = closeAndSetNull(getQueryTimeout, failure);
+        getQueryTimeout = null;
+        failure = closeAndSetNull(setQueryTimeout, failure);
+        setQueryTimeout = null;
+        if (failure != null)
+            throw failure;
     }
 
-    private static JdbcPreparedStatement closeAndSetNull(JdbcPreparedStatement command)
-            throws SQLException {
+    private static SQLException closeAndSetNull(JdbcPreparedStatement command,
+            SQLException failure) {
         if (command != null) {
-            command.close();
+            try {
+                command.close();
+            } catch (Exception e) {
+                SQLException se = e instanceof SQLException ? (SQLException) e
+                        : DbException.toSQLException(e);
+                if (failure == null) {
+                    failure = se;
+                } else if (failure != se) {
+                    failure.addSuppressed(se);
+                }
+            }
         }
-        return null;
+        return failure;
     }
 
     /**
@@ -481,20 +619,66 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
      * @throws SQLException if the connection is closed
      */
     @Override
-    public synchronized void setAutoCommit(boolean autoCommit) throws SQLException {
+    public void setAutoCommit(boolean autoCommit) throws SQLException {
         try {
             if (isDebugEnabled()) {
                 debugCode("setAutoCommit(" + autoCommit + ");");
             }
             checkClosed();
-            if (autoCommit && !session.isAutoCommit()) {
-                commit();
+            Session s = session;
+            if (s == null) {
+                throw DbException.get(ErrorCode.OBJECT_CLOSED);
             }
-            if (autoCommit != session.isAutoCommit()) {
-                // 不需要响应
-                executeJdbcTask(false, ac -> {
-                    session.setAutoCommit(autoCommit);
+            if (autoCommit && !isAutoCommitRequested(s)) {
+                if (needsCommitBeforeAutoCommitOn(s))
+                    commit();
+            }
+            if (autoCommit != isAutoCommitRequested(s)) {
+                // 同步 JDBC API 必须等该 session 的调度任务真正执行完(含编码/flush
+                // 和本地状态更新)，否则 shared/virtual 连接上会静默丢状态、连续
+                // setAutoCommit 基于旧值跳过，异常也会被吞进未观察的 future。
+                // 等待必须有界：调度器阻塞/停止时不能永久挂住调用方。
+                final long timeoutMs = getSchedulerTaskTimeoutMs();
+                final AtomicBoolean timedOut = new AtomicBoolean();
+                final AtomicReference<Throwable> timeoutError = new AtomicReference<>();
+                final AtomicBoolean completed = new AtomicBoolean();
+                JdbcFuture<Void> jf = executeJdbcTask(false, ac -> {
+                    if (timedOut.get()) {
+                        completeJdbcTask(ac, timeoutError.get(), null, completed);
+                        return;
+                    }
+                    Session current = s;
+                    ClientSession cs = findClientSession(current);
+                    // Second cancellation check after the task is already running:
+                    // the caller may have timed out between the first check and the
+                    // actual setAutoCommit call.
+                    if (timedOut.get()) {
+                        completeJdbcTask(ac, timeoutError.get(), null, completed);
+                        return;
+                    }
+                    if (cs != null && !current.isServer()) {
+                        // Carry the cancel flag through a call-thread context so it
+                        // follows a delegating/reconnecting wrapper to whichever
+                        // ClientSession actually handles the call, instead of being
+                        // attached to an old session instance.
+                        AtomicBoolean previous = ClientSession.pushAutoCommitCancelFlag(timedOut);
+                        try {
+                            current.setAutoCommit(autoCommit);
+                        } finally {
+                            ClientSession.restoreAutoCommitCancelFlag(previous);
+                        }
+                    } else {
+                        current.setAutoCommit(autoCommit);
+                    }
+                    completeJdbcTask(ac, null, null, completed);
                 });
+                try {
+                    jf.getFuture().get(timeoutMs);
+                } catch (RuntimeException e) {
+                    timedOut.set(true);
+                    timeoutError.compareAndSet(null, e);
+                    throw e;
+                }
             }
         } catch (Exception e) {
             throw logAndConvert(e);
@@ -508,30 +692,172 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
      * @throws SQLException if the connection is closed
      */
     @Override
-    public synchronized boolean getAutoCommit() throws SQLException {
+    public boolean getAutoCommit() throws SQLException {
         try {
             checkClosed();
             debugCodeCall("getAutoCommit");
-            return session.isAutoCommit();
+            Session s = session;
+            if (s == null) {
+                throw DbException.get(ErrorCode.OBJECT_CLOSED);
+            }
+            return isAutoCommitRequested(s);
         } catch (Exception e) {
             throw logAndConvert(e);
         }
     }
 
     void sendTransactionStatementPacketSync(int type, String savepointName) throws SQLException {
-        executeJdbcTask(false, ac -> {
+        final long timeoutMs = getSchedulerTaskTimeoutMs();
+        final AtomicBoolean timedOut = new AtomicBoolean();
+        final AtomicReference<Throwable> timeoutError = new AtomicReference<>();
+        final AtomicBoolean completed = new AtomicBoolean();
+        final AtomicReference<ClientSession> pendingSession = new AtomicReference<>();
+        final AtomicReference<Integer> pendingPacketId = new AtomicReference<>(0);
+        JdbcFuture<Object> jf = executeJdbcTask(false, ac -> {
+            if (timedOut.get()) {
+                completeJdbcTask(ac, timeoutError.get(), null, completed);
+                return;
+            }
             SessionTransactionStatement p = new SessionTransactionStatement(type);
             if (savepointName != null)
                 p.setSavepointName(savepointName);
-            session.send(p).onComplete(ar -> {
+            Session current = session;
+            ClientSession cs = findClientSession(current);
+            Future<?> future;
+            if (cs != null && !current.isServer()) {
+                int packetId = cs.getNextId();
+                pendingSession.set(cs);
+                pendingPacketId.set(packetId);
+                // Publish the packetId before the second cancellation check so the
+                // timeout path either sees the packetId (and can cancel it) or this
+                // task sees timedOut and never sends the packet.
+                if (timedOut.get()) {
+                    completeJdbcTask(ac, timeoutError.get(), null, completed);
+                    return;
+                }
+                try {
+                    future = cs.sendWithCancelFlag(p, packetId, null, timedOut);
+                } catch (Throwable t) {
+                    Throwable timeout = timeoutError.get();
+                    if (timedOut.get() && timeout != null) {
+                        cancelTimedOutTransactionStatement(cs, packetId, timeout, timedOut);
+                    }
+                    throw t;
+                }
+            } else {
+                if (timedOut.get()) {
+                    completeJdbcTask(ac, timeoutError.get(), null, completed);
+                    return;
+                }
+                future = current.send(p);
+            }
+            future.onComplete(ar -> {
                 // 不能这样，此时是AsyncCallback<Object>，会把ar当成Object设置成结果
                 // ac.setAsyncResult(ar);
                 if (ar.isSucceeded())
-                    ac.setAsyncResult(ar.getResult());
+                    completeJdbcTask(ac, null, ar.getResult(), completed);
                 else
-                    ac.setAsyncResult(ar.getCause());
+                    completeJdbcTask(ac, ar.getCause(), null, completed);
             });
-        }).get();
+        });
+        try {
+            jf.getFuture().get(timeoutMs);
+        } catch (RuntimeException e) {
+            if (!isTimeoutFailure(e)) {
+                // Server-side error response (for example a failed COMMIT or
+                // pending DDL rollback error) completed the future normally;
+                // it is not a client timeout and must not isolate the session.
+                throw logAndConvert(e);
+            }
+            timedOut.set(true);
+            timeoutError.compareAndSet(null, e);
+            ClientSession cs = pendingSession.get();
+            Integer pendingId = pendingPacketId.get();
+            int packetId = pendingId != null ? pendingId : 0;
+            cancelTimedOutTransactionStatement(cs, packetId, e, timedOut);
+            throw logAndConvert(e);
+        }
+    }
+
+    private static boolean isTimeoutFailure(Throwable error) {
+        Throwable t = error;
+        for (int depth = 0; t != null && depth < 16; depth++) {
+            if (t instanceof DbException
+                    && ((DbException) t).getErrorCode() == ErrorCode.NETWORK_TIMEOUT_1)
+                return true;
+            if (t instanceof SQLException
+                    && ((SQLException) t).getErrorCode() == ErrorCode.NETWORK_TIMEOUT_1)
+                return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private static void cancelTimedOutTransactionStatement(ClientSession cs, int packetId,
+            Throwable error, AtomicBoolean cancelFlag) {
+        if (cs == null || packetId <= 0)
+            return;
+        try {
+            TcpClientConnection.CancelOutcome outcome = cs.cancelPendingCallback(packetId, error,
+                    cancelFlag);
+            if (outcome == TcpClientConnection.CancelOutcome.ENCODING
+                    || outcome == TcpClientConnection.CancelOutcome.ENCODED) {
+                // The packet may already be on the wire; closing the connection
+                // makes the timed-out transaction statement deterministic instead
+                // of letting a later COMMIT/ROLLBACK execute ambiguously.
+                cs.isolateAfterTransactionCancelRace(packetId, error);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final String SCHEDULER_TASK_TIMEOUT_PROPERTY = "lealone.client.scheduler_task_timeout_ms";
+
+    private static long getSchedulerTaskTimeoutMs() {
+        String value = System.getProperty(SCHEDULER_TASK_TIMEOUT_PROPERTY);
+        if (value != null) {
+            try {
+                long timeout = Long.parseLong(value);
+                if (timeout > 0)
+                    return timeout;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return ClientSession.SCHEDULER_TASK_TIMEOUT_MS;
+    }
+
+    private static <T> void completeJdbcTask(AsyncCallback<T> ac, Throwable error, T result,
+            AtomicBoolean completed) {
+        if (completed.compareAndSet(false, true)) {
+            if (error != null)
+                setAsyncResult(ac, error);
+            else
+                ac.setAsyncResult(result);
+        }
+    }
+
+    private static ClientSession findClientSession(Session session) {
+        Session current = session;
+        while (current instanceof DelegatedSession) {
+            current = ((DelegatedSession) current).getSession();
+            if (current == null)
+                return null;
+        }
+        return current instanceof ClientSession ? (ClientSession) current : null;
+    }
+
+    // JDBC transitions and getAutoCommit() must observe the latest requested
+    // auto-commit mode (including a switch still queued under NIO backpressure),
+    // while ClientSession.isAutoCommit() keeps meaning the published/confirmed
+    // state server-side.
+    private static boolean isAutoCommitRequested(Session s) {
+        ClientSession cs = findClientSession(s);
+        return cs != null ? cs.getPendingAutoCommit() : s.isAutoCommit();
+    }
+
+    private static boolean needsCommitBeforeAutoCommitOn(Session s) {
+        ClientSession cs = findClientSession(s);
+        return cs != null ? cs.needsCommitBeforeAutoCommitOn() : !s.isAutoCommit();
     }
 
     boolean allowSendTransactionStatementPacket() {
@@ -647,7 +973,8 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
     public boolean isClosed() throws SQLException {
         try {
             debugCodeCall("isClosed");
-            return session == null || session.isClosed();
+            Session s = session;
+            return closing || s == null || s.isClosed();
         } catch (Exception e) {
             throw logAndConvert(e);
         }
@@ -1392,10 +1719,18 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
      * @throws DbException if the connection or session is closed
      */
     protected void checkClosed() {
-        if (session == null) {
+        // Lock-free: this method is also called from the session's scheduler thread
+        // while a caller thread may be waiting for that task. Taking the connection
+        // monitor here can create a permanent lock-order deadlock (for example with
+        // isValid()/setAutoCommit() waiting for a scheduler task).
+        if (closing) {
             throw DbException.get(ErrorCode.OBJECT_CLOSED);
         }
-        session.checkClosed();
+        Session s = session;
+        if (s == null) {
+            throw DbException.get(ErrorCode.OBJECT_CLOSED);
+        }
+        s.checkClosed();
     }
 
     String getURL() {
@@ -1519,13 +1854,16 @@ public class JdbcConnection extends JdbcWrapper implements Connection {
      * @return true if the connection is valid.
      */
     @Override
-    public synchronized boolean isValid(int timeout) {
+    public boolean isValid(int timeout) {
         try {
             debugCodeCall("isValid", timeout);
-            if (session == null || session.isClosed()) {
+            Session s = session;
+            if (closing || s == null || s.isClosed()) {
                 return false;
             }
-            // force a network round trip (if networked)
+            // force a network round trip (if networked); getTransactionIsolation() runs
+            // the task on the session scheduler and waits for it, so no connection
+            // monitor may be held here.
             getTransactionIsolation();
             return true;
         } catch (Exception e) {

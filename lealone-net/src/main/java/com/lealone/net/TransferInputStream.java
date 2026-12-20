@@ -79,6 +79,19 @@ public class TransferInputStream implements NetInputStream {
         this.session = session;
     }
 
+    private void checkSize(long size, int minBytesPerElement, String what) throws IOException {
+        if (size < 0) {
+            throw new IOException("非法的" + what + "大小: " + size);
+        }
+        if (size > Integer.MAX_VALUE) {
+            throw new IOException("非法的" + what + "大小(溢出): " + size);
+        }
+        int available = bufferInputStream.available();
+        if (size > available / minBytesPerElement) {
+            throw new EOFException(what + "数据不完整, 需要元素数: " + size + ", 剩余字节数: " + available);
+        }
+    }
+
     // 如果当前用的是全局输入buffer仅仅是复位，
     // 如果用的是全局输入buffer的slice，就是把全局输入buffer的packetCount减一
     public void close() {
@@ -159,6 +172,10 @@ public class TransferInputStream implements NetInputStream {
         if (len < 0 || len > (Integer.MAX_VALUE >> 1)) {
             throw new IOException("非法的字符串长度: " + len + " (允许范围 0.." + (Integer.MAX_VALUE >> 1) + ")");
         }
+        if (len > (bufferInputStream.available() >>> 1)) {
+            throw new EOFException("字符串数据不完整, 需要字符数: " + len + ", 剩余字节数: "
+                    + bufferInputStream.available());
+        }
         byte[] bytes = DataUtils.newBytes(len << 1);
         in.readFully(bytes);
         // 不能直接用 new String(bytes, UTF_16BE): JDK 解码器会把不成对的代理项
@@ -195,6 +212,13 @@ public class TransferInputStream implements NetInputStream {
         int len = readInt();
         if (len == -1) {
             return null;
+        }
+        if (len < -1) {
+            throw new IOException("非法的字节数组长度: " + len);
+        }
+        if (len > bufferInputStream.available()) {
+            throw new EOFException("字节数组数据不完整, 需要字节数: " + len + ", 剩余字节数: "
+                    + bufferInputStream.available());
         }
         byte[] b = DataUtils.newBytes(len);
         in.readFully(b);
@@ -276,15 +300,23 @@ public class TransferInputStream implements NetInputStream {
                 long precision = readLong();
                 return ValueLob.create(type, session.getDataHandler(), tableId, id, hmac, precision);
             }
+            String lobType = type == Value.BLOB ? "BLOB" : "CLOB";
+            checkSize(length, 1, lobType);
             byte[] small;
             int len = (int) length;
             if (type == Value.BLOB) {
-                small = new byte[len];
-                IOUtils.readFully(in, small);
+                small = DataUtils.newBytes(len);
+                int read = IOUtils.readFully(in, small);
+                if (read != len) {
+                    throw new EOFException("BLOB数据不完整, 需要字节数: " + len + ", 实际读取: " + read);
+                }
             } else {
                 DataReader reader = new DataReader(in);
                 char[] buff = new char[len];
-                IOUtils.readFully(reader, buff);
+                int read = IOUtils.readFully(reader, buff);
+                if (read != len) {
+                    throw new EOFException("CLOB数据不完整, 需要字符数: " + len + ", 实际读取: " + read);
+                }
                 small = new String(buff).getBytes("UTF-8");
             }
             int magic = readInt();
@@ -294,12 +326,20 @@ public class TransferInputStream implements NetInputStream {
         case Value.ARRAY: {
             int len = readInt();
             Class<?> componentType = Object.class;
+            long count;
             if (len < 0) {
-                len = -(len + 1);
+                if (len == Integer.MIN_VALUE) {
+                    throw new IOException("非法的数组大小(溢出): " + len);
+                }
+                count = -((long) len + 1);
                 componentType = Utils.loadUserClass(readString());
+            } else {
+                count = len;
             }
-            Value[] list = new Value[len];
-            for (int i = 0; i < len; i++) {
+            checkSize(count, 4, "ARRAY");
+            int size = (int) count;
+            Value[] list = new Value[size];
+            for (int i = 0; i < size; i++) {
                 list[i] = readValue();
             }
             return ValueArray.get(componentType, list);
@@ -307,6 +347,7 @@ public class TransferInputStream implements NetInputStream {
         case Value.RESULT_SET: {
             SimpleResultSet rs = new SimpleResultSet();
             int columns = readInt();
+            checkSize(columns, 16, "RESULT_SET columns");
             for (int i = 0; i < columns; i++) {
                 rs.addColumn(readString(), readInt(), readInt(), readInt());
             }
@@ -314,6 +355,7 @@ public class TransferInputStream implements NetInputStream {
                 if (!readBoolean()) {
                     break;
                 }
+                checkSize(columns, 4, "RESULT_SET row");
                 Object[] o = new Object[columns];
                 for (int i = 0; i < columns; i++) {
                     o[i] = readValue().getObject();
@@ -324,12 +366,22 @@ public class TransferInputStream implements NetInputStream {
         }
         case Value.SET:
         case Value.LIST: {
-            int size = readInt();
+            int len = readInt();
             Class<?> componentType = Object.class;
-            if (size < 0) {
-                size = -(size + 1);
+            long count;
+            if (len < 0) {
+                if (len == Integer.MIN_VALUE) {
+                    throw new IOException("非法的" + (type == Value.LIST ? "LIST" : "SET")
+                            + "大小(溢出): " + len);
+                }
+                count = -((long) len + 1);
                 componentType = Utils.loadUserClass(readString());
+            } else {
+                count = len;
             }
+            String collectionType = type == Value.LIST ? "LIST" : "SET";
+            checkSize(count, 4, collectionType);
+            int size = (int) count;
             Value[] values = new Value[size];
             for (int i = 0; i < size; i++) {
                 values[i] = readValue();
@@ -342,14 +394,22 @@ public class TransferInputStream implements NetInputStream {
         case Value.MAP: {
             int size = readInt();
             Class<?> kType = Object.class, vType = Object.class;
+            long entryCount;
             if (size < 0) {
-                size = -(size + 1);
+                if (size == Integer.MIN_VALUE) {
+                    throw new IOException("非法的MAP大小(溢出): " + size);
+                }
+                entryCount = -((long) size + 1);
                 kType = Utils.loadUserClass(readString());
                 vType = Utils.loadUserClass(readString());
+            } else {
+                entryCount = size;
             }
-            size = size * 2;
-            Value[] values = new Value[size];
-            for (int i = 0; i < size; i += 2) {
+            long valueCount = entryCount * 2; // entryCount <= Integer.MAX_VALUE, 不会溢出 long
+            checkSize(valueCount, 4, "MAP");
+            int count = (int) valueCount;
+            Value[] values = new Value[count];
+            for (int i = 0; i < count; i += 2) {
                 values[i] = readValue();
                 values[i + 1] = readValue();
             }
@@ -423,7 +483,7 @@ public class TransferInputStream implements NetInputStream {
                 }
                 return len;
             } catch (EOFException e) {
-                return i;
+                return i == 0 ? -1 : i;
             }
         }
     }
