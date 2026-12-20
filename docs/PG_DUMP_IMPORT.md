@@ -39,7 +39,9 @@ pg_restore -f dump.sql backup.dump
 - `CREATE SCHEMA`（转为 `IF NOT EXISTS`）、`CREATE TABLE`、`CREATE SEQUENCE`、
   `CREATE [UNIQUE] INDEX`（btree/hash）；
 - `ALTER TABLE ... ADD CONSTRAINT`（PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK）；
-  `DEFERRABLE`/`INITIALLY DEFERRED` 等约束时序选项会剥离（导入后按立即约束执行）；
+  `DEFERRABLE`/`INITIALLY DEFERRED` 等约束时序选项会剥离（导入后按立即约束执行），
+  `NOT VALID` 也会剥离（导入时按校验约束创建）；`COMMENT ON CONSTRAINT` 跳过并告警；
+  列名/约束名为 `deferrable` 的标识符不会被误删；
 - `ALTER SEQUENCE ... RESTART WITH`；
 - `pg_catalog.setval(seq, value, is_called)` 按 PostgreSQL 语义恢复序列状态：
   支持 `is_called=false/true`、序列边界（MAXVALUE/MINVALUE）耗尽、CYCLE 回绕、
@@ -62,9 +64,12 @@ pg_restore -f dump.sql backup.dump
     `time/timestamp [without|with time zone]`（`timestamp with time zone` 按 Lealone
     `TIMESTAMP` 本机时区转换；`time[(p)] with time zone` 映射为 `VARCHAR` 保留文本）、
     `bytea`、`uuid`、`json/jsonb`（映射为 `VARCHAR` 字符串）；
-  - `bytea` 语义与 PostgreSQL 一致：以 `\x...`/`\X...` 开头按 hex 解析；不带前缀
-    （包括 COPY 和 SQL 字面量、`bytea_output=escape`）按 escape 格式解析
-    （可打印字符为原字节，`\ooo` 和 `\\` 为八进制/反斜杠转义，非法转义报错）；
+  - `bytea` 在 RESTORE 执行上下文中的语义与 PostgreSQL 一致：以 `\x...`/`\X...`
+    开头按 hex 解析（hex 内空白忽略）；不带前缀（包括 COPY 和 SQL 字面量、
+    `bytea_output=escape`）按 escape 格式解析（可打印字符为原字节，非 ASCII 按 UTF-8，
+    `\ooo` 必须是 3 位八进制且 ≤377，`\\` 为反斜杠，非法转义报错）；
+    RESTORE 之外的既有 SQL `CAST('0102' AS BINARY)` 等仍保持 Lealone 原来的裸 hex
+    语义，不受导入兼容逻辑影响；
   - PostgreSQL 合法的命名 dollar-quote（`$tag$...$tag$`）在执行前转为普通 SQL
     字符串字面量；
 - SQL 重写跳过逻辑区分 `E'...'` 转义字符串与标准字符串（`standard_conforming_strings=on`
@@ -77,21 +82,28 @@ pg_restore -f dump.sql backup.dump
 - 普通/唯一/复合/表达式/INCLUDE/GIN 等索引的导入策略：
   - 普通 btree/hash 索引正常创建；
   - `INCLUDE (...)` 列剥离，按 key 列建普通索引并告警；
-  - `WITH (fillfactor=...)` 存储参数和 `TABLESPACE ...` 剥离并告警；
+  - `WITH (fillfactor=...)` 存储参数和 `TABLESPACE ...` 剥离并告警（表级
+    `CREATE TABLE ... WITH (...)` 也同样剥离）；
   - 部分非唯一索引剥离 `WHERE` 谓词按全量索引导入并告警；
   - 部分唯一索引、表达式索引以及 gin/gist/brin 等非 btree/hash 索引跳过并告警，
     不会中止整个导入；
 - `ALTER ... OWNER TO ...`、`ALTER SEQUENCE ... OWNED BY ...`、`GRANT`/`REVOKE`、
   `ALTER DEFAULT PRIVILEGES`、`ALTER TABLE ... ALTER COLUMN ... SET STATISTICS`
-  会跳过；`CREATE MATERIALIZED VIEW`/`REFRESH MATERIALIZED VIEW`/
-  `COMMENT ON MATERIALIZED VIEW`、`CREATE EXTENSION` 及其关联索引/注释跳过并告警；
+  会跳过；`CREATE MATERIALIZED VIEW`/`ALTER MATERIALIZED VIEW`/
+  `REFRESH MATERIALIZED VIEW`/`COMMENT ON MATERIALIZED VIEW`、物化视图列注释与关联索引、
+  `CREATE EXTENSION` 及其关联注释跳过并告警（物化视图按 schema 限定名匹配，不会误跳过
+  其它 schema 同名普通表的索引）；
 - 其它顶层 SQL（如 `INSERT`）交由 Lealone SQL 引擎执行；
 - autoCommit 导入返回前会等待本次创建索引的异步重建完成并检查索引访问门禁
   （索引构建失败/被移除时导入报错，不会静默成功）；等待期间不会与 embedded
   scheduler 线程并发驱动同一构建任务；
 - 显式事务中创建的 StandardSecondaryIndex 在当前事务内同步构建（可见本事务未提交
   行），提交/回滚与索引元数据一致，大表多索引 dump 不会在事务内触发 pending
-  standard index reconcile 失败；
+  standard index reconcile 失败；同步构建遇到唯一键冲突等失败会直接抛出使 CREATE INDEX
+  失败并清理，不会静默发布空索引；
+- 显式事务中导入 `CREATE INDEX ... USING hash` 会自动转为 btree 索引并告警；
+  直接 SQL 在显式事务里对含有本事务未提交写入的表执行 `CREATE HASH INDEX` 会被明确
+  拒绝（50100），避免异步 hash 构建看不到未提交行而生成空索引；
 - 包含全新 schema 的 pg_dump 可以在显式事务中 `BEGIN; RESTORE; COMMIT/ROLLBACK`。
 
 ## 限制/注意
@@ -99,7 +111,8 @@ pg_restore -f dump.sql backup.dump
 - 不直接解析 PostgreSQL 物理数据目录/`pg_basebackup`，也不解析 `pg_dump -Fc`
   二进制归档（请先 `pg_restore -f` 转 plain SQL）；
 - 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB，超过会报受控错误
-  （不会 OOM 关闭数据库）；dollar-tag 长度也受该上限保护；
+  （不会 OOM 关闭数据库）；dollar-tag 最长 64 字符，超长或未闭合按普通 `$` 处理并
+  受 16MiB 语句上限保护；
 - 不支持 `--quote-all-identifiers`（类型名也被加引号时会解析失败）；
   需要时用默认 pg_dump（只对必要标识符加引号）；
 - 当前 Lealone 引擎的对象名查找始终大小写不敏感（`database_to_upper=false` 只影响
