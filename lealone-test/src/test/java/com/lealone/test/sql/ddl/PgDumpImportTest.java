@@ -424,7 +424,19 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                             + "COMMENT ON CONSTRAINT tcheck_ck ON app.tcheck IS 'ck comment';\n"
                             + "CREATE TABLE app.tstat(set INT, statistics INT);\n"
                             + "ALTER TABLE app.tstat ADD CONSTRAINT tstat_uq UNIQUE(set, statistics);\n"
-                            + "CREATE TABLE app.deft(id INT, deferrable INT);\n",
+                            + "CREATE TABLE app.deft(id INT, deferrable INT);\n"
+                            + "CREATE TABLE app.p(id INT PRIMARY KEY);\n"
+                            + "CREATE TABLE app.c1(id INT PRIMARY KEY, pid INT DEFAULT 1, "
+                            + "CONSTRAINT fk1 FOREIGN KEY(pid) REFERENCES app.p(id) ON DELETE SET DEFAULT DEFERRABLE INITIALLY DEFERRED);\n"
+                            + "CREATE TABLE app.c2(id INT PRIMARY KEY, pid INT, "
+                            + "CONSTRAINT fk2 FOREIGN KEY(pid) REFERENCES app.p(id) MATCH FULL DEFERRABLE);\n"
+                            + "CREATE TABLE app.c3(id INT PRIMARY KEY, pid INT REFERENCES app.p(id) MATCH SIMPLE DEFERRABLE);\n"
+                            + "CREATE TABLE app.c4(id INT PRIMARY KEY, pid INT REFERENCES app.p DEFERRABLE);\n"
+                            + "CREATE UNLOGGED TABLE app.u(id INT, a TEXT) WITH (fillfactor='70');\n"
+                            + "CREATE TABLE app.q(id INT, \"a\" TEXT);\n"
+                            + "ALTER TABLE app.q ADD COLUMN \"b\" TEXT;\n"
+                            + "ALTER TABLE app.q ALTER COLUMN \"a\" TYPE TEXT;\n"
+                            + "CREATE TABLE app.ct AS SELECT CAST('a' AS text) AS x, CAST(NULL AS text) AS y;\n",
                     StandardCharsets.UTF_8);
             cleanup();
             int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
@@ -447,6 +459,14 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             assertQueryEquals(1L, "SELECT COUNT(*) FROM app.deft WHERE deferrable=2");
             assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
                     + "WHERE TABLE_NAME='DEFT' AND COLUMN_NAME='DEFERRABLE'");
+            assertQueryEquals(4L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
+                    + "WHERE TABLE_SCHEMA='APP' AND TABLE_NAME IN ('C1','C2','C3','C4')");
+            assertQueryEquals(12, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='U' AND COLUMN_NAME='A'");
+            assertQueryEquals(2L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='Q' AND DATA_TYPE=12 AND COLUMN_NAME IN ('A','B')");
+            assertQueryEquals(2L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='CT' AND DATA_TYPE=12 AND COLUMN_NAME IN ('X','Y')");
         } finally {
             cleanup();
             Files.deleteIfExists(file);
@@ -489,6 +509,97 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         assertQueryEquals(2L, "SELECT OCTET_LENGTH(CAST('0102' AS BINARY))");
         assertSqlFails("SELECT CAST('ABCDEFGH' AS BINARY)");
         assertQueryEquals(2L, "SELECT OCTET_LENGTH(CAST('0102' AS BINARY))");
+    }
+
+    @Test
+    public void importsNonBmpByteaEscape() throws Exception {
+        Path file = Files.createTempFile("pgdump-nonbmp-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.b(id INT, b BYTEA);\n"
+                            + "INSERT INTO app.b VALUES (1, '😀');\n"
+                            + "COPY app.b (id, b) FROM stdin;\n"
+                            + "2\t😀\n"
+                            + "3\t中\n"
+                            + "\\.\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            assertTrue(executeUpdate(
+                    "RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'") > 0);
+            assertArrayEquals(hex("f09f9880"), queryBytes("SELECT b FROM app.b WHERE id=1"));
+            assertArrayEquals(hex("f09f9880"), queryBytes("SELECT b FROM app.b WHERE id=2"));
+            assertArrayEquals(hex("e4b8ad"), queryBytes("SELECT b FROM app.b WHERE id=3"));
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void reportsLineNumberAndTruncatedSql() throws Exception {
+        Path file = Files.createTempFile("pgdump-err-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.e(id INT);\n"
+                            + "SELECT 1 / 0;\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            try {
+                executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+                fail("expected restore failure");
+            } catch (RuntimeException e) {
+                String message = e.getMessage();
+                assertTrue(message, message.contains("-- PostgreSQL dump line 3:"));
+                assertTrue(message, message.length() < 4000);
+            }
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void importsIndexOpclassCollateStorageAndIdentityBounds() throws Exception {
+        Path file = Files.createTempFile("pgdump-opclass-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.op(id INT PRIMARY KEY, code VARCHAR(20));\n"
+                            + "INSERT INTO app.op VALUES (1,'a'),(2,'b');\n"
+                            + "CREATE UNIQUE INDEX op_code_uq ON app.op USING btree (code varchar_pattern_ops);\n"
+                            + "CREATE TABLE app.coll(id INT, name TEXT COLLATE pg_catalog.\"C\");\n"
+                            + "CREATE INDEX coll_name_idx ON app.coll USING btree (name COLLATE \"C\");\n"
+                            + "ALTER TABLE app.coll ALTER COLUMN name SET STORAGE EXTERNAL;\n"
+                            + "ALTER TABLE app.coll ALTER COLUMN name SET COMPRESSION pglz;\n"
+                            + "CREATE TABLE app.ti(id SMALLINT NOT NULL, v INT);\n"
+                            + "CREATE TABLE app.tj(id INTEGER NOT NULL, v INT);\n"
+                            + "ALTER TABLE app.ti ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY "
+                            + "(SEQUENCE NAME app.ti_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1);\n"
+                            + "ALTER TABLE app.tj ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY "
+                            + "(SEQUENCE NAME app.tj_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1);\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            assertTrue(executeUpdate(
+                    "RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'") > 0);
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='OP_CODE_UQ'");
+            assertSqlFails("INSERT INTO app.op VALUES (3, 'a')");
+            assertQueryEquals(12, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='COLL' AND COLUMN_NAME='NAME'");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='COLL_NAME_IDX'");
+            executeUpdate("ALTER SEQUENCE app.ti_id_seq RESTART WITH 32767");
+            assertQueryEquals(32767L, "SELECT NEXT VALUE FOR app.ti_id_seq");
+            assertSqlFails("SELECT NEXT VALUE FOR app.ti_id_seq");
+            executeUpdate("ALTER SEQUENCE app.tj_id_seq RESTART WITH 2147483647");
+            assertQueryEquals(2147483647L, "SELECT NEXT VALUE FOR app.tj_id_seq");
+            assertSqlFails("SELECT NEXT VALUE FOR app.tj_id_seq");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
     }
 
     @Test
@@ -693,6 +804,22 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         dropQuietly("DROP TABLE IF EXISTS app.tstat");
         dropQuietly("DROP TABLE IF EXISTS app.deft");
         dropQuietly("DROP TABLE IF EXISTS app.ht");
+        dropQuietly("DROP TABLE IF EXISTS app.b");
+        dropQuietly("DROP TABLE IF EXISTS app.e");
+        dropQuietly("DROP TABLE IF EXISTS app.ct");
+        dropQuietly("DROP TABLE IF EXISTS app.q");
+        dropQuietly("DROP TABLE IF EXISTS app.u");
+        dropQuietly("DROP TABLE IF EXISTS app.c1");
+        dropQuietly("DROP TABLE IF EXISTS app.c2");
+        dropQuietly("DROP TABLE IF EXISTS app.c3");
+        dropQuietly("DROP TABLE IF EXISTS app.c4");
+        dropQuietly("DROP TABLE IF EXISTS app.p");
+        dropQuietly("DROP TABLE IF EXISTS app.op");
+        dropQuietly("DROP TABLE IF EXISTS app.coll");
+        dropQuietly("DROP TABLE IF EXISTS app.ti");
+        dropQuietly("DROP TABLE IF EXISTS app.tj");
+        dropQuietly("DROP SEQUENCE IF EXISTS app.ti_id_seq");
+        dropQuietly("DROP SEQUENCE IF EXISTS app.tj_id_seq");
         dropQuietly("DROP SEQUENCE IF EXISTS app.dqs");
         dropQuietly("DROP TABLE IF EXISTS other.mv");
         dropQuietly("DROP SCHEMA IF EXISTS other");
