@@ -443,7 +443,12 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                             + "ALTER TABLE app.ck RENAME CONSTRAINT t_ck TO t_ck2;\n"
                             + "CREATE TABLE app.g(id INT PRIMARY KEY, collate INT CHECK (collate > 0));\n"
                             + "CREATE TABLE app.ren(id INT);\n"
-                            + "ALTER TABLE app.ren RENAME TO ren2;\n",
+                            + "ALTER TABLE app.ren RENAME TO ren2;\n"
+                            + "ALTER TABLE app.ck DROP CONSTRAINT IF EXISTS deferrable;\n"
+                            + "CREATE TABLE app.refdef(id INT PRIMARY KEY, pid INT REFERENCES app.deferrable(id));\n"
+                            + "CREATE TABLE app.alg(id INT, c INT);\n"
+                            + "ALTER TABLE app.alg ADD COLUMN y TEXT COLLATE \"C\";\n"
+                            + "ALTER TABLE app.alg ALTER COLUMN c TYPE TEXT COLLATE \"C\";\n",
                     StandardCharsets.UTF_8);
             cleanup();
             int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
@@ -482,6 +487,8 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             assertSqlFails("INSERT INTO app.g VALUES (2, -1)");
             assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
                     + "WHERE TABLE_SCHEMA='APP' AND TABLE_NAME='REN2'");
+            assertQueryEquals(2L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='ALG' AND DATA_TYPE=12 AND COLUMN_NAME IN ('C','Y')");
         } finally {
             cleanup();
             Files.deleteIfExists(file);
@@ -870,6 +877,8 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         dropQuietly("DROP TABLE IF EXISTS app.g");
         dropQuietly("DROP TABLE IF EXISTS app.ren");
         dropQuietly("DROP TABLE IF EXISTS app.ren2");
+        dropQuietly("DROP TABLE IF EXISTS app.refdef");
+        dropQuietly("DROP TABLE IF EXISTS app.alg");
         dropQuietly("DROP TABLE IF EXISTS app.op");
         dropQuietly("DROP TABLE IF EXISTS app.coll");
         dropQuietly("DROP TABLE IF EXISTS app.ti");
