@@ -436,7 +436,14 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                             + "CREATE TABLE app.q(id INT, \"a\" TEXT);\n"
                             + "ALTER TABLE app.q ADD COLUMN \"b\" TEXT;\n"
                             + "ALTER TABLE app.q ALTER COLUMN \"a\" TYPE TEXT;\n"
-                            + "CREATE TABLE app.ct AS SELECT CAST('a' AS text) AS x, CAST(NULL AS text) AS y;\n",
+                            + "CREATE TABLE app.ct AS SELECT CAST('a' AS text) AS x, CAST(NULL AS text) AS y;\n"
+                            + "CREATE TABLE app.deferrable(id INT PRIMARY KEY);\n"
+                            + "CREATE TABLE app.ck(id INT PRIMARY KEY, deferrable INT CHECK (deferrable > 0));\n"
+                            + "ALTER TABLE app.ck ADD CONSTRAINT t_ck CHECK ((id > 0 AND deferrable));\n"
+                            + "ALTER TABLE app.ck RENAME CONSTRAINT t_ck TO t_ck2;\n"
+                            + "CREATE TABLE app.g(id INT PRIMARY KEY, collate INT CHECK (collate > 0));\n"
+                            + "CREATE TABLE app.ren(id INT);\n"
+                            + "ALTER TABLE app.ren RENAME TO ren2;\n",
                     StandardCharsets.UTF_8);
             cleanup();
             int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
@@ -467,6 +474,14 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                     + "WHERE TABLE_NAME='Q' AND DATA_TYPE=12 AND COLUMN_NAME IN ('A','B')");
             assertQueryEquals(2L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
                     + "WHERE TABLE_NAME='CT' AND DATA_TYPE=12 AND COLUMN_NAME IN ('X','Y')");
+            executeUpdate("INSERT INTO app.ck VALUES (1, 2)");
+            assertSqlFails("INSERT INTO app.ck VALUES (2, -1)");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='CK' AND COLUMN_NAME='DEFERRABLE'");
+            executeUpdate("INSERT INTO app.g VALUES (1, 2)");
+            assertSqlFails("INSERT INTO app.g VALUES (2, -1)");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
+                    + "WHERE TABLE_SCHEMA='APP' AND TABLE_NAME='REN2'");
         } finally {
             cleanup();
             Files.deleteIfExists(file);
@@ -596,6 +611,42 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             executeUpdate("ALTER SEQUENCE app.tj_id_seq RESTART WITH 2147483647");
             assertQueryEquals(2147483647L, "SELECT NEXT VALUE FOR app.tj_id_seq");
             assertSqlFails("SELECT NEXT VALUE FOR app.tj_id_seq");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void reportsLongLiteralAndDeferredCommentErrors() throws Exception {
+        Path file = Files.createTempFile("pgdump-err2-", ".sql");
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("CREATE SCHEMA app;\n");
+            sb.append("SELECT CAST('").append("x".repeat(5000)).append("' AS INT);\n");
+            Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
+            cleanup();
+            try {
+                executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+                fail("expected conversion failure");
+            } catch (RuntimeException e) {
+                String message = e.getMessage();
+                assertTrue(message, message.length() < 4000);
+                assertTrue(message, message.contains("-- PostgreSQL dump line 2:"));
+            }
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.ok(id INT);\n"
+                            + "COMMENT ON SEQUENCE app.missing IS 'x';\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            try {
+                executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+                fail("expected missing sequence failure");
+            } catch (RuntimeException e) {
+                String message = e.getMessage();
+                assertTrue(message, message.contains("-- PostgreSQL dump line 3:"));
+            }
         } finally {
             cleanup();
             Files.deleteIfExists(file);
@@ -814,6 +865,11 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         dropQuietly("DROP TABLE IF EXISTS app.c3");
         dropQuietly("DROP TABLE IF EXISTS app.c4");
         dropQuietly("DROP TABLE IF EXISTS app.p");
+        dropQuietly("DROP TABLE IF EXISTS app.deferrable");
+        dropQuietly("DROP TABLE IF EXISTS app.ck");
+        dropQuietly("DROP TABLE IF EXISTS app.g");
+        dropQuietly("DROP TABLE IF EXISTS app.ren");
+        dropQuietly("DROP TABLE IF EXISTS app.ren2");
         dropQuietly("DROP TABLE IF EXISTS app.op");
         dropQuietly("DROP TABLE IF EXISTS app.coll");
         dropQuietly("DROP TABLE IF EXISTS app.ti");
@@ -835,7 +891,7 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         dropQuietly("DROP SEQUENCE IF EXISTS app.\"select\"");
         dropQuietly("DROP SEQUENCE IF EXISTS app.s");
         dropQuietly("DROP SEQUENCE IF EXISTS public.pub_items_id_seq");
-        dropQuietly("DROP SCHEMA IF EXISTS app CASCADE");
+        dropQuietly("DROP SCHEMA IF EXISTS app");
         dropQuietly("DROP SCHEMA IF EXISTS app");
     }
 

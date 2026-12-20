@@ -56,10 +56,15 @@ public class ConstraintReferentialTest extends ConstraintTestBase {
         executeUpdate("insert into child_table(f1) values(10)");
         assertEquals(1, getInt("select count(*) from parent_table", 1));
         assertEquals(1, getInt("select count(*) from child_table", 1));
-        executeUpdate("delete from parent_table where f1=10");
-        assertEquals(0, getInt("select count(*) from parent_table", 1));
+        try {
+            executeUpdate("delete from parent_table where f1=10");
+            fail("ON DELETE SET DEFAULT to missing parent must fail");
+        } catch (Exception e) {
+            assertException(e, ErrorCode.REFERENTIAL_INTEGRITY_VIOLATED_PARENT_MISSING_1);
+        }
+        assertEquals(1, getInt("select count(*) from parent_table", 1));
         assertEquals(1, getInt("select count(*) from child_table", 1));
-        assertEquals(-10, getInt("select f1 from child_table", 1));
+        assertEquals(10, getInt("select f1 from child_table", 1));
 
         sql = "ALTER TABLE child_table DROP CONSTRAINT IF EXISTS c_ref2";
         executeUpdate(sql);
