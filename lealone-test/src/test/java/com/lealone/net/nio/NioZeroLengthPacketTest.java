@@ -76,6 +76,8 @@ public class NioZeroLengthPacketTest {
                 assertEquals("split=" + split + " 时 0 长度 payload 包被丢掉了", 1,
                         h.conn.packetLengths.size());
                 assertEquals(Integer.valueOf(0), h.conn.packetLengths.get(0));
+                assertEquals("0长度包的handler必须收到剩余长度为0的buffer", 0,
+                        h.conn.lastZeroPayloadRemaining);
                 assertNull(h.conn.exception);
             }
         }
@@ -291,6 +293,7 @@ public class NioZeroLengthPacketTest {
         final List<Integer> packetLengths = new ArrayList<>();
         final List<Long> payloadSums = new ArrayList<>();
         volatile Exception exception;
+        volatile int lastZeroPayloadRemaining = -1;
         private int pendingLength;
 
         TestConnection(WritableChannel writableChannel) {
@@ -301,6 +304,8 @@ public class NioZeroLengthPacketTest {
         public void handle(NetBuffer buffer, boolean autoRecycle) {
             int length = pendingLength;
             packetLengths.add(length);
+            if (length == 0)
+                lastZeroPayloadRemaining = buffer.getByteBuffer().remaining();
             long sum = 0;
             for (int i = 0; i < length; i++)
                 sum += buffer.getUnsignedByte();

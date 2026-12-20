@@ -190,6 +190,47 @@ public class StringCodecTest {
     }
 
     @Test
+    public void testTruncatedStringAndBytesRejectedBeforeAllocation() throws IOException {
+        DataBuffer dataBuffer = DataBuffer.create(8);
+        dataBuffer.putInt(1_000_000);
+        dataBuffer.getAndFlipBuffer();
+        TransferInputStream in = new TransferInputStream(new NetBuffer(dataBuffer));
+        try {
+            in.readString();
+            fail("字符串长度超过剩余字节时必须直接失败");
+        } catch (EOFException e) {
+            // expected
+        }
+
+        DataBuffer bytesBuffer = DataBuffer.create(8);
+        bytesBuffer.putInt(1_000_000);
+        bytesBuffer.getAndFlipBuffer();
+        in = new TransferInputStream(new NetBuffer(bytesBuffer));
+        try {
+            in.readBytes();
+            fail("字节数组长度超过剩余字节时必须直接失败");
+        } catch (EOFException e) {
+            // expected
+        }
+    }
+
+    @Test
+    public void testReadBytesRejectsIllegalLength() throws IOException {
+        for (int len : new int[] { -2, Integer.MIN_VALUE }) {
+            DataBuffer dataBuffer = DataBuffer.create(4);
+            dataBuffer.putInt(len);
+            dataBuffer.getAndFlipBuffer();
+            TransferInputStream in = new TransferInputStream(new NetBuffer(dataBuffer));
+            try {
+                in.readBytes();
+                fail("非法长度必须被拒绝: " + len);
+            } catch (IOException e) {
+                assertTrue(e.getMessage().contains("非法的字节数组长度"));
+            }
+        }
+    }
+
+    @Test
     public void testReadAtEndReturnsMinusOne() throws IOException {
         DataBuffer dataBuffer = DataBuffer.create(1);
         dataBuffer.put((byte) 0x5a);

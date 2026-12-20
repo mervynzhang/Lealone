@@ -8,6 +8,7 @@ package com.lealone.test.service;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.sql.Types;
@@ -125,6 +126,10 @@ public class ExecuteServiceTest extends SqlTestBase {
                     + UserServiceImpl.class.getName() + "'");
             stmt.execute("insert into user(name, phone) values('zhh', 123)");
             stmt.execute("insert into user(name, phone) values('zhh2', 456)");
+            try (PreparedStatement ps = conn
+                    .prepareStatement("EXECUTE SERVICE user_service get_list()")) {
+                assertEquals(Types.ARRAY, ps.getMetaData().getColumnType(1));
+            }
             try (ResultSet rs = stmt.executeQuery("EXECUTE SERVICE user_service get_list()")) {
                 assertTrue(rs.next());
                 Array list = rs.getArray(1);

@@ -84,6 +84,38 @@ public class JdbcStatementTest extends ClientTestBase {
         } catch (SQLException e) {
             assertJdbcErrorCode(e, ErrorCode.OBJECT_CLOSED);
         }
+        try {
+            stmt.execute("SELECT 1");
+            fail();
+        } catch (SQLException e) {
+            assertJdbcErrorCode(e, ErrorCode.OBJECT_CLOSED);
+        }
+        try {
+            stmt.executeBatch();
+            fail();
+        } catch (SQLException e) {
+            assertJdbcErrorCode(e, ErrorCode.OBJECT_CLOSED);
+        }
+        java.sql.PreparedStatement ps = conn.prepareStatement("SELECT 1");
+        ps.close();
+        try {
+            ps.executeQuery();
+            fail();
+        } catch (SQLException e) {
+            assertJdbcErrorCode(e, ErrorCode.OBJECT_CLOSED);
+        }
+        try {
+            ps.executeUpdate();
+            fail();
+        } catch (SQLException e) {
+            assertJdbcErrorCode(e, ErrorCode.OBJECT_CLOSED);
+        }
+        try {
+            ps.execute();
+            fail();
+        } catch (SQLException e) {
+            assertJdbcErrorCode(e, ErrorCode.OBJECT_CLOSED);
+        }
         // 约束违反同样必须能被catch(SQLException)捕获
         JdbcStatement s = (JdbcStatement) conn.createStatement();
         s.executeUpdate("CREATE TABLE IF NOT EXISTS closed_stmt (id int primary key)");

@@ -407,7 +407,7 @@ public class WindowFunctionTest extends SqlAssertTestBase {
         assertSqlFails("SELECT k, COUNT(*) FROM window_t GROUP BY k HAVING "
                 + "ROW_NUMBER() OVER (ORDER BY k) = 1");
         // 不支持的窗口函数名
-        assertSqlFails("SELECT LEAD(v) OVER (ORDER BY id) FROM window_t");
+        assertSqlFails("SELECT PERCENT_RANK() OVER (ORDER BY id) FROM window_t");
     }
 
     /**
