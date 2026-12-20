@@ -2368,7 +2368,9 @@ public class SQLParserBase implements SQLParser {
         }
         String sql;
         boolean wholeStatement = startIndex == 0 && end >= originalSQL.length() - 1
-                && (originalSQL.isEmpty() || originalSQL.charAt(originalSQL.length() - 1) != ';');
+                && !originalSQL.isEmpty() && !Character.isWhitespace(originalSQL.charAt(0))
+                && originalSQL.charAt(originalSQL.length() - 1) != ';'
+                && !Character.isWhitespace(originalSQL.charAt(originalSQL.length() - 1));
         if (start == null && wholeStatement) {
             sql = originalSQL;
         } else if (start != null && wholeStatement
@@ -2377,7 +2379,9 @@ public class SQLParserBase implements SQLParser {
                 && Character.isWhitespace(originalSQL.charAt(start.length()))) {
             sql = originalSQL;
         } else if (start != null && end >= originalSQL.length() - 1
-                && (originalSQL.isEmpty() || originalSQL.charAt(originalSQL.length() - 1) != ';')
+                && !originalSQL.isEmpty() && !Character.isWhitespace(originalSQL.charAt(0))
+                && originalSQL.charAt(originalSQL.length() - 1) != ';'
+                && !Character.isWhitespace(originalSQL.charAt(originalSQL.length() - 1))
                 && startIndex > 0 && start.length() <= startIndex
                 && originalSQL.regionMatches(true, 0, start, 0, start.length())
                 && start.length() < originalSQL.length()
