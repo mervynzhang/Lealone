@@ -91,6 +91,12 @@ public class ServerSessionInfo extends LinkableBase<ServerSessionInfo>
     }
 
     public void submitTask(PacketHandleTask task, int packetType) {
+        if (packetType == com.lealone.server.protocol.PacketType.SESSION_CANCEL_STATEMENT.value) {
+            // Cancellation must be observed even while a long-running command
+            // owns this session's task queue.
+            runTask(task);
+            return;
+        }
         submitTask(task, true);
     }
 
@@ -120,6 +126,8 @@ public class ServerSessionInfo extends LinkableBase<ServerSessionInfo>
 
     private void runTask(AsyncTask task) {
         Session old = scheduler.getCurrentSession();
+        Session oldThreadSession = com.lealone.db.scheduler.SchedulerThread
+                .pushCurrentSession(session);
         scheduler.setCurrentSession(session);
         try {
             task.run();
@@ -127,6 +135,7 @@ public class ServerSessionInfo extends LinkableBase<ServerSessionInfo>
             scheduler.handleException(
                     "Failed to run async session task: " + task + ", session id: " + sessionId, t);
         } finally {
+            com.lealone.db.scheduler.SchedulerThread.restoreCurrentSession(oldThreadSession);
             scheduler.setCurrentSession(old);
         }
     }

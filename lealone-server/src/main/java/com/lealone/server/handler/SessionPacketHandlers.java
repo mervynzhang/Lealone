@@ -12,6 +12,7 @@ import com.lealone.db.api.ErrorCode;
 import com.lealone.db.async.AsyncResult;
 import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.scheduler.InternalScheduler;
+import com.lealone.db.command.Command;
 import com.lealone.db.session.ServerSession;
 import com.lealone.server.protocol.Packet;
 import com.lealone.server.protocol.PacketType;
@@ -36,13 +37,20 @@ class SessionPacketHandlers extends PacketHandlers {
     private static class CancelStatement implements PacketHandler<SessionCancelStatement> {
         @Override
         public Packet handle(ServerSession session, SessionCancelStatement packet) {
+            Command running = session.getCurrentCommand();
+            if (running instanceof PreparedSQLStatement
+                    && ((PreparedSQLStatement) running).getId() == packet.statementId) {
+                // Running statement: keep caches/objects intact and cancel only
+                // the matching running command.
+                session.cancelStatement(packet.statementId);
+                return null;
+            }
             PreparedSQLStatement command = (PreparedSQLStatement) session.removeCache(packet.statementId,
                     true);
             if (command != null) {
-                command.cancel();
+                // Idle cached statement: closing it must not arm the
+                // session-level cancel flag for a future statement.
                 command.close();
-            } else {
-                session.cancelStatement(packet.statementId);
             }
             return null;
         }
