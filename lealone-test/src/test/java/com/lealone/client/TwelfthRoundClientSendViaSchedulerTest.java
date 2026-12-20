@@ -430,8 +430,12 @@ public class TwelfthRoundClientSendViaSchedulerTest {
                 assertTrue(writeStarted.await(1000, TimeUnit.MILLISECONDS));
                 assertEquals("onFinished must wait for the running encode", 0, finished.get());
                 AtomicInteger completions = new AtomicInteger();
+                java.util.concurrent.CountDownLatch completionLatch = new java.util.concurrent.CountDownLatch(1);
                 AtomicReference<Throwable> earlyFailure = new AtomicReference<>();
-                future.onComplete(ar -> completions.incrementAndGet());
+                future.onComplete(ar -> {
+                    completions.incrementAndGet();
+                    completionLatch.countDown();
+                });
                 future.onFailure(earlyFailure::set);
                 assertEquals("timed-out caller must not observe a synthetic completion", 0,
                         completions.get());
@@ -439,6 +443,8 @@ public class TwelfthRoundClientSendViaSchedulerTest {
                         earlyFailure.get());
                 releaseWrite.countDown();
                 assertEquals(Integer.valueOf(7), future.get(2000));
+                assertTrue("onComplete handler must run after result publication",
+                        completionLatch.await(2, TimeUnit.SECONDS));
                 assertEquals(1, finished.get());
                 assertEquals(1, completions.get());
                 assertEquals(1, channel.writes.size());
