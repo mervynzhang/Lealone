@@ -196,10 +196,19 @@ public class Column {
         } catch (DbException e) {
             if (e.getErrorCode() == ErrorCode.DATA_CONVERSION_ERROR_1) {
                 String target = (table == null ? "" : table.getName() + ": ") + getCreateSQL();
-                String valueSql = DbException.isErrorSqlLimitActive()
-                        && v.getType() == Value.STRING
-                                ? DbException.limitErrorMessage(v.getString())
-                                : v.getSQL();
+                String valueSql;
+                if (DbException.isErrorSqlLimitActive()) {
+                    if (v.getType() == Value.STRING) {
+                        String raw = v.getString();
+                        valueSql = raw.length() > 256 ? raw.substring(0, 256) + "..." : raw;
+                    } else if (v.getType() == Value.BYTES) {
+                        valueSql = "<bytes length=" + v.getBytes().length + ">";
+                    } else {
+                        valueSql = DbException.limitErrorMessage(v.getSQL());
+                    }
+                } else {
+                    valueSql = v.getSQL();
+                }
                 throw DbException.get(ErrorCode.DATA_CONVERSION_ERROR_1,
                         valueSql + " (" + target + ")");
             }

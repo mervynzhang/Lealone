@@ -439,11 +439,18 @@ public class ConstraintReferential extends Constraint {
             if (deleteAction == RESTRICT) {
                 checkRow(session, oldRow);
             } else {
-                int i = deleteAction == CASCADE ? 0 : columns.length;
-                PreparedSQLStatement deleteCommand = getDelete(session);
+                boolean cascade = deleteAction == CASCADE;
+                if (!cascade && !hasReferencingRows(session, oldRow)) {
+                    return;
+                }
+                Value[] defaults = null;
+                if (deleteAction == SET_DEFAULT) {
+                    defaults = evaluateDefaultValues(session);
+                    validateSetDefaultValues(session, defaults, oldRow, null);
+                }
+                int i = cascade ? 0 : columns.length;
+                PreparedSQLStatement deleteCommand = getDelete(session, defaults);
                 setWhere(deleteCommand, i, oldRow);
-                validateSetDefaultValues(session, oldRow, null,
-                        deleteAction == SET_DEFAULT ? SET_DEFAULT : deleteAction);
                 updateWithSkipCheck(deleteCommand, true);
             }
         } else {
@@ -451,8 +458,17 @@ public class ConstraintReferential extends Constraint {
             if (updateAction == RESTRICT) {
                 checkRow(session, oldRow);
             } else {
-                PreparedSQLStatement updateCommand = getUpdate(session);
-                if (updateAction == CASCADE) {
+                boolean cascade = updateAction == CASCADE;
+                if (!cascade && !hasReferencingRows(session, oldRow)) {
+                    return;
+                }
+                Value[] defaults = null;
+                if (updateAction == SET_DEFAULT) {
+                    defaults = evaluateDefaultValues(session);
+                    validateSetDefaultValues(session, defaults, oldRow, newRow);
+                }
+                PreparedSQLStatement updateCommand = getUpdate(session, defaults);
+                if (cascade) {
                     List<? extends CommandParameter> params = updateCommand.getParameters();
                     for (int i = 0, len = columns.length; i < len; i++) {
                         CommandParameter param = params.get(i);
@@ -461,25 +477,45 @@ public class ConstraintReferential extends Constraint {
                     }
                 }
                 setWhere(updateCommand, columns.length, oldRow);
-                validateSetDefaultValues(session, oldRow, newRow, updateAction);
                 updateWithSkipCheck(updateCommand, true);
             }
         }
     }
 
-    private void validateSetDefaultValues(ServerSession session, Row oldParent, Row newParent,
-            int action) {
-        if (action != SET_DEFAULT) {
-            return;
+    private boolean hasReferencingRows(ServerSession session, Row oldRow) {
+        Row check = table.getTemplateRow();
+        for (int i = 0, len = columns.length; i < len; i++) {
+            Column refCol = refColumns[i].column;
+            Value v = oldRow.getValue(refCol.getColumnId());
+            if (v == ValueNull.INSTANCE) {
+                return false;
+            }
+            Value converted = columns[i].column.convert(v);
+            if (converted == ValueNull.INSTANCE) {
+                return false;
+            }
+            check.setValue(columns[i].column.getColumnId(), converted);
         }
+        Row excluding = (refTable == table) ? oldRow : null;
+        return existsRow(session, index, check, excluding);
+    }
+
+    private Value[] evaluateDefaultValues(ServerSession session) {
+        Value[] defaults = new Value[columns.length];
+        for (int i = 0, len = columns.length; i < len; i++) {
+            Column column = columns[i].column;
+            IExpression expr = column.getDefaultExpression();
+            defaults[i] = expr == null ? ValueNull.INSTANCE : expr.getValue(session);
+        }
+        return defaults;
+    }
+
+    private void validateSetDefaultValues(ServerSession session, Value[] defaults, Row oldParent,
+            Row newParent) {
         Row check = refTable.getTemplateRow();
         for (int i = 0, len = columns.length; i < len; i++) {
-            IExpression expr = columns[i].column.getDefaultExpression();
-            if (expr == null) {
-                throw DbException.get(ErrorCode.NO_DEFAULT_SET_1, columns[i].column.getName());
-            }
-            Value v = expr.getValue(session);
-            if (v == ValueNull.INSTANCE) {
+            Value v = defaults[i];
+            if (v == null || v == ValueNull.INSTANCE) {
                 return;
             }
             Column refCol = refColumns[i].column;
@@ -551,12 +587,12 @@ public class ConstraintReferential extends Constraint {
         deleteSQL = buff.toString();
     }
 
-    private PreparedSQLStatement getUpdate(ServerSession session) {
-        return prepare(session, updateSQL, updateAction);
+    private PreparedSQLStatement getUpdate(ServerSession session, Value[] defaults) {
+        return prepare(session, updateSQL, updateAction, defaults);
     }
 
-    private PreparedSQLStatement getDelete(ServerSession session) {
-        return prepare(session, deleteSQL, deleteAction);
+    private PreparedSQLStatement getDelete(ServerSession session, Value[] defaults) {
+        return prepare(session, deleteSQL, deleteAction, defaults);
     }
 
     public int getUpdateAction() {
@@ -595,22 +631,19 @@ public class ConstraintReferential extends Constraint {
         buildDeleteSQL();
     }
 
-    private PreparedSQLStatement prepare(ServerSession session, String sql, int action) {
+    private PreparedSQLStatement prepare(ServerSession session, String sql, int action,
+            Value[] defaults) {
         PreparedSQLStatement command = session.prepareStatement(sql);
         if (action != CASCADE) {
             List<? extends CommandParameter> params = command.getParameters();
             for (int i = 0, len = columns.length; i < len; i++) {
-                Column column = columns[i].column;
                 CommandParameter param = params.get(i);
                 Value value;
                 if (action == SET_NULL) {
                     value = ValueNull.INSTANCE;
                 } else {
-                    IExpression expr = column.getDefaultExpression();
-                    if (expr == null) {
-                        throw DbException.get(ErrorCode.NO_DEFAULT_SET_1, column.getName());
-                    }
-                    value = expr.getValue(session);
+                    value = defaults != null && defaults[i] != null ? defaults[i]
+                            : ValueNull.INSTANCE;
                 }
                 param.setValue(value, false);
             }

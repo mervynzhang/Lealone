@@ -154,7 +154,7 @@ public class ServerSession extends SessionBase implements InternalSession {
     private int systemIdentifier;
     private HashMap<String, Procedure> procedures;
     private boolean autoCommitAtTransactionEnd;
-    private long cancelAt;
+    private volatile long cancelAt;
     private final long sessionStart = System.currentTimeMillis();
     private long transactionStart;
     private long currentCommandStart;
@@ -681,6 +681,8 @@ public class ServerSession extends SessionBase implements InternalSession {
                 long now = System.currentTimeMillis();
                 currentCommandStart = now;
                 cancelAt = now + queryTimeout;
+            } else {
+                cancelAt = 0;
             }
             Transaction t = getTransaction();
             currentCommandTransaction = t;
@@ -2922,8 +2924,10 @@ public class ServerSession extends SessionBase implements InternalSession {
 
     @Override
     public void cancelStatement(int statementId) {
-        if (currentCommand != null && currentCommand.getId() == statementId)
-            currentCommand.cancel();
+        PreparedSQLStatement command = currentCommand;
+        if (command != null && command.getId() == statementId) {
+            cancelAt = System.currentTimeMillis();
+        }
     }
 
     @Override
