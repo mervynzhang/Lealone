@@ -817,8 +817,17 @@ public abstract class Value implements Comparable<Value> {
                     (byte) (x >> 8),
                     (byte) x });
         }
-        default:
-            return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(getTrimmedString()));
+        default: {
+            String s = getTrimmedString();
+            if (s.length() >= 2 && s.charAt(0) == '\\'
+                    && (s.charAt(1) == 'x' || s.charAt(1) == 'X')) {
+                return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(s.substring(2)));
+            }
+            if (s.indexOf('\\') >= 0) {
+                return ValueBytes.getNoCopy(decodePgByteaEscape(s));
+            }
+            return ValueBytes.getNoCopy(StringUtils.convertHexToBytes(s));
+        }
         }
     }
 
@@ -1054,6 +1063,37 @@ public abstract class Value implements Comparable<Value> {
      */
     public Value convertPrecision(long precision, boolean force) {
         return this;
+    }
+
+    private static byte[] decodePgByteaEscape(String s) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != '\\' || i + 1 >= s.length()) {
+                out.write((byte) c);
+                continue;
+            }
+            char e = s.charAt(++i);
+            if (e == '\\') {
+                out.write('\\');
+            } else if (e >= '0' && e <= '7') {
+                int value = e - '0';
+                int digits = 1;
+                while (digits < 3 && i + 1 < s.length()) {
+                    char n = s.charAt(i + 1);
+                    if (n < '0' || n > '7') {
+                        break;
+                    }
+                    value = (value << 3) | (n - '0');
+                    i++;
+                    digits++;
+                }
+                out.write(value & 0xff);
+            } else {
+                out.write((byte) e);
+            }
+        }
+        return out.toByteArray();
     }
 
     private static byte convertToByte(long x) {

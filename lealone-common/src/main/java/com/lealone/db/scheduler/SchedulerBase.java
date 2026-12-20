@@ -248,6 +248,15 @@ public abstract class SchedulerBase implements Scheduler {
         periodicTasks.remove(task);
     }
 
+    /**
+     * Pump periodic tasks synchronously from a nested operation that must wait
+     * for a scheduler task (for example waiting for an async index rebuild).
+     */
+    public void runPeriodicTasksNow() {
+        runMiscTasks();
+        runPeriodicTasks();
+    }
+
     protected void runPeriodicTasks() {
         if (periodicTasks.isEmpty())
             return;
