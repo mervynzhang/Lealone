@@ -136,7 +136,10 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
             po = pageOperations.poll();
         }
         while (po != null) {
+            Session oldSession = getCurrentSession();
+            Session oldThreadSession = SchedulerThread.pushCurrentSession(po.getSession());
             try {
+                setCurrentSession(po.getSession());
                 PageOperationResult result = po.run(this);
                 if (result == PageOperationResult.LOCKED) {
                     lockedPageOperation = po;
@@ -147,6 +150,9 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                 }
             } catch (Throwable t) {
                 handleException("Failed to run page operation: " + po, t);
+            } finally {
+                SchedulerThread.restoreCurrentSession(oldThreadSession);
+                setCurrentSession(oldSession);
             }
             pageOperationSize.decrementAndGet();
             po = pageOperations.poll();
@@ -206,6 +212,7 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
 
         private void runTask(AsyncTask task) {
             Session old = scheduler.getCurrentSession();
+            Session oldThreadSession = SchedulerThread.pushCurrentSession(session);
             scheduler.setCurrentSession(session);
             try {
                 task.run();
@@ -214,6 +221,7 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                         "Failed to run async session task: " + task + ", session id: " + getSessionId(),
                         t);
             } finally {
+                SchedulerThread.restoreCurrentSession(oldThreadSession);
                 scheduler.setCurrentSession(old);
             }
         }
