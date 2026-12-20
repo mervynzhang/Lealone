@@ -43,23 +43,32 @@ pg_restore -f dump.sql backup.dump
 - `ALTER SEQUENCE ... RESTART WITH`；
 - `pg_catalog.setval(seq, value, is_called)` 按 PostgreSQL 语义恢复序列状态：
   支持 `is_called=false/true`、序列边界（MAXVALUE/MINVALUE）耗尽、CYCLE 回绕、
-  正/负增量以及 bigint/as integer/as smallint 边界；
+  正/负增量以及 bigint/as integer/as smallint 边界；setval 后的新状态在重启/关闭
+  重新打开后保持正确（不会重复返回 setval 前的值）；
 - `pg_dump` 生成的 identity 列 `ALTER TABLE ... ADD GENERATED [ALWAYS|BY DEFAULT]
   AS IDENTITY (...)` 转成序列 + `DEFAULT NEXT VALUE FOR`（`ALWAYS` 的显式值禁止语义
   不强校验）；
-- `nextval('schema.seq'::regclass)` / `pg_catalog.nextval(...)` 转成
-  `NEXT VALUE FOR schema.seq`（只改写真实 SQL 调用，不修改字符串/dollar-quoted 文本）；
+- `nextval('schema.seq'::regclass)`、`nextval('schema.seq')` /
+  `pg_catalog.nextval(...)` 转成 `NEXT VALUE FOR schema.seq`
+  （只改写真实 SQL 调用，不修改字符串/dollar-quoted 文本）；
 - 保留字/引号序列名在 `nextval`/`setval`/identity 重写中保持正确引用；
 - `COMMENT ON TABLE/COLUMN/SEQUENCE/INDEX/SCHEMA`（序列注释延后到 setval 之后执行，
-  显式事务中也能正常提交/回滚）；
+  显式事务中也能正常提交/回滚；指向约束自动索引但同名的 `COMMENT ON INDEX`
+  找不到索引时告警跳过）；
 - 常见 PostgreSQL 类型：
-  - `character varying`、`text`（映射为可索引的 `VARCHAR`）、`integer/bigint/smallint`、
+  - `character varying`、`text`（仅在类型位置映射为可索引的 `VARCHAR`，列名/表名
+    等标识符即使叫 `text` 也原样保留）、`integer/bigint/smallint`、
     `numeric`（不含 NaN/Infinity）、`double precision`、`boolean`、`date`、
     `time/timestamp [without|with time zone]`（`timestamp with time zone` 按 Lealone
-    `TIMESTAMP` 本机时区转换；`time with time zone` 映射为 `VARCHAR` 保留文本）、
+    `TIMESTAMP` 本机时区转换；`time[(p)] with time zone` 映射为 `VARCHAR` 保留文本）、
     `bytea`、`uuid`、`json/jsonb`（映射为 `VARCHAR` 字符串）；
-  - `bytea` 同时支持 COPY/SQL 字面量的 `\x...` hex 格式以及 `bytea_output=escape`
-    的 `\ooo`/`\\` 转义格式；
+  - `bytea` 语义与 PostgreSQL 一致：以 `\x...`/`\X...` 开头按 hex 解析；不带前缀
+    （包括 COPY 和 SQL 字面量、`bytea_output=escape`）按 escape 格式解析
+    （可打印字符为原字节，`\ooo` 和 `\\` 为八进制/反斜杠转义，非法转义报错）；
+  - PostgreSQL 合法的命名 dollar-quote（`$tag$...$tag$`）在执行前转为普通 SQL
+    字符串字面量；
+- SQL 重写跳过逻辑区分 `E'...'` 转义字符串与标准字符串（`standard_conforming_strings=on`
+  时标准字符串中的反斜杠不是转义符，`'C:\'` 这类以反斜杠结尾的值不会吞掉后续 SQL）；
 - `COPY ... FROM stdin` 的 TEXT/CSV 数据块：`\N`、反斜杠转义、CSV 引号、quoted 字段内
   的 CR/CRLF/LF 原样保留、引号内的 `\.` 行不提前终止；
   支持 `WITH (FORMAT csv|text, DELIMITER ..., NULL ..., HEADER ...)`；
@@ -68,28 +77,34 @@ pg_restore -f dump.sql backup.dump
 - 普通/唯一/复合/表达式/INCLUDE/GIN 等索引的导入策略：
   - 普通 btree/hash 索引正常创建；
   - `INCLUDE (...)` 列剥离，按 key 列建普通索引并告警；
+  - `WITH (fillfactor=...)` 存储参数和 `TABLESPACE ...` 剥离并告警；
   - 部分非唯一索引剥离 `WHERE` 谓词按全量索引导入并告警；
   - 部分唯一索引、表达式索引以及 gin/gist/brin 等非 btree/hash 索引跳过并告警，
     不会中止整个导入；
 - `ALTER ... OWNER TO ...`、`ALTER SEQUENCE ... OWNED BY ...`、`GRANT`/`REVOKE`、
   `ALTER DEFAULT PRIVILEGES`、`ALTER TABLE ... ALTER COLUMN ... SET STATISTICS`
-  会跳过；`CREATE MATERIALIZED VIEW`/`REFRESH MATERIALIZED VIEW`、`CREATE EXTENSION`
-  跳过并告警；
+  会跳过；`CREATE MATERIALIZED VIEW`/`REFRESH MATERIALIZED VIEW`/
+  `COMMENT ON MATERIALIZED VIEW`、`CREATE EXTENSION` 及其关联索引/注释跳过并告警；
 - 其它顶层 SQL（如 `INSERT`）交由 Lealone SQL 引擎执行；
-- autoCommit 导入返回前会等待本次创建索引的异步重建完成并检查索引访问门禁；
-  显式事务提交后后台索引重建仍遵循 Lealone 构建期可见性保证（可立即查询/更新，
-  包括旧行与新行）。
+- autoCommit 导入返回前会等待本次创建索引的异步重建完成并检查索引访问门禁
+  （索引构建失败/被移除时导入报错，不会静默成功）；等待期间不会与 embedded
+  scheduler 线程并发驱动同一构建任务；
+- 显式事务中创建的 StandardSecondaryIndex 在当前事务内同步构建（可见本事务未提交
+  行），提交/回滚与索引元数据一致，大表多索引 dump 不会在事务内触发 pending
+  standard index reconcile 失败；
+- 包含全新 schema 的 pg_dump 可以在显式事务中 `BEGIN; RESTORE; COMMIT/ROLLBACK`。
 
 ## 限制/注意
 
 - 不直接解析 PostgreSQL 物理数据目录/`pg_basebackup`，也不解析 `pg_dump -Fc`
   二进制归档（请先 `pg_restore -f` 转 plain SQL）；
-- 单条 SQL 语句和单行 COPY 数据上限 16MiB，超过会报受控错误（不会 OOM 关闭数据库）；
+- 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB，超过会报受控错误
+  （不会 OOM 关闭数据库）；dollar-tag 长度也受该上限保护；
 - 不支持 `--quote-all-identifiers`（类型名也被加引号时会解析失败）；
   需要时用默认 pg_dump（只对必要标识符加引号）；
-- 默认 `database_to_upper=true` 的 Lealone 数据库会把未加引号标识符转大写，
-  且大小写不同的 quoted 标识符（如 `"Foo"`/`"foo"`）会冲突；需要保留大小写敏感性时
-  请使用 `database_to_upper=false` 的数据库；
+- 当前 Lealone 引擎的对象名查找始终大小写不敏感（`database_to_upper=false` 只影响
+  元数据中保留的拼写，不会让 quoted `"Foo"`/`"foo"` 共存）；大小写不同的 quoted
+  标识符在两种配置下都可能冲突；
 - `numeric` 的 `NaN`/`Infinity`/`-Infinity`、`interval`、数组类型（`int[]`/`text[]`）、
   domain/enum/composite type、`CREATE VIEW`/`CREATE FUNCTION`/`CREATE TRIGGER`/
   `CREATE RULE` 等对象语义不支持或可能报错；导入前应筛选/转换；
@@ -110,8 +125,10 @@ fixture（`lealone-test/src/test/resources/pgdump/` 下）：
 
 - `pg15.sql`（PostgreSQL 15.20）、`pg16.sql`（16.15）、`pg17.sql`（17.1）
 - `pg16_inserts.sql`、`pg16_column_inserts.sql`
+- `pg16_bytea_escape_copy.sql`、`pg16_bytea_escape_inserts.sql`（真实 PG16
+  `bytea_output=escape` 的 COPY 与 INSERT 输出）
 
-并覆盖 schema/普通表、NULL、bytea（hex/escape/默认值）、numeric、JSON/JSONB、
+并覆盖 schema/普通表、NULL、bytea（hex/escape 纯 ASCII/八进制/反斜杠/默认值）、numeric、JSON/JSONB、
 timestamp/timestamptz、序列边界/CYCLE/AS integer/setval、identity、约束
 （主键/唯一/检查/外键/DEFERRABLE）、普通/唯一/部分/表达式/INCLUDE/GIN/文本列索引、
 注释、owner/default privileges/statistics、POSTGRESQL DUMP 显式事务提交/回滚、
