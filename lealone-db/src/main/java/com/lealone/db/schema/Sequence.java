@@ -159,6 +159,7 @@ public class Sequence extends SchemaObjectBase {
         this.persistOutOfBounds = source.persistOutOfBounds;
         this.exhaustedFrontier = source.exhaustedFrontier;
         this.hasExhaustedFrontier = source.hasExhaustedFrontier;
+        setComment(source.getComment());
     }
 
     public Sequence copy() {
@@ -355,6 +356,63 @@ public class Sequence extends SchemaObjectBase {
      * @param maxValue the new max value (<code>null</code> if no change)
      * @param increment the new increment (<code>null</code> if no change)
      */
+    /**
+     * Apply PostgreSQL {@code setval(value, is_called)} semantics to this sequence copy.
+     * {@code value} is the value last returned by nextval (or the next value when
+     * {@code isCalled} is false). Bounds, CYCLE and exhausted state are honored.
+     */
+    public void applySetval(long setval, boolean isCalled) {
+        // The persisted metadata is rewritten by schema.update() from
+        // getCreateSQL(); reset the flush dedup baseline so the next nextval
+        // writes the new margin instead of being treated as already flushed.
+        hasFlushed = false;
+        lastFlushValueWithMargin = 0;
+        lastFlushOutOfBounds = false;
+        if (setval < minValue || setval > maxValue) {
+            throw DbException.get(ErrorCode.SEQUENCE_ATTRIBUTES_INVALID, getName(),
+                    String.valueOf(setval), String.valueOf(minValue), String.valueOf(maxValue),
+                    String.valueOf(increment));
+        }
+        if (!isCalled) {
+            value.set(setval);
+            valueWithMargin = setval;
+            frontierExhausted = false;
+            hasExhaustedFrontier = false;
+            exhaustedFrontier = 0;
+            persistOutOfBounds = false;
+            return;
+        }
+        BigInteger next = BigInteger.valueOf(setval).add(BigInteger.valueOf(increment));
+        boolean inRange = next.compareTo(BigInteger.valueOf(minValue)) >= 0
+                && next.compareTo(BigInteger.valueOf(maxValue)) <= 0
+                && next.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) <= 0
+                && next.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) >= 0;
+        if (inRange) {
+            long nextValue = next.longValue();
+            value.set(nextValue);
+            valueWithMargin = nextValue;
+            frontierExhausted = false;
+            hasExhaustedFrontier = false;
+            exhaustedFrontier = 0;
+            persistOutOfBounds = false;
+        } else if (cycle) {
+            long wrap = increment > 0 ? minValue : maxValue;
+            value.set(wrap);
+            valueWithMargin = wrap;
+            frontierExhausted = false;
+            hasExhaustedFrontier = false;
+            exhaustedFrontier = 0;
+            persistOutOfBounds = false;
+        } else {
+            value.set(setval);
+            valueWithMargin = setval;
+            frontierExhausted = true;
+            hasExhaustedFrontier = true;
+            exhaustedFrontier = setval;
+            persistOutOfBounds = true;
+        }
+    }
+
     public void modify(ServerSession session, Long startValue, Long minValue, Long maxValue,
             Long increment, boolean copy, boolean locked) {
         Sequence live = resolveLiveSequence(session);

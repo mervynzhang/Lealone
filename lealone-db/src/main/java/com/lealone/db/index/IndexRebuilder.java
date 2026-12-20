@@ -7,6 +7,7 @@ package com.lealone.db.index;
 
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.trace.TraceModuleType;
@@ -21,15 +22,48 @@ import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.index.hash.HashIndex;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.row.Row;
+import com.lealone.db.scheduler.SchedulerThread;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Table;
 import com.lealone.transaction.Transaction;
 
 public class IndexRebuilder implements Runnable {
 
+    private static final ThreadLocal<Consumer<Index>> BUILD_OBSERVER = new ThreadLocal<>();
+    private static final ThreadLocal<Object> BUILD_OBSERVER_OWNER = new ThreadLocal<>();
+
+    public static Consumer<Index> setBuildObserver(Consumer<Index> observer, Object owner) {
+        Consumer<Index> old = BUILD_OBSERVER.get();
+        if (observer == null) {
+            BUILD_OBSERVER.remove();
+            BUILD_OBSERVER_OWNER.remove();
+        } else {
+            BUILD_OBSERVER.set(observer);
+            BUILD_OBSERVER_OWNER.set(owner != null ? owner : Boolean.TRUE);
+        }
+        return old;
+    }
+
+    public static Object getBuildObserverOwner() {
+        return BUILD_OBSERVER_OWNER.get();
+    }
+
+    public static void restoreBuildObserver(Consumer<Index> observer, Object owner) {
+        if (observer == null) {
+            BUILD_OBSERVER.remove();
+            BUILD_OBSERVER_OWNER.remove();
+        } else {
+            BUILD_OBSERVER.set(observer);
+            BUILD_OBSERVER_OWNER.set(owner);
+        }
+    }
+
     private final ServerSession session;
     private final Table table;
     private final Index index;
+    private final boolean synchronous;
+    private final boolean ownsSession;
+    private Transaction buildOwnerTransaction;
     private final AtomicReference<Throwable> error = new AtomicReference<>();
 
     private int rowCount;
@@ -45,16 +79,43 @@ public class IndexRebuilder implements Runnable {
     private ArrayList<Transaction> initialActiveWriters = new ArrayList<>();
 
     public IndexRebuilder(ServerSession session, Table table, Index index) {
+        this(session, table, index, false);
+    }
+
+    public IndexRebuilder(ServerSession session, Table table, Index index, boolean synchronous) {
         this.table = table;
         this.index = index;
-        // 在新的session中执行
-        Database db = table.getDatabase();
-        this.session = db.createSession(db.getSystemUser(), session.getScheduler());
-        this.session.setFastPath(true);
+        this.synchronous = synchronous;
+        if (synchronous) {
+            // Explicit transaction: build inside the owning transaction so its
+            // uncommitted rows are visible and index entries commit/rollback
+            // together with the DDL transaction.
+            this.session = session;
+            this.ownsSession = false;
+            try {
+                this.buildOwnerTransaction = session.peekTransaction();
+            } catch (RuntimeException e) {
+                this.buildOwnerTransaction = null;
+            }
+        } else {
+            // 在新的session中执行
+            Database db = table.getDatabase();
+            this.session = db.createSession(db.getSystemUser(), session.getScheduler());
+            this.session.setFastPath(true);
+            this.ownsSession = true;
+        }
     }
 
     public void rebuild() {
         index.setBuilding(true);
+        Consumer<Index> observer = BUILD_OBSERVER.get();
+        if (observer != null) {
+            Object owner = BUILD_OBSERVER_OWNER.get();
+            Object current = SchedulerThread.currentSession();
+            if (current == null || current == owner) {
+                observer.accept(index);
+            }
+        }
         try {
             if (index instanceof StandardSecondaryIndex && (table.getSchema() == null
                     || !"INFORMATION_SCHEMA".equals(table.getSchema().getName()))) {
@@ -65,20 +126,71 @@ public class IndexRebuilder implements Runnable {
             }
             Index scan = table.getScanIndex(session);
             initialActiveWriters = table.snapshotActiveWriteTransactions();
+            if (synchronous && buildOwnerTransaction != null) {
+                for (int i = initialActiveWriters.size() - 1; i >= 0; i--) {
+                    Transaction writer = initialActiveWriters.get(i);
+                    boolean same = writer == buildOwnerTransaction;
+                    boolean active;
+                    try {
+                        active = writer != null && !writer.isClosed();
+                    } catch (RuntimeException e) {
+                        active = false;
+                    }
+                    if (same || !active) {
+                        initialActiveWriters.remove(i);
+                    }
+                }
+            }
             rowCount = MathUtils.convertLongToInt(table.getRowCount(session));
             cursor = scan.find(session, null, null);
             scanPendingEpoch = index instanceof HashIndex
                     ? ((HashIndex<?>) index).getPendingCommitRollbackEpoch()
                     : -1L;
-            task = new AsyncPeriodicTask(0, 100, this);
-            session.getScheduler().addPeriodicTask(task);
+            if (!synchronous) {
+                task = new AsyncPeriodicTask(0, 100, this);
+                task.setPrompt(true);
+                session.getScheduler().addPeriodicTask(task);
+            }
         } catch (RuntimeException e) {
             index.setBuilding(false);
-            try {
-                session.close();
-            } catch (Throwable ignore) {
+            if (ownsSession) {
+                try {
+                    session.close();
+                } catch (Throwable ignore) {
+                }
             }
             throw e;
+        }
+        if (synchronous) {
+            boolean oldFastPath = session.isFastPath();
+            session.setFastPath(true);
+            try {
+                runSynchronous();
+            } finally {
+                session.setFastPath(oldFastPath);
+            }
+        }
+    }
+
+    private void runSynchronous() {
+        int spins = 0;
+        while (index.isBuilding() && !index.isClosed() && !index.isInvalid()) {
+            if (failure != null) {
+                break;
+            }
+            run();
+            if (!index.isBuilding() || index.isClosed() || index.isInvalid()) {
+                break;
+            }
+            if (failure != null) {
+                break;
+            }
+            if (++spins > 1_000_000) {
+                index.setBuilding(false);
+                throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                        "index build did not converge: " + index.getName());
+            }
+            Thread.yield();
         }
     }
 
@@ -90,9 +202,11 @@ public class IndexRebuilder implements Runnable {
             session.getScheduler().removePeriodicTask(task);
             task = null;
         }
-        try {
-            session.close();
-        } catch (Throwable ignore) {
+        if (ownsSession) {
+            try {
+                session.close();
+            } catch (Throwable ignore) {
+            }
         }
     }
 
@@ -214,7 +328,7 @@ public class IndexRebuilder implements Runnable {
                 if ((++i & 127) == 0) {
                     database.setProgress(DatabaseEventListener.STATE_CREATE_INDEX, n,
                             MathUtils.convertLongToInt(i), rowCount);
-                    if (session.getScheduler().yieldIfNeeded(null))
+                    if (!synchronous && session.getScheduler().yieldIfNeeded(null))
                         return;
                 }
             }
@@ -281,7 +395,7 @@ public class IndexRebuilder implements Runnable {
                     if ((++tailCount & 127) == 0) {
                         database.setProgress(DatabaseEventListener.STATE_CREATE_INDEX, n,
                                 MathUtils.convertLongToInt(tailCount), rowCount);
-                        if (session.getScheduler().yieldIfNeeded(null))
+                        if (!synchronous && session.getScheduler().yieldIfNeeded(null))
                             return;
                     }
                 }
@@ -373,6 +487,18 @@ public class IndexRebuilder implements Runnable {
     }
 
     private boolean handleFailure(Throwable e) {
+        if (synchronous) {
+            // Explicit-transaction synchronous builds cannot hand failures to
+            // the pending-reconcile channel (the index is not published yet).
+            // Propagate so CREATE INDEX/ADD CONSTRAINT fails and rolls back.
+            index.setBuilding(false);
+            index.setLastIndexedRowKey(null);
+            failure = e;
+            if (e instanceof DbException) {
+                throw (DbException) e;
+            }
+            throw DbException.convert(e);
+        }
         if (table.isPendingStandardIndexReconcileError(e)) {
             // Another pending index's reconcile error surfaced through
             // getScanIndex(); do not blame/delete this builder's own index.
@@ -427,7 +553,9 @@ public class IndexRebuilder implements Runnable {
                 index.remove(session);
             }
             table.getSchema().remove(session, index, lock);
-            session.commit();
+            if (!synchronous) {
+                session.commit();
+            }
         } catch (Throwable e2) {
             // this could happen, for example on failure in the storage
             // but if that is not the case it means
@@ -443,12 +571,14 @@ public class IndexRebuilder implements Runnable {
             // 由下一次periodic tick重试清理；不能onComplete或把failure清掉。
             return false;
         }
-        if (task != null) {
+        if (task != null || synchronous) {
             onComplete();
         } else {
             index.setBuilding(false);
             index.setLastIndexedRowKey(null);
-            session.close();
+            if (ownsSession) {
+                session.close();
+            }
         }
         failure = null;
         return true;

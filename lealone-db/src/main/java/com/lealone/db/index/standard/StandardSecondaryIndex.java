@@ -402,18 +402,19 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                     break;
                 }
             }
-            if (lastKey != null) {
-                Row f = table.getTemplateRow();
-                f.setKey(lastKey.longValue() + 1);
+            if (lastKey == null) {
+                // 索引准备异步创建但尚未索引任何基表行；此时 map 里可能已有
+                // 并发 DML 写入的新行，但所有旧行仍在主表中，必须回退完整主表扫描，
+                // 不能只按 map 做 SsiRegularCursor（否则旧行会全部漏掉）。
                 Index scan = table.getScanIndex(session);
-                Cursor cursor = scan.find(session, f, null);
-                return new SsiBuildingCursor(session, tmCursor, last, cursor);
-            } else if (map.getRawSize() == 0) {
-                // 索引正准备异步创建，但是还没有任何数据时，直接走ScanIndex
-                return table.getScanIndex(session).find(session, null, null);
-            } else {
-                return new SsiRegularCursor(session, tmCursor, last);
+                Cursor cursor = scan.find(session, null, null);
+                return new SsiBuildingCursor(session, null, first, last, cursor);
             }
+            Row f = table.getTemplateRow();
+            f.setKey(lastKey.longValue() + 1);
+            Index scan = table.getScanIndex(session);
+            Cursor cursor = scan.find(session, f, null);
+            return new SsiBuildingCursor(session, tmCursor, first, last, cursor);
         } else {
             return new SsiRegularCursor(session, map.cursor(min), last);
         }
@@ -494,6 +495,34 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
     public SearchRow findFirstOrLast(ServerSession session, boolean first) {
         table.checkIndexAccessGate();
         runIndexOperations(session);
+        if (isBuilding()) {
+            SearchRow best = null;
+            Cursor cursor = table.getScanIndex(session).find(session, null, null);
+            while (cursor.next()) {
+                Row row = cursor.get();
+                if (row == null) {
+                    continue;
+                }
+                IndexKey key = convertToKey(row);
+                if (key == null) {
+                    continue;
+                }
+                Value[] columns = key.getColumns();
+                if (columns == null || columns.length == 0 || columns[0] == null
+                        || columns[0] == ValueNull.INSTANCE) {
+                    continue;
+                }
+                SearchRow searchRow = convertToSearchRow(key);
+                if (searchRow == null) {
+                    continue;
+                }
+                if (best == null || (first ? compareRows(searchRow, best) < 0
+                        : compareRows(searchRow, best) > 0)) {
+                    best = searchRow;
+                }
+            }
+            return best;
+        }
         TransactionMap<IndexKey, IndexKey> map = getTransactionMap(session);
         IndexKey key = first ? map.firstKey() : map.lastKey();
         while (key != null) {
@@ -520,6 +549,10 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
     public Cursor findDistinct(ServerSession session) {
         table.checkIndexAccessGate();
         runIndexOperations(session);
+        if (isBuilding()) {
+            Cursor cursor = table.getScanIndex(session).find(session, null, null);
+            return new SsiBuildingDistinctCursor(session, cursor);
+        }
         return new SsiDistinctCursor(session);
     }
 
@@ -747,15 +780,17 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
     private class SsiBuildingCursor extends StandardSecondaryIndexCursor {
 
         private TransactionMapCursor<IndexKey, IndexKey> tmCursor;
+        private final SearchRow first;
         private final SearchRow last;
         private final Cursor primaryCursor;
         private final HashSet<Long> indexedRowKeys = new HashSet<>();
 
         public SsiBuildingCursor(ServerSession session,
-                TransactionMapCursor<IndexKey, IndexKey> tmCursor, SearchRow last,
-                Cursor primaryCursor) {
+                TransactionMapCursor<IndexKey, IndexKey> tmCursor, SearchRow first,
+                SearchRow last, Cursor primaryCursor) {
             super(session);
             this.tmCursor = tmCursor;
+            this.first = first;
             this.last = last;
             this.primaryCursor = primaryCursor;
         }
@@ -792,6 +827,9 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                 if (indexedRowKeys.contains(Long.valueOf(searchRow.getKey()))) {
                     continue;
                 }
+                if (first != null && compareRows(searchRow, first) < 0) {
+                    continue;
+                }
                 if (last != null && compareRows(searchRow, last) > 0) {
                     // 主表尾段按rowKey排序而不是按索引列排序，当前行超过上界不代表后续行也超过，
                     // 必须跳过继续往后找，不能直接结束扫描
@@ -800,6 +838,38 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                 // 主表尾段返回的searchRow就是完整的主表行，直接作为缓存行，get()不用再读一次主表
                 setCachedRow((Row) searchRow);
                 return searchRow;
+            }
+            setCachedRow(null);
+            return null;
+        }
+    }
+
+    private class SsiBuildingDistinctCursor extends StandardSecondaryIndexCursor {
+
+        private final Cursor primaryCursor;
+        private final HashSet<java.util.List<Value>> seen = new HashSet<>();
+
+        SsiBuildingDistinctCursor(ServerSession session, Cursor primaryCursor) {
+            super(session);
+            this.primaryCursor = primaryCursor;
+        }
+
+        @Override
+        protected SearchRow nextSearchRow() {
+            while (primaryCursor.next()) {
+                SearchRow searchRow = primaryCursor.get();
+                IndexKey key = convertToKey(searchRow);
+                if (key == null) {
+                    continue;
+                }
+                Value[] columns = key.getColumns();
+                if (columns == null || columns.length == 0) {
+                    continue;
+                }
+                if (seen.add(java.util.Arrays.asList(columns))) {
+                    setCachedRow((Row) searchRow);
+                    return searchRow;
+                }
             }
             setCachedRow(null);
             return null;

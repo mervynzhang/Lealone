@@ -154,7 +154,23 @@ public class ServerSession extends SessionBase implements InternalSession {
     private int systemIdentifier;
     private HashMap<String, Procedure> procedures;
     private boolean autoCommitAtTransactionEnd;
-    private long cancelAt;
+    private volatile long cancelAt;
+    private volatile Runnable statementCancelPump;
+
+    public Runnable getStatementCancelPump() {
+        return statementCancelPump;
+    }
+
+    public void setStatementCancelPump(Runnable pump) {
+        this.statementCancelPump = pump;
+    }
+
+    public void pumpStatementCancel(int row) {
+        Runnable pump = statementCancelPump;
+        if (pump != null && (row & 63) == 0) {
+            pump.run();
+        }
+    }
     private final long sessionStart = System.currentTimeMillis();
     private long transactionStart;
     private long currentCommandStart;
@@ -681,6 +697,8 @@ public class ServerSession extends SessionBase implements InternalSession {
                 long now = System.currentTimeMillis();
                 currentCommandStart = now;
                 cancelAt = now + queryTimeout;
+            } else {
+                cancelAt = 0;
             }
             Transaction t = getTransaction();
             currentCommandTransaction = t;
@@ -2703,15 +2721,30 @@ public class ServerSession extends SessionBase implements InternalSession {
                 }
             }, -1);
 
-    private void endYieldableCommand() {
+    private synchronized void endYieldableCommand() {
         yieldableCommand = null;
         // 语句结束了，等锁状态一起清掉，避免下一条语句用到上一条语句的等待起点
         reset();
     }
 
     @Override
-    public void setYieldableCommand(YieldableCommand yieldableCommand) {
+    public synchronized void setYieldableCommand(YieldableCommand yieldableCommand) {
         this.yieldableCommand = yieldableCommand;
+    }
+
+    private synchronized void endYieldableCommandIfMatch(YieldableCommand c) {
+        if (yieldableCommand == c) {
+            yieldableCommand = null;
+            reset();
+        }
+    }
+
+    public synchronized void endYieldableCommandIfMatch(PreparedSQLStatement.Yieldable<?> yieldable) {
+        YieldableCommand c = yieldableCommand;
+        if (c != null && c.getYieldable() == yieldable) {
+            yieldableCommand = null;
+            reset();
+        }
     }
 
     /**
@@ -2784,17 +2817,55 @@ public class ServerSession extends SessionBase implements InternalSession {
 
     @Override
     public YieldableCommand getYieldableCommand(boolean checkTimeout, TimeoutListener timeoutListener) {
-        if (yieldableCommand == null)
+        YieldableCommand c = yieldableCommand;
+        if (c == null)
             return null;
+        if (c.getYieldable().isStopped()) {
+            endYieldableCommandIfMatch(c);
+            return null;
+        }
+        if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt
+                && (sessionStatus == SessionStatus.WAITING
+                        || sessionStatus == SessionStatus.RETRYING_RETURN_ACK)) {
+            if (timeoutListener != null) {
+                DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
+                timeoutListener.onTimeout(c, e);
+                if (sharedTransactionParent != null) {
+                    retryForLockTimeout();
+                } else {
+                    cancelAt = 0;
+                    rollback(true);
+                }
+                return null;
+            } else if (sessionStatus == SessionStatus.WAITING) {
+                retryForLockTimeout();
+            }
+        }
         wakeUpIfNeeded();
         // session处于以下状态时不会被当成候选的对象
         switch (sessionStatus) {
         case WAITING:
-            if (checkTimeout) {
+            if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt) {
+                if (timeoutListener != null) {
+                    DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
+                    timeoutListener.onTimeout(c, e);
+                    if (sharedTransactionParent != null) {
+                        retryForLockTimeout();
+                    } else {
+                        cancelAt = 0;
+                        rollback(true);
+                    }
+                } else {
+                    // Embedded scheduler has no network timeout listener:
+                    // wake the waiting command non-destructively so the owning
+                    // thread observes cancelAt and fails with 57014.
+                    retryForLockTimeout();
+                }
+            } else if (checkTimeout) {
                 DbException e = buildLockTimeoutError();
                 if (e != null) {
                     if (timeoutListener != null)
-                        timeoutListener.onTimeout(yieldableCommand, e);
+                        timeoutListener.onTimeout(c, e);
                     if (sharedTransactionParent != null) {
                         // Non-destructive timeout signal; the executing child
                         // thread will surface the error and roll back its command.
@@ -2813,7 +2884,7 @@ public class ServerSession extends SessionBase implements InternalSession {
         case STATEMENT_RUNNING:
             return null;
         }
-        return yieldableCommand;
+        return c;
     }
 
     // 当前事务申请锁失败被挂起时，只是把session变成等待状态，然后用lockedByTransaction指向占有锁的事务，
@@ -2922,8 +2993,10 @@ public class ServerSession extends SessionBase implements InternalSession {
 
     @Override
     public void cancelStatement(int statementId) {
-        if (currentCommand != null && currentCommand.getId() == statementId)
-            currentCommand.cancel();
+        PreparedSQLStatement command = currentCommand;
+        if (command != null && command.getId() == statementId) {
+            cancelAt = System.currentTimeMillis();
+        }
     }
 
     @Override
