@@ -7,6 +7,8 @@ package com.lealone.db.lock;
 
 import java.util.ArrayList;
 
+import com.lealone.common.logging.Logger;
+import com.lealone.common.logging.LoggerFactory;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.session.InternalSession;
@@ -16,6 +18,7 @@ import com.lealone.db.session.ServerSession;
 public class DbObjectLock extends Lock {
 
     public static final RuntimeException LOCKED_EXCEPTION = new RuntimeException();
+    private static final Logger logger = LoggerFactory.getLogger(DbObjectLock.class);
 
     private final DbObjectType type;
     private ArrayList<AsyncResultHandler<Boolean>> handlers;
@@ -35,13 +38,39 @@ public class DbObjectLock extends Lock {
 
     @Override
     public void unlock(InternalSession oldSession, boolean succeeded, InternalSession newSession) {
-        if (handlers != null) {
-            handlers.forEach(h -> {
-                h.handleResult(succeeded);
-            });
+        ArrayList<AsyncResultHandler<Boolean>> toRun = handlers;
+        handlers = null;
+        try {
+            if (toRun != null) {
+                // 单个handler失败不能中断剩余handler，也不能让底层锁不被释放
+                for (int i = 0; i < toRun.size(); i++) {
+                    AsyncResultHandler<Boolean> h = toRun.get(i);
+                    try {
+                        h.handleResult(succeeded);
+                    } catch (Throwable t) {
+                        logger.warn("DbObjectLock handler failed", t);
+                    }
+                }
+            }
+        } finally {
             handlers = null;
+            unlock(oldSession, newSession);
         }
-        unlock(oldSession, newSession);
+    }
+
+    /**
+     * Fast release used by retry/rollback-cleanup paths. Handlers registered
+     * for a previous/aborted statement must not stay on this lock object and
+     * execute later under another transaction's unlock result.
+     */
+    @Override
+    public void unlockFast() {
+        handlers = null;
+        super.unlockFast();
+    }
+
+    public void abortHandlers() {
+        handlers = null;
     }
 
     public void addHandler(AsyncResultHandler<Boolean> handler) {

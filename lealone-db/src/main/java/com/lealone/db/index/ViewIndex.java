@@ -184,9 +184,9 @@ public class ViewIndex extends IndexBase {
                 throw DbException.get(ErrorCode.SYNTAX_ERROR_2, "recursive queries without UNION ALL");
             }
             IQuery left = union.getLeft();
-            // to ensure the last result is not closed
-            left.disableCache();
-            LocalResult r = (LocalResult) left.query(0);
+            // 递归视图结果由 ViewIndex 持有，内部查询不能读写共享 resultCache，
+            // 也不能永久 disableCache，否则会破坏同一个共享 Select 的正常缓存
+            LocalResult r = (LocalResult) left.queryNoCache(0);
             LocalResult result = (LocalResult) union.getEmptyResult();
             while (r.next()) {
                 result.addRow(r.currentRow());
@@ -194,10 +194,8 @@ public class ViewIndex extends IndexBase {
             IQuery right = union.getRight();
             r.reset();
             view.setRecursiveResult(r);
-            // to ensure the last result is not closed
-            right.disableCache();
             while (true) {
-                r = (LocalResult) right.query(0);
+                r = (LocalResult) right.queryNoCache(0);
                 if (r.getRowCount() == 0) {
                     break;
                 }
@@ -247,7 +245,7 @@ public class ViewIndex extends IndexBase {
                 setParameter(paramList, idx++, last.getValue(i));
             }
         }
-        Result result = query.query(0);
+        Result result = query.queryNoCache(0);
         return new ViewCursor(this, result, first, last);
     }
 

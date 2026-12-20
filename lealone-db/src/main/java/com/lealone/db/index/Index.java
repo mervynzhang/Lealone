@@ -20,6 +20,7 @@ import com.lealone.db.table.Table;
 import com.lealone.db.value.Value;
 import com.lealone.storage.CursorParameters;
 import com.lealone.storage.page.PageKey;
+import com.lealone.transaction.Transaction;
 
 /**
  * An index. Indexes are used to speed up searching data.
@@ -89,10 +90,34 @@ public interface Index extends SchemaObject {
         throw DbException.getUnsupportedException("add row");
     }
 
+    /**
+     * Preflight an update for lock/tombstone waits before mutating any index of the row.
+     * Returns OPERATION_COMPLETE when no wait is expected, otherwise the wait/retry result.
+     */
+    default int preflightUpdate(ServerSession session, Row oldRow, Row newRow, Value[] oldColumns,
+            int[] updateColumns, boolean isLockedBySelf) {
+        return Transaction.OPERATION_COMPLETE;
+    }
+
+    /**
+     * Preflight a remove for lock/tombstone waits before mutating any index of the row.
+     */
+    default int preflightRemove(ServerSession session, Row row, Value[] oldColumns,
+            boolean isLockedBySelf) {
+        return Transaction.OPERATION_COMPLETE;
+    }
+
     default void update(ServerSession session, Row oldRow, Row newRow, Value[] oldColumns,
             int[] updateColumns, boolean isLockedBySelf, AsyncResultHandler<Integer> handler) {
         remove(session, oldRow, oldColumns, isLockedBySelf, ar1 -> {
             if (ar1.isSucceeded()) {
+                Integer result = ar1.getResult();
+                if (result != null && (result == Transaction.OPERATION_NEED_WAIT
+                        || result == Transaction.OPERATION_NEED_RETRY)) {
+                    // 旧索引项没有真正删除(比如墓碑还在等待)，不能继续添加新索引项
+                    handler.handle(ar1);
+                    return;
+                }
                 add(session, newRow, ar2 -> {
                     handler.handle(ar2);
                 });

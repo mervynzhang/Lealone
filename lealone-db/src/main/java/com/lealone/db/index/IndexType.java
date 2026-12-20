@@ -16,6 +16,7 @@ public class IndexType {
     private boolean scan;
     private boolean delegate;
     private boolean belongsToConstraint;
+    private boolean nullsNotDistinct;
 
     /**
      * Create a primary key index.
@@ -46,9 +47,21 @@ public class IndexType {
      * @return the index type
      */
     public static IndexType createUnique(boolean hash) {
+        return createUnique(hash, false);
+    }
+
+    /**
+     * Create a unique index.
+     *
+     * @param hash if a hash index should be used
+     * @param nullsNotDistinct if NULL values are considered equal
+     * @return the index type
+     */
+    public static IndexType createUnique(boolean hash, boolean nullsNotDistinct) {
         IndexType type = new IndexType();
         type.unique = true;
         type.hash = hash;
+        type.nullsNotDistinct = nullsNotDistinct;
         return type;
     }
 
@@ -126,6 +139,19 @@ public class IndexType {
 
     public void setDelegate(boolean delegate) {
         this.delegate = delegate;
+    }
+
+    /**
+     * Are NULL values considered equal for uniqueness checking?
+     *
+     * @return true for NULLS NOT DISTINCT, false for the default NULLS DISTINCT
+     */
+    public boolean isNullsNotDistinct() {
+        return nullsNotDistinct;
+    }
+
+    public void setNullsNotDistinct(boolean nullsNotDistinct) {
+        this.nullsNotDistinct = nullsNotDistinct;
     }
 
     /**

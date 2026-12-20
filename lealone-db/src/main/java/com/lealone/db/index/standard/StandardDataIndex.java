@@ -66,6 +66,12 @@ public abstract class StandardDataIndex<K, V> extends IndexBase {
 
     @Override
     public void remove(ServerSession session) {
+        if (session == null || session.isClosed() || session.peekTransaction() == null) {
+            if (!dataMap.isClosed()) {
+                dataMap.remove();
+            }
+            return;
+        }
         TransactionMap<?, ?> map = getTransactionMap(session);
         if (!map.isClosed()) {
             map.remove();

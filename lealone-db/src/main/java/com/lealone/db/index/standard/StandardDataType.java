@@ -77,7 +77,18 @@ public class StandardDataType extends StorageDataTypeBase {
         if (aNull || bNull) {
             return SortOrder.compareNull(aNull, sortType);
         }
-        int comp = a.compareTypeSafe(b, compareMode);
+        // Layout changes can transiently leave an old-type key object visible
+        // to a lookup/undo path while the column has already been rebound to
+        // the new type. Convert to the common higher-order type (like
+        // Table.compareTypeSafe) instead of casting directly, so mixed-type
+        // comparisons during the transition never throw ClassCastException.
+        // Convert explicitly to the common higher-order type and propagate any
+        // conversion failure: silently falling back to comparing type ids
+        // would hide data-conversion errors and violate ordering invariants.
+        int dataType = Value.getHigherOrder(a.getType(), b.getType());
+        Value av = a.getType() == dataType ? a : a.convertTo(dataType);
+        Value bv = b.getType() == dataType ? b : b.convertTo(dataType);
+        int comp = av.compareTypeSafe(bv, compareMode);
         if ((sortType & SortOrder.DESCENDING) != 0) {
             comp = -comp;
         }

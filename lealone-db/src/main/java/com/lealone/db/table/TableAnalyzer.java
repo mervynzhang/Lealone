@@ -7,8 +7,11 @@ package com.lealone.db.table;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.StatementBuilder;
+import com.lealone.db.Database;
 import com.lealone.db.auth.Right;
+import com.lealone.db.api.ErrorCode;
 import com.lealone.db.result.Result;
 import com.lealone.db.scheduler.Scheduler;
 import com.lealone.db.session.ServerSession;
@@ -68,9 +71,14 @@ public class TableAnalyzer {
 
     // 通过手工执行ANALYZE语句调用
     public void analyze(ServerSession session, int sample) {
+        analyze(session, sample, null);
+    }
+
+    // 通过REPACK (... ANALYZE ...) table (columns)调用，可以只分析指定的列
+    public void analyze(ServerSession session, int sample, Column[] analyzeColumns) {
         if (analyzing.compareAndSet(false, true)) {
             try {
-                analyzeTable(session, table, sample, true);
+                analyzeTable(session, table, sample, true, analyzeColumns);
             } finally {
                 analyzing.set(false);
             }
@@ -86,6 +94,11 @@ public class TableAnalyzer {
      * @param manual whether the command was called by the user
      */
     private void analyzeTable(ServerSession session, Table table, int sample, boolean manual) {
+        analyzeTable(session, table, sample, manual, null);
+    }
+
+    private void analyzeTable(ServerSession session, Table table, int sample, boolean manual,
+            Column[] analyzeColumns) {
         if (table.getTableType() != TableType.STANDARD_TABLE || table.isHidden() || session == null) {
             return;
         }
@@ -103,7 +116,16 @@ public class TableAnalyzer {
         if (session.getCancel() != 0) {
             return;
         }
-        Column[] columns = table.getColumns();
+        // Skip stale table objects that are gone from the committed view
+        // (dropped/reallocated, possibly still referenced by an RR snapshot):
+        // analyzing them must never resurrect a missing SYS metadata row.
+        if (!table.isInvalid() && !table.isTemporary() && table.getId() > 0) {
+            Database db = session.getDatabase();
+            if (db != null && db.isInitialized() && db.isObjectGoneForCommit(table)) {
+                return;
+            }
+        }
+        Column[] columns = analyzeColumns != null ? analyzeColumns : table.getColumns();
         if (columns.length == 0) {
             return;
         }
@@ -124,14 +146,14 @@ public class TableAnalyzer {
             buff.append(" LIMIT 1 SAMPLE_SIZE ").append(sample);
         }
         String sql = buff.toString();
-        analyzeTable(session, table, sql);
+        analyzeTable(session, table, sql, columns);
     }
 
-    private static void analyzeTable(ServerSession session, Table table, String sql) {
+    private static void analyzeTable(ServerSession session, Table table, String sql,
+            Column[] columns) {
         // 执行updateMeta时会修改modificationMetaID，所以queryCache不起作用
         PreparedSQLStatement command = session.prepareStatement(sql);
-        Column[] columns = table.getColumns();
-        Result result = command.query(0);
+        Result result = command.queryNoCache(0);
         result.next();
         for (int i = 0; i < columns.length; i++) {
             Value v = result.currentRow()[i];
@@ -140,7 +162,23 @@ public class TableAnalyzer {
                 columns[i].setSelectivity(selectivity);
             }
         }
-        session.getDatabase().updateMeta(session, table);
+        try {
+            session.getDatabase().updateMeta(session, table);
+        } catch (RuntimeException e) {
+            // TableAnalyzer is a best-effort background/manual optimization.
+            // If updateMeta's own fail-closed validation reports that the
+            // object is gone (for example a stale table/meta row left in a
+            // shared test/DDL view), skip it instead of resurrecting metadata
+            // or failing the whole ANALYZE statement.
+            if (e instanceof DbException) {
+                int code = ((DbException) e).getErrorCode();
+                if (code == ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1
+                        || code == ErrorCode.SCHEMA_NOT_FOUND_1) {
+                    return;
+                }
+            }
+            throw e;
+        }
         // session.asyncCommit(); //不能立刻调用，要由上层提交
     }
 }

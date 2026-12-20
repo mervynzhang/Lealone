@@ -27,6 +27,7 @@ public class ConstraintUnique extends Constraint {
     private boolean indexOwner;
     private IndexColumn[] columns;
     private final boolean primaryKey;
+    private boolean nullsNotDistinct;
 
     public ConstraintUnique(Schema schema, int id, String name, Table table, boolean primaryKey) {
         super(schema, id, name, table);
@@ -64,7 +65,15 @@ public class ConstraintUnique extends Constraint {
         if (primaryKey) {
             return "PRIMARY KEY";
         }
-        return "UNIQUE";
+        return nullsNotDistinct ? "UNIQUE NULLS NOT DISTINCT" : "UNIQUE";
+    }
+
+    public boolean isNullsNotDistinct() {
+        return nullsNotDistinct;
+    }
+
+    public void setNullsNotDistinct(boolean nullsNotDistinct) {
+        this.nullsNotDistinct = nullsNotDistinct;
     }
 
     @Override
@@ -144,13 +153,27 @@ public class ConstraintUnique extends Constraint {
 
     @Override
     public void checkExistingData(ServerSession session) {
-        // no need to check: when creating the unique index any problems are
-        // found
+        if (table == null || columns == null) {
+            return;
+        }
+        Table.checkUniqueData(session, table, columns, nullsNotDistinct, getName());
     }
 
     @Override
     public Index getUniqueIndex() {
         return index;
+    }
+
+    @Override
+    public Object snapshotIndexOwnership() {
+        return Boolean.valueOf(indexOwner);
+    }
+
+    @Override
+    public void restoreIndexOwnership(Object state) {
+        if (state instanceof Boolean) {
+            indexOwner = ((Boolean) state).booleanValue();
+        }
     }
 
     @Override

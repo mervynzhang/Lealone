@@ -13,12 +13,15 @@ import com.lealone.db.value.Value;
 
 public abstract class IndexKey extends LockableBase {
 
+    public static final String BUILD_MARKER_VALUE = "\u0000LEALONE_INDEX_BUILD_MARKER\u0000";
+
     private long key;
 
     // 索引项被删除时不再把列值清空，而是保留列值并打上删除标记(墓碑)。
     // 这样BTree还是能按原来的顺序找到这个索引项(compare始终是全序的)，
     // 页分裂、复活、回滚时也不需要额外的字段来保存删除前的列值。
     private boolean deleted;
+    private boolean buildMarker;
 
     public IndexKey(long key) {
         this.key = key;
@@ -46,6 +49,14 @@ public abstract class IndexKey extends LockableBase {
         this.deleted = deleted;
     }
 
+    public boolean isBuildMarker() {
+        return buildMarker;
+    }
+
+    public void setBuildMarker(boolean buildMarker) {
+        this.buildMarker = buildMarker;
+    }
+
     // 返回索引项保存的列值，已删除的索引项也返回删除前的列值
     public abstract Value[] getColumns();
 
@@ -61,6 +72,10 @@ public abstract class IndexKey extends LockableBase {
     @Override
     public String toString() {
         return Row.toString(key, getColumns());
+    }
+
+    public static boolean isBuildMarker(IndexKey key) {
+        return key != null && key.isBuildMarker();
     }
 
     public static IndexKey create(long key, Value[] columns) {
@@ -100,6 +115,7 @@ public abstract class IndexKey extends LockableBase {
                 SingleIndexKey k = (SingleIndexKey) value;
                 column = k.column;
                 setDeleted(k.isDeleted());
+                setBuildMarker(k.isBuildMarker());
             } else if (value == null) {
                 // 删除时保留列值，让BTree还能按原来的顺序找到这个墓碑
                 setDeleted(true);
@@ -120,6 +136,7 @@ public abstract class IndexKey extends LockableBase {
                     ? new SingleIndexKey(getKey(), column)
                     : new SingleIndexKey(getKey(), (Value) oldLockedValue);
             k.setDeleted(oldLockedValue == null && isDeleted());
+            k.setBuildMarker(isBuildMarker());
             k.setLock(lock);
             return k;
         }
@@ -130,6 +147,7 @@ public abstract class IndexKey extends LockableBase {
                     ? new SingleIndexKey(getKey(), column)
                     : new SingleIndexKey(getKey(), (Value) oldLockedValue);
             k.setDeleted(oldLockedValue == null && isDeleted());
+            k.setBuildMarker(isBuildMarker());
             return k;
         }
 
@@ -137,6 +155,7 @@ public abstract class IndexKey extends LockableBase {
         public IndexKey copyKey() {
             SingleIndexKey k = new SingleIndexKey(getKey(), column);
             k.setDeleted(isDeleted());
+            k.setBuildMarker(isBuildMarker());
             return k;
         }
     }
@@ -161,6 +180,7 @@ public abstract class IndexKey extends LockableBase {
                 CompoundIndexKey k = (CompoundIndexKey) value;
                 columns = k.columns;
                 setDeleted(k.isDeleted());
+                setBuildMarker(k.isBuildMarker());
             } else if (value == null) {
                 // 删除时保留列值，让BTree还能按原来的顺序找到这个墓碑
                 setDeleted(true);
@@ -181,6 +201,7 @@ public abstract class IndexKey extends LockableBase {
                     ? new CompoundIndexKey(getKey(), columns)
                     : new CompoundIndexKey(getKey(), (Value[]) oldLockedValue);
             k.setDeleted(oldLockedValue == null && isDeleted());
+            k.setBuildMarker(isBuildMarker());
             k.setLock(lock);
             return k;
         }
@@ -191,6 +212,7 @@ public abstract class IndexKey extends LockableBase {
                     ? new CompoundIndexKey(getKey(), columns)
                     : new CompoundIndexKey(getKey(), (Value[]) oldLockedValue);
             k.setDeleted(oldLockedValue == null && isDeleted());
+            k.setBuildMarker(isBuildMarker());
             return k;
         }
 
@@ -198,6 +220,7 @@ public abstract class IndexKey extends LockableBase {
         public IndexKey copyKey() {
             CompoundIndexKey k = new CompoundIndexKey(getKey(), columns);
             k.setDeleted(isDeleted());
+            k.setBuildMarker(isBuildMarker());
             return k;
         }
     }

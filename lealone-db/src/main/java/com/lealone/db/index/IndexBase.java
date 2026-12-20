@@ -32,9 +32,9 @@ public abstract class IndexBase extends SchemaObjectBase implements Index {
 
     protected final Table table;
     protected final IndexType indexType;
-    protected IndexColumn[] indexColumns;
-    protected Column[] columns;
-    protected int[] columnIds;
+    protected volatile IndexColumn[] indexColumns;
+    protected volatile Column[] columns;
+    protected volatile int[] columnIds;
     protected IndexOperator indexOperator;
 
     /**
@@ -62,6 +62,152 @@ public abstract class IndexBase extends SchemaObjectBase implements Index {
                 columnIds[i] = col.getColumnId();
             }
         }
+    }
+
+    /**
+     * Rebind this index's cached column references/positions to the table's
+     * current column layout. Called under the table layout publish critical
+     * section whenever ADD/DROP/CHANGE TYPE publishes a new layout. Column
+     * matches use the stable column identity first (clones from DDL keep it),
+     * with a unique name fallback for legacy paths that lost the identity.
+     */
+    public void rebindColumns(Column[] tableColumns) {
+        applyRebindState(prepareRebindColumns(tableColumns));
+    }
+
+    /**
+     * Compute the rebound column metadata for a candidate table layout without
+     * mutating this index. Throws before publication so a failed rebind can
+     * never leave the table with a half-published layout.
+     */
+    public RebindState prepareRebindColumns(Column[] tableColumns) {
+        if (tableColumns == null) {
+            return null;
+        }
+        if (indexType != null && indexType.isScan()) {
+            // Scan/primary indexes cover every table column.
+            IndexColumn[] wrapped = IndexColumn.wrap(tableColumns);
+            Column[] newColumns = new Column[wrapped.length];
+            int[] newIds = new int[wrapped.length];
+            for (int i = 0; i < wrapped.length; i++) {
+                Column col = wrapped[i].column;
+                newColumns[i] = col;
+                newIds[i] = col.getColumnId();
+            }
+            return new RebindState(wrapped, newColumns, newIds);
+        }
+        IndexColumn[] oldIndexColumns = this.indexColumns;
+        if (oldIndexColumns == null) {
+            return null;
+        }
+        IndexColumn[] newIndexColumns = rebindIndexColumns(oldIndexColumns, tableColumns,
+                shouldPreserveStoredKeyColumnType());
+        Column[] newColumns = new Column[newIndexColumns.length];
+        int[] newIds = new int[newIndexColumns.length];
+        for (int i = 0; i < newIndexColumns.length; i++) {
+            Column col = newIndexColumns[i].column;
+            newColumns[i] = col;
+            newIds[i] = col.getColumnId();
+        }
+        return new RebindState(newIndexColumns, newColumns, newIds);
+    }
+
+    public void applyRebindState(RebindState state) {
+        if (state == null) {
+            return;
+        }
+        indexColumns = state.indexColumns;
+        columns = state.columns;
+        columnIds = state.columnIds;
+    }
+
+    public static final class RebindState {
+        public final IndexColumn[] indexColumns;
+        public final Column[] columns;
+        public final int[] columnIds;
+
+        RebindState(IndexColumn[] indexColumns, Column[] columns, int[] columnIds) {
+            this.indexColumns = indexColumns;
+            this.columns = columns;
+            this.columnIds = columnIds;
+        }
+    }
+
+    /**
+     * Rebind an IndexColumn array (used by index columns and constraint
+     * references) to the current table columns by stable column identity.
+     */
+    public static IndexColumn[] rebindIndexColumns(IndexColumn[] oldColumns,
+            Column[] tableColumns) {
+        return rebindIndexColumns(oldColumns, tableColumns, false);
+    }
+
+    /**
+     * Whether this index must keep a stale column type surrogate after CHANGE
+     * TYPE. The surrogate design kept old-type keys alive while rows were
+     * materialized lazily, but it also made every newly inserted value of the
+     * new type fail or collide under the old conversion. CHANGE TYPE now
+     * rebinds indexes to the new column type and rekeys existing entries at
+     * publication time, so no index may preserve the old column type.
+     * Kept as a hook for index implementations that need a special rebuild
+     * path; it must return false for indexes whose keys are rekeyed eagerly.
+     */
+    protected boolean shouldPreserveStoredKeyColumnType() {
+        return false;
+    }
+
+    public static IndexColumn[] rebindIndexColumns(IndexColumn[] oldColumns,
+            Column[] tableColumns, boolean preserveOldType) {
+        if (oldColumns == null || tableColumns == null) {
+            return oldColumns;
+        }
+        IndexColumn[] result = new IndexColumn[oldColumns.length];
+        for (int i = 0; i < oldColumns.length; i++) {
+            IndexColumn old = oldColumns[i];
+            Column match = findColumnForRebind(old == null ? null : old.column,
+                    old == null ? null : old.columnName, tableColumns);
+            if (match == null) {
+                String name = old != null && old.column != null ? old.column.getName()
+                        : (old != null ? old.columnName : null);
+                throw DbException.getInternalError("Unable to rebind index column " + name);
+            }
+            // Never keep a stale old-type surrogate: CHANGE TYPE rekeys index
+            // entries and rebinds directly to the live table column, so index
+            // SQL metadata, rename, unique checks and new-type values all see
+            // the same column identity/type.
+            IndexColumn reb = new IndexColumn();
+            reb.column = match;
+            reb.columnName = match.getName();
+            reb.sortType = old != null ? old.sortType : SortOrder.ASCENDING;
+            result[i] = reb;
+        }
+        return result;
+    }
+
+    private static Column findColumnForRebind(Column oldColumn, String oldColumnName,
+            Column[] tableColumns) {
+        if (oldColumn != null) {
+            long identity = oldColumn.getIdentity();
+            for (Column col : tableColumns) {
+                if (col != null && col.getIdentity() == identity) {
+                    return col;
+                }
+            }
+        }
+        String name = oldColumn != null ? oldColumn.getName() : oldColumnName;
+        if (name == null) {
+            return null;
+        }
+        Column match = null;
+        for (Column col : tableColumns) {
+            if (col != null && name.equals(col.getName())) {
+                if (match != null) {
+                    return null;
+                }
+                match = col;
+            }
+        }
+        return match;
     }
 
     @Override
@@ -106,7 +252,11 @@ public abstract class IndexBase extends SchemaObjectBase implements Index {
 
     @Override
     public String getPlanSQL() {
-        return getSQL();
+        String sql = getSQL();
+        if (indexType.isUnique() && indexType.isNullsNotDistinct()) {
+            return sql + " NULLS NOT DISTINCT";
+        }
+        return sql;
     }
 
     /**
@@ -315,6 +465,9 @@ public abstract class IndexBase extends SchemaObjectBase implements Index {
             buff.append(" COMMENT ").append(StringUtils.quoteStringSQL(comment));
         }
         buff.append('(').append(getColumnListSQL()).append(')');
+        if (indexType.isUnique() && indexType.isNullsNotDistinct()) {
+            buff.append(" NULLS NOT DISTINCT");
+        }
         return buff.toString();
     }
 
@@ -335,7 +488,9 @@ public abstract class IndexBase extends SchemaObjectBase implements Index {
     @Override
     public void removeChildrenAndResources(ServerSession session, DbObjectLock lock) {
         table.removeIndex(this);
-        remove(session);
+        if (!table.deferIndexDestroyOnDrop()) {
+            remove(session);
+        }
     }
 
     @Override

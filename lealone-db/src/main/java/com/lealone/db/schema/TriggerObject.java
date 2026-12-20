@@ -14,6 +14,7 @@ import com.lealone.common.util.StatementBuilder;
 import com.lealone.common.util.StringUtils;
 import com.lealone.common.util.Utils;
 import com.lealone.db.Constants;
+import com.lealone.db.Database;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.api.ErrorCode;
 import com.lealone.db.api.Trigger;
@@ -24,6 +25,7 @@ import com.lealone.db.table.Table;
 import com.lealone.db.util.SourceCompiler;
 import com.lealone.db.value.DataType;
 import com.lealone.db.value.Value;
+import com.lealone.transaction.Transaction;
 
 /**
  * A trigger is created using the statement
@@ -51,6 +53,8 @@ public class TriggerObject extends SchemaObjectBase {
     private String triggerClassName;
     private String triggerSource;
     private Trigger triggerCallback;
+    private volatile boolean active = true;
+    private volatile Transaction dropOwnerTxn;
 
     public TriggerObject(Schema schema, int id, String name, Table table) {
         super(schema, id, name);
@@ -75,9 +79,14 @@ public class TriggerObject extends SchemaObjectBase {
         if (triggerCallback != null) {
             return;
         }
+        if (!active) {
+            return;
+        }
+        ServerSession sysSession = null;
+        Connection c2 = null;
         try {
-            ServerSession sysSession = database.getSystemSession();
-            Connection c2 = sysSession.createNestedConnection(false);
+            sysSession = database.getSystemSession();
+            c2 = sysSession.createNestedConnection(false);
             Object obj;
             if (triggerClassName != null) {
                 obj = Utils.newInstance(triggerClassName);
@@ -92,6 +101,13 @@ public class TriggerObject extends SchemaObjectBase {
             triggerCallback = null;
             throw DbException.get(ErrorCode.ERROR_CREATING_TRIGGER_OBJECT_3, e, getName(),
                     triggerClassName != null ? triggerClassName : "..source..", e.toString());
+        } finally {
+            if (sysSession != null && c2 != null) {
+                try {
+                    sysSession.closeNestedConnection(c2);
+                } catch (Throwable ignore) {
+                }
+            }
         }
     }
 
@@ -158,26 +174,42 @@ public class TriggerObject extends SchemaObjectBase {
      * @param beforeAction if this method is called before applying the changes
      */
     public void fire(ServerSession session, int type, boolean beforeAction) {
+        if (!active) {
+            return;
+        }
+        Transaction dropOwner = dropOwnerTxn;
+        if (dropOwner != null && session.peekTransaction() == dropOwner) {
+            return;
+        }
         if (rowBased || before != beforeAction || (typeMask & type) == 0) {
             return;
         }
         load();
-        Connection c2 = session.createNestedConnection(false);
+        Trigger callback = triggerCallback;
+        if (callback == null || !active) {
+            return;
+        }
         boolean old = false;
+        boolean oldAutoCommit = session.isAutoCommit();
         if (type != Trigger.SELECT) {
             old = session.setCommitOrRollbackDisabled(true);
         }
         long identity = session.getLastScopeIdentity();
+        Connection c2 = null;
         try {
-            triggerCallback.fire(c2, null, null);
+            session.setAutoCommit(false);
+            c2 = session.createTriggerConnection(false);
+            callback.fire(c2, null, null);
         } catch (Throwable e) {
             throw DbException.get(ErrorCode.ERROR_EXECUTING_TRIGGER_3, e, getName(),
                     triggerClassName != null ? triggerClassName : "..source..", e.toString());
         } finally {
+            session.closeNestedConnection(c2);
             session.setLastScopeIdentity(identity);
             if (type != Trigger.SELECT) {
                 session.setCommitOrRollbackDisabled(old);
             }
+            session.setAutoCommit(oldAutoCommit);
         }
     }
 
@@ -209,6 +241,13 @@ public class TriggerObject extends SchemaObjectBase {
      */
     public boolean fireRow(ServerSession session, Row oldRow, Row newRow, boolean beforeAction,
             boolean rollback) {
+        if (!active) {
+            return false;
+        }
+        Transaction dropOwner = dropOwnerTxn;
+        if (dropOwner != null && session.peekTransaction() == dropOwner) {
+            return false;
+        }
         if (!rowBased || before != beforeAction) {
             return false;
         }
@@ -216,6 +255,10 @@ public class TriggerObject extends SchemaObjectBase {
             return false;
         }
         load();
+        Trigger callback = triggerCallback;
+        if (callback == null || !active) {
+            return false;
+        }
         Object[] oldList;
         Object[] newList;
         boolean fire = false;
@@ -246,13 +289,16 @@ public class TriggerObject extends SchemaObjectBase {
         } else {
             newListBackup = null;
         }
-        Connection c2 = session.createNestedConnection(false);
         boolean old = session.isAutoCommit();
         boolean oldDisabled = session.setCommitOrRollbackDisabled(true);
         long identity = session.getLastScopeIdentity();
+        Connection c2 = null;
         try {
             session.setAutoCommit(false);
-            triggerCallback.fire(c2, oldList, newList);
+            // Create the trigger connection after autoCommit=false so its
+            // nested session transaction does not auto-commit independently.
+            c2 = session.createTriggerConnection(false);
+            callback.fire(c2, oldList, newList);
             if (newListBackup != null) {
                 for (int i = 0; i < newList.length; i++) {
                     Object o = newList[i];
@@ -269,6 +315,7 @@ public class TriggerObject extends SchemaObjectBase {
                 throw DbException.convert(e);
             }
         } finally {
+            session.closeNestedConnection(c2);
             session.setLastScopeIdentity(identity);
             session.setCommitOrRollbackDisabled(oldDisabled);
             session.setAutoCommit(old);
@@ -365,13 +412,51 @@ public class TriggerObject extends SchemaObjectBase {
 
     @Override
     public void removeChildrenAndResources(ServerSession session, DbObjectLock lock) {
-        table.removeTrigger(this);
-        if (triggerCallback != null) {
-            try {
-                triggerCallback.remove();
-            } catch (SQLException e) {
-                throw DbException.convert(e);
+        // Defer removing the live callback/table registration to commit
+        // invalidation. Schema.remove() calls this before the transaction
+        // commits; removing eagerly would leave a rolled-back trigger metadata
+        // entry permanently dead (missing from Table.triggers and removed from
+        // its callback).
+        if (session != null) {
+            if (lock == null) {
+                // Local temporary objects are removed synchronously without a
+                // transaction rollback path; release the callback immediately.
+                dropOwnerTxn = null;
+                invalidate();
+                return;
             }
+            dropOwnerTxn = session.getTransaction();
+            if (lock != null) {
+                final Transaction owner = dropOwnerTxn;
+                final long commandSerial = session.getCurrentCommandSerial();
+                lock.addHandler(ar -> {
+                    if (!session.isCommandValid(commandSerial)) {
+                        if (dropOwnerTxn == owner) {
+                            dropOwnerTxn = null;
+                        }
+                        return;
+                    }
+                    if (Database.isHandlerCommitted(session, owner, ar)) {
+                        deactivate();
+                    } else if (dropOwnerTxn == owner) {
+                        dropOwnerTxn = null;
+                    }
+                });
+            }
+        }
+    }
+
+    private void deactivate() {
+        Table oldTable;
+        synchronized (this) {
+            if (!active) {
+                return;
+            }
+            active = false;
+            oldTable = table;
+        }
+        if (oldTable != null) {
+            oldTable.removeTrigger(this);
         }
     }
 
@@ -426,10 +511,22 @@ public class TriggerObject extends SchemaObjectBase {
 
     @Override
     public void invalidate() {
+        deactivate();
+        Table oldTable = table;
+        Trigger oldCallback = triggerCallback;
         table = null;
         triggerClassName = null;
         triggerSource = null;
         triggerCallback = null;
         super.invalidate();
+        if (oldTable != null) {
+            oldTable.removeTrigger(this);
+        }
+        if (oldCallback != null) {
+            try {
+                oldCallback.remove();
+            } catch (Throwable ignore) {
+            }
+        }
     }
 }

@@ -31,6 +31,7 @@ public class ConstraintCheck extends Constraint {
 
     private IExpression.Evaluator exprEvaluator;
     private IExpression expr;
+    private boolean enforced = true;
 
     public ConstraintCheck(Schema schema, int id, String name, Table table) {
         super(schema, id, name, table);
@@ -47,6 +48,14 @@ public class ConstraintCheck extends Constraint {
 
     public void setExpression(IExpression expr) {
         this.expr = expr;
+    }
+
+    public boolean isEnforced() {
+        return enforced;
+    }
+
+    public void setEnforced(boolean enforced) {
+        this.enforced = enforced;
     }
 
     private String getShortDescription() {
@@ -69,7 +78,11 @@ public class ConstraintCheck extends Constraint {
         if (comment != null) {
             buff.append(" COMMENT ").append(StringUtils.quoteStringSQL(comment));
         }
-        buff.append(" CHECK").append(StringUtils.enclose(expr.getSQL())).append(" NOCHECK");
+        buff.append(" CHECK").append(StringUtils.enclose(expr.getSQL()));
+        if (!enforced) {
+            buff.append(" NOT ENFORCED");
+        }
+        buff.append(" NOCHECK");
         return buff.toString();
     }
 
@@ -80,7 +93,7 @@ public class ConstraintCheck extends Constraint {
 
     @Override
     public void checkRow(ServerSession session, Table t, Row oldRow, Row newRow) {
-        if (newRow == null) {
+        if (!enforced || newRow == null) {
             return;
         }
         Value v;
@@ -135,10 +148,31 @@ public class ConstraintCheck extends Constraint {
             // don't check at startup
             return;
         }
+        if (table.isTemporary()) {
+            // Local temporary tables are only visible in the current session;
+            // executeNestedQueryLocal() uses a new session and cannot see them.
+            com.lealone.db.index.Cursor cursor = table.getScanIndex(session).find(session, null,
+                    null);
+            while (cursor.next()) {
+                Row row = cursor.get();
+                Value v;
+                synchronized (this) {
+                    v = exprEvaluator.getExpressionValue(session, expr, row);
+                }
+                if (v.isFalse()) {
+                    throw DbException.get(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1, getName());
+                }
+            }
+            return;
+        }
         String sql = "SELECT 1 FROM " + table.getSQL() + " WHERE NOT(" + expr.getSQL() + ")";
         Result r = session.executeNestedQueryLocal(sql);
-        if (r.next()) {
-            throw DbException.get(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1, getName());
+        try {
+            if (r.next()) {
+                throw DbException.get(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1, getName());
+            }
+        } finally {
+            r.close();
         }
     }
 

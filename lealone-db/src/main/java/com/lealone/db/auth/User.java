@@ -48,6 +48,62 @@ public class User extends RightOwner {
     private byte[] saltPostgreSQL;
     private byte[] passwordHashPostgreSQL;
 
+    /**
+     * Snapshot of the mutable in-memory auth fields modified by ALTER USER
+     * (ADMIN / SET PASSWORD). Used by in-place DDL rollback to restore memory
+     * fields together with the rolled back metadata row.
+     */
+    public static final class InPlaceState {
+        private final boolean admin;
+        private final byte[] salt;
+        private final byte[] passwordHash;
+        private final byte[] userPasswordHash;
+        private final byte[] saltMongo;
+        private final byte[] passwordHashMongo;
+        private final byte[] saltMySQL;
+        private final byte[] passwordHashMySQL;
+        private final byte[] saltPostgreSQL;
+        private final byte[] passwordHashPostgreSQL;
+
+        private InPlaceState(User user) {
+            this.admin = user.admin;
+            this.salt = cloneBytes(user.salt);
+            this.passwordHash = cloneBytes(user.passwordHash);
+            this.userPasswordHash = cloneBytes(user.userPasswordHash);
+            this.saltMongo = cloneBytes(user.saltMongo);
+            this.passwordHashMongo = cloneBytes(user.passwordHashMongo);
+            this.saltMySQL = cloneBytes(user.saltMySQL);
+            this.passwordHashMySQL = cloneBytes(user.passwordHashMySQL);
+            this.saltPostgreSQL = cloneBytes(user.saltPostgreSQL);
+            this.passwordHashPostgreSQL = cloneBytes(user.passwordHashPostgreSQL);
+        }
+
+        private static byte[] cloneBytes(byte[] bytes) {
+            return bytes == null ? null : bytes.clone();
+        }
+    }
+
+    public InPlaceState captureInPlaceState() {
+        return new InPlaceState(this);
+    }
+
+    public void restoreInPlaceState(InPlaceState state) {
+        if (state == null) {
+            return;
+        }
+        this.admin = state.admin;
+        this.salt = state.salt;
+        this.passwordHash = state.passwordHash;
+        this.userPasswordHash = state.userPasswordHash;
+        this.saltMongo = state.saltMongo;
+        this.passwordHashMongo = state.passwordHashMongo;
+        this.saltMySQL = state.saltMySQL;
+        this.passwordHashMySQL = state.passwordHashMySQL;
+        this.saltPostgreSQL = state.saltPostgreSQL;
+        this.passwordHashPostgreSQL = state.passwordHashPostgreSQL;
+        setModified();
+    }
+
     public User(Database database, int id, String userName, boolean systemUser) {
         super(database, id, userName);
         this.systemUser = systemUser;
@@ -274,7 +330,7 @@ public class User extends RightOwner {
      * @throws DbException if this user owns a schema
      */
     public void checkOwnsNoSchemas(ServerSession session) {
-        for (Schema s : session.getDatabase().getAllSchemas()) {
+        for (Schema s : session.getDatabase().getAllSchemasForDdl(session)) {
             if (this == s.getOwner()) {
                 throw DbException.get(ErrorCode.CANNOT_DROP_2, getName(), s.getName());
             }
@@ -331,13 +387,17 @@ public class User extends RightOwner {
 
     @Override
     public ArrayList<DbObject> getChildren() {
+        return getChildren(null);
+    }
+
+    public ArrayList<DbObject> getChildren(ServerSession session) {
         ArrayList<DbObject> children = new ArrayList<>();
-        for (Right right : database.getAllRights()) {
+        for (Right right : database.getAllRightsForDdl(session)) {
             if (right.getGrantee() == this) {
                 children.add(right);
             }
         }
-        for (Schema schema : database.getAllSchemas()) {
+        for (Schema schema : database.getAllSchemasForDdl(session)) {
             if (schema.getOwner() == this) {
                 children.add(schema);
             }
@@ -347,7 +407,7 @@ public class User extends RightOwner {
 
     @Override
     public void removeChildrenAndResources(ServerSession session, DbObjectLock lock) {
-        for (Right right : database.getAllRights()) {
+        for (Right right : database.getAllRightsForDdl(session)) {
             if (right.getGrantee() == this) {
                 database.removeDatabaseObject(session, right, lock);
             }
@@ -358,7 +418,9 @@ public class User extends RightOwner {
     @Override
     public void invalidate() {
         salt = null;
-        Arrays.fill(passwordHash, (byte) 0);
+        if (passwordHash != null) {
+            Arrays.fill(passwordHash, (byte) 0);
+        }
         passwordHash = null;
         super.invalidate();
     }

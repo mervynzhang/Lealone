@@ -7,6 +7,7 @@ package com.lealone.db.constraint;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.TreeSet;
 
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.StatementBuilder;
@@ -65,6 +66,7 @@ public class ConstraintReferential extends Constraint {
     private boolean refIndexOwner;
     private String deleteSQL, updateSQL;
     private boolean skipOwnTable;
+    private boolean enforced = true;
 
     public ConstraintReferential(Schema schema, int id, String name, Table table) {
         super(schema, id, name, table);
@@ -148,6 +150,9 @@ public class ConstraintReferential extends Constraint {
         if (updateAction != RESTRICT) {
             buff.append(" ON UPDATE ");
             appendAction(buff, updateAction);
+        }
+        if (!enforced) {
+            buff.append(" NOT ENFORCED");
         }
         return buff.append(" NOCHECK").toString();
     }
@@ -287,9 +292,17 @@ public class ConstraintReferential extends Constraint {
         super.invalidate();
     }
 
+    public boolean isEnforced() {
+        return enforced;
+    }
+
+    public void setEnforced(boolean enforced) {
+        this.enforced = enforced;
+    }
+
     @Override
     public void checkRow(ServerSession session, Table t, Row oldRow, Row newRow) {
-        if (!database.getReferentialIntegrity()) {
+        if (!enforced || !database.getReferentialIntegrity()) {
             return;
         }
         if (!table.getCheckForeignKeyConstraints() || !refTable.getCheckForeignKeyConstraints()) {
@@ -625,12 +638,54 @@ public class ConstraintReferential extends Constraint {
             // don't check at startup
             return;
         }
+        if (table.isTemporary() || refTable.isTemporary()) {
+            // Local temporary tables are only visible in the current session.
+            TreeSet<Value[]> parentKeys = Table.newTypeSafeKeySet(refTable);
+            Cursor parentCursor = refTable.getScanIndex(session).find(session, null, null);
+            while (parentCursor.next()) {
+                Row row = parentCursor.get();
+                Value[] key = new Value[refColumns.length];
+                for (int i = 0; i < refColumns.length; i++) {
+                    Value v = row.getValue(refColumns[i].column.getColumnId());
+                    key[i] = v == null ? ValueNull.INSTANCE : v;
+                }
+                parentKeys.add(key);
+            }
+            Cursor cursor = table.getScanIndex(session).find(session, null, null);
+            while (cursor.next()) {
+                Row row = cursor.get();
+                Value[] key = new Value[columns.length];
+                boolean hasNull = false;
+                for (int i = 0; i < columns.length; i++) {
+                    Value v = row.getValue(columns[i].column.getColumnId());
+                    if (v == null || v == ValueNull.INSTANCE) {
+                        hasNull = true;
+                        break;
+                    }
+                    key[i] = refColumns[i].column.convert(v);
+                }
+                if (hasNull) {
+                    continue;
+                }
+                if (!parentKeys.contains(key)) {
+                    throw DbException.get(
+                            ErrorCode.REFERENTIAL_INTEGRITY_VIOLATED_PARENT_MISSING_1,
+                            getShortDescription(null, null));
+                }
+            }
+            return;
+        }
         StatementBuilder buff = new StatementBuilder("SELECT 1 FROM (SELECT ");
         for (IndexColumn c : columns) {
             buff.appendExceptFirst(", ");
             buff.append(c.getSQL());
         }
-        buff.append(" FROM ").append(table.getSQL()).append(" WHERE ");
+        String tableName = table.isTemporary() ? table.getDatabase().quoteIdentifier(table.getName())
+                : table.getSQL();
+        String refTableName = refTable.isTemporary()
+                ? refTable.getDatabase().quoteIdentifier(refTable.getName())
+                : refTable.getSQL();
+        buff.append(" FROM ").append(tableName).append(" WHERE ");
         buff.resetCount();
         for (IndexColumn c : columns) {
             buff.appendExceptFirst(" AND ");
@@ -642,7 +697,7 @@ public class ConstraintReferential extends Constraint {
             buff.appendExceptFirst(", ");
             buff.append(c.getSQL());
         }
-        buff.append(") C WHERE NOT EXISTS(SELECT 1 FROM ").append(refTable.getSQL()).append(" P WHERE ");
+        buff.append(") C WHERE NOT EXISTS(SELECT 1 FROM ").append(refTableName).append(" P WHERE ");
         buff.resetCount();
         int i = 0;
         for (IndexColumn c : columns) {
@@ -653,14 +708,34 @@ public class ConstraintReferential extends Constraint {
         buff.append(')');
         String sql = buff.toString();
         Result r = session.executeNestedQueryLocal(sql);
-        if (r.next()) {
-            throw DbException.get(ErrorCode.REFERENTIAL_INTEGRITY_VIOLATED_PARENT_MISSING_1,
-                    getShortDescription(null, null));
+        try {
+            if (r.next()) {
+                throw DbException.get(ErrorCode.REFERENTIAL_INTEGRITY_VIOLATED_PARENT_MISSING_1,
+                        getShortDescription(null, null));
+            }
+        } finally {
+            r.close();
         }
     }
 
     @Override
     public Index getUniqueIndex() {
         return refIndex;
+    }
+
+    @Override
+    public Object snapshotIndexOwnership() {
+        return new boolean[] { indexOwner, refIndexOwner };
+    }
+
+    @Override
+    public void restoreIndexOwnership(Object state) {
+        if (state instanceof boolean[]) {
+            boolean[] flags = (boolean[]) state;
+            if (flags.length == 2) {
+                indexOwner = flags[0];
+                refIndexOwner = flags[1];
+            }
+        }
     }
 }

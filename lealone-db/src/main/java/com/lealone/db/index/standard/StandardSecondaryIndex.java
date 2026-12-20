@@ -6,6 +6,7 @@
 package com.lealone.db.index.standard;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 
 import com.lealone.common.exceptions.DbException;
@@ -18,6 +19,7 @@ import com.lealone.db.index.Index;
 import com.lealone.db.index.IndexColumn;
 import com.lealone.db.index.IndexOperator;
 import com.lealone.db.index.IndexType;
+import com.lealone.db.lock.Lock;
 import com.lealone.db.lock.Lockable;
 import com.lealone.db.result.SortOrder;
 import com.lealone.db.row.Row;
@@ -45,7 +47,8 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
     private static final Logger logger = LoggerFactory.getLogger(StandardSecondaryIndex.class);
 
     private Long lastIndexedRowKey;
-    private boolean building;
+    private volatile boolean building;
+    private final Object buildLock = new Object();
 
     public StandardSecondaryIndex(ServerSession session, StandardTable table, int id, String indexName,
             IndexType indexType, IndexColumn[] indexColumns) {
@@ -97,36 +100,147 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
     }
 
     @SuppressWarnings("unchecked")
-    private StorageMap<IndexKey, IndexKey> getStorageMap() {
+    public StorageMap<IndexKey, IndexKey> getStorageMap() {
         return (StorageMap<IndexKey, IndexKey>) dataMap.getRawMap();
+    }
+
+    public int checkAddTombstoneWait(ServerSession session, Row row) {
+        IndexKey key = convertToKey(row);
+        TransactionMap<IndexKey, IndexKey> map = getTransactionMap(session);
+        Lockable old = map.getLockableValue(key);
+        if (old != null && old.getLockedValue() == null) {
+            Lock lock = old.getLock();
+            Transaction t = lock == null ? null : lock.getTransaction();
+            if (t != null && t != session.getTransaction() && !(t.getCommitTimestamp() > 0)
+                    && !t.isClosed()) {
+                return map.addWaitingTransaction(old);
+            }
+        }
+        return Transaction.OPERATION_COMPLETE;
     }
 
     @Override
     public void add(ServerSession session, Row row, AsyncResultHandler<Integer> handler) {
         final IndexKey key = convertToKey(row);
         if (session.isFastPath()) {
-            getStorageMap().put(key, key, AsyncResultHandler.emptyHandler());
+            StorageMap<IndexKey, IndexKey> storageMap = getStorageMap();
+            try {
+                if (getIndexType().isUnique()) {
+                    // 唯一索引(NULS NOT DISTINCT也包含在内)不能直接put覆盖，必须检查重复
+                    IndexKey old = storageMap.putIfAbsent(key, key);
+                    if (old != null) {
+                        if (old.getKey() == row.getKey()) {
+                            // 并发 DML 已经为同一行写入索引项，构建重扫应视为幂等。
+                            // A tombstone means the row's key was deleted/changed
+                            // by a committed or in-flight transaction; never
+                            // resurrect it from a stale cursor snapshot.
+                        } else {
+                            onException(handler, getDuplicateKeyException(key.toString()));
+                            return;
+                        }
+                    }
+                } else {
+                    // Keep an existing entry (including a tombstone owned by
+                    // an active transaction); never overwrite a locked entry
+                    // from a stale cursor snapshot.
+                    storageMap.putIfAbsent(key, key);
+                }
+                onComplete(handler);
+            } catch (Throwable t) {
+                onException(handler, t);
+            }
             return;
         }
         final TransactionMap<IndexKey, IndexKey> map = getTransactionMap(session);
+        if (getIndexType().isUnique() && isBuilding()
+                && hasUniqueConflictInTable(session, key, row.getKey())) {
+            onException(handler, getDuplicateKeyException(key.toString()));
+            return;
+        }
         map.addIfAbsent(key, key, ar -> {
-            if (ar.isSucceeded() && ar.getResult().intValue() == Transaction.OPERATION_DATA_DUPLICATE) {
-                // 违反了唯一性，
-                // 或者byte/short/int/long类型的primary key + 约束字段构成的索引
-                // 因为StandardPrimaryIndex和StandardSecondaryIndex的add是异步并行执行的，
-                // 有可能先跑StandardSecondaryIndex先，所以可能得到相同的索引key，
-                // 这时StandardPrimaryIndex和StandardSecondaryIndex都会检测到重复key的异常。
-                DbException e = getDuplicateKeyException(key.toString());
-                onException(handler, e);
-            } else {
-                handler.handle(ar);
+            if (ar.isSucceeded()) {
+                Integer result = ar.getResult();
+                int code = result != null ? result.intValue() : Transaction.OPERATION_COMPLETE;
+                if (code == Transaction.OPERATION_DATA_DUPLICATE) {
+                    // 违反了唯一性，
+                    // 或者byte/short/int/long类型的primary key + 约束字段构成的索引
+                    // 因为StandardPrimaryIndex和StandardSecondaryIndex的add是异步并行执行的，
+                    // 有可能先跑StandardSecondaryIndex先，所以可能得到相同的索引key，
+                    // 这时StandardPrimaryIndex和StandardSecondaryIndex都会检测到重复key的异常。
+                    DbException e = getDuplicateKeyException(key.toString());
+                    onException(handler, e);
+                    return;
+                }
+                if (code == Transaction.OPERATION_NEED_WAIT
+                        || code == Transaction.OPERATION_NEED_RETRY) {
+                    onComplete(handler, code);
+                    return;
+                }
             }
+            handler.handle(ar);
         });
     }
 
-    @Override
-    public void update(ServerSession session, Row oldRow, Row newRow, Value[] oldColumns,
-            int[] updateColumns, boolean isLockedBySelf, AsyncResultHandler<Integer> handler) {
+    private boolean hasUniqueConflictInTable(ServerSession session, IndexKey key, long selfRowKey) {
+        Value[] keyColumns = key.getColumns();
+        if (keyColumns == null) {
+            return false;
+        }
+        boolean nullsNotDistinct = getIndexType().isNullsNotDistinct();
+        if (!nullsNotDistinct) {
+            for (int i = 0; i < keyColumns.length; i++) {
+                Value v = keyColumns[i];
+                if (v == null || v == ValueNull.INSTANCE) {
+                    // NULLS DISTINCT: a key containing SQL NULL never conflicts.
+                    return false;
+                }
+            }
+        }
+        com.lealone.db.value.CompareMode compareMode = table.getDatabase() == null ? null
+                : table.getDatabase().getCompareMode();
+        Cursor cursor = table.getScanIndex(session).find(session, null, null);
+        while (cursor.next()) {
+            Row row = cursor.get();
+            if (row == null || row.getColumns() == null || row.getKey() == selfRowKey) {
+                continue;
+            }
+            IndexKey otherKey = convertToKey(row);
+            Value[] otherColumns = otherKey == null ? null : otherKey.getColumns();
+            if (otherColumns == null || otherColumns.length != keyColumns.length) {
+                continue;
+            }
+            boolean same = true;
+            boolean rowHasNull = false;
+            for (int i = 0; i < keyColumns.length; i++) {
+                Value a = keyColumns[i];
+                Value b = otherColumns[i];
+                boolean aNull = a == null || a == ValueNull.INSTANCE;
+                boolean bNull = b == null || b == ValueNull.INSTANCE;
+                if (aNull || bNull) {
+                    if (!nullsNotDistinct) {
+                        // Default unique indexes treat this row's NULL as
+                        // distinct from our non-NULL key; keep scanning.
+                        rowHasNull = true;
+                        break;
+                    }
+                    if (aNull != bNull) {
+                        same = false;
+                        break;
+                    }
+                } else if (compareMode != null ? a.compareTypeSafe(b, compareMode) != 0
+                        : a.compareTo(b) != 0) {
+                    same = false;
+                    break;
+                }
+            }
+            if (!rowHasNull && same) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean needUpdate(Row oldRow, Row newRow, Value[] oldColumns, int[] updateColumns) {
         boolean needUpdate = false;
         // row key不同了都要更新索引
         if (oldRow.getKey() != newRow.getKey()) {
@@ -144,7 +258,46 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                 }
             }
         }
-        if (needUpdate)
+        return needUpdate;
+    }
+
+    private int preflightRemoveKey(ServerSession session, Row row, Value[] oldColumns,
+            boolean isLockedBySelf, boolean checkLock) {
+        if (row == null && (oldColumns == null || oldColumns.length == 0))
+            return Transaction.OPERATION_COMPLETE;
+        Value[] cols = oldColumns != null ? oldColumns
+                : (row != null ? row.getColumns() : null);
+        if (cols == null)
+            return Transaction.OPERATION_COMPLETE;
+        IndexKey key = convertToKey(row, cols);
+        TransactionMap<IndexKey, IndexKey> map = getTransactionMap(session);
+        Lockable lockable = map.getLockableValue(key);
+        if (lockable != null && checkLock && !isLockedBySelf && map.isLocked(lockable))
+            return map.addWaitingTransaction(lockable);
+        return Transaction.OPERATION_COMPLETE;
+    }
+
+    @Override
+    public int preflightUpdate(ServerSession session, Row oldRow, Row newRow, Value[] oldColumns,
+            int[] updateColumns, boolean isLockedBySelf) {
+        if (!needUpdate(oldRow, newRow, oldColumns, updateColumns))
+            return Transaction.OPERATION_COMPLETE;
+        int ret = preflightRemoveKey(session, oldRow, oldColumns, isLockedBySelf, true);
+        if (ret != Transaction.OPERATION_COMPLETE)
+            return ret;
+        return checkAddTombstoneWait(session, newRow);
+    }
+
+    @Override
+    public int preflightRemove(ServerSession session, Row row, Value[] oldColumns,
+            boolean isLockedBySelf) {
+        return preflightRemoveKey(session, row, oldColumns, isLockedBySelf, true);
+    }
+
+    @Override
+    public void update(ServerSession session, Row oldRow, Row newRow, Value[] oldColumns,
+            int[] updateColumns, boolean isLockedBySelf, AsyncResultHandler<Integer> handler) {
+        if (needUpdate(oldRow, newRow, oldColumns, updateColumns))
             super.update(session, oldRow, newRow, oldColumns, updateColumns, isLockedBySelf, handler);
         else
             onComplete(handler);
@@ -164,7 +317,12 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
         }
         IndexKey key = convertToKey(row, oldColumns != null ? oldColumns : row.getColumns());
         if (session.isFastPath()) {
-            getStorageMap().remove(key, AsyncResultHandler.emptyHandler());
+            try {
+                getStorageMap().remove(key);
+                onComplete(handler);
+            } catch (Throwable t) {
+                onException(handler, t);
+            }
             return;
         }
         TransactionMap<IndexKey, IndexKey> map = getTransactionMap(session);
@@ -181,13 +339,50 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
 
     private void runIndexOperations(ServerSession session) {
         IndexOperator indexOperator = getIndexOperator();
-        if (indexOperator != null && indexOperator.hasPendingIndexOperation()) {
-            indexOperator.run(session);
+        if (indexOperator != null && indexOperator.hasPendingOperations(session)) {
+            if (!indexOperator.drain(session)) {
+                throw DbException.get(ErrorCode.GENERAL_ERROR_1,
+                        "Failed to drain pending index operations for index " + getName());
+            }
         }
+    }
+
+    private boolean isIndexKeyMatchingRow(ServerSession session, IndexKey indexKey) {
+        Value[] oldColumns = indexKey.getColumns();
+        if (oldColumns == null || oldColumns.length == 0) {
+            return false;
+        }
+        Row row = table.getRow(session, indexKey.getKey());
+        if (row == null) {
+            return false;
+        }
+        IndexKey currentKey = convertToKey(row);
+        return sameIndexColumns(oldColumns, currentKey.getColumns());
+    }
+
+    private static boolean sameIndexColumns(Value[] a, Value[] b) {
+        if (a == null || b == null || a.length != b.length) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            Value av = a[i];
+            Value bv = b[i];
+            if (av == null || bv == null) {
+                return false;
+            }
+            if (av == bv) {
+                continue;
+            }
+            if (av.compareTo(bv) != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
     public Cursor find(ServerSession session, SearchRow first, SearchRow last) {
+        table.checkIndexAccessGate();
         runIndexOperations(session);
         IndexKey min = convertToKey(first);
         if (min != null) {
@@ -233,11 +428,43 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
     private IndexKey convertToKey(SearchRow r, Value[] columnArray) {
         if (r == null)
             return null;
-        int len = columns.length;
+        return convertToKey(r.getKey(), columnArray, columns);
+    }
+
+    /**
+     * Convert raw row values to an index key using an explicit bound column
+     * list. Used by CHANGE TYPE rekeying to compute both the old-layout key
+     * and the new-layout key before either map is mutated.
+     */
+    public IndexKey convertToKey(long rowKey, Value[] columnArray, IndexColumn[] indexColumns) {
+        return convertToKey(rowKey, columnArray, indexColumns, false);
+    }
+
+    public IndexKey convertToKey(long rowKey, Value[] columnArray, Column[] boundColumns) {
+        if (boundColumns == null) {
+            return null;
+        }
+        IndexColumn[] idxCols = new IndexColumn[boundColumns.length];
+        for (int i = 0; i < boundColumns.length; i++) {
+            IndexColumn ic = new IndexColumn();
+            ic.column = boundColumns[i];
+            idxCols[i] = ic;
+        }
+        return convertToKey(rowKey, columnArray, idxCols, false);
+    }
+
+    private IndexKey convertToKey(long rowKey, Value[] columnArray, IndexColumn[] indexColumns,
+            boolean ignoreMissing) {
+        if (columnArray == null || indexColumns == null)
+            return null;
+        int len = indexColumns.length;
         Value[] array = new Value[len];
         for (int i = 0; i < len; i++) {
-            Column c = columns[i];
+            Column c = indexColumns[i].column;
             int idx = c.getColumnId();
+            if (idx < 0 || idx >= columnArray.length) {
+                return null;
+            }
             Value v = columnArray[idx];
             if (v != null) {
                 if (c.isEnumType()) {
@@ -251,7 +478,7 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                 }
             }
         }
-        return IndexKey.create(r.getKey(), array);
+        return IndexKey.create(rowKey, array);
     }
 
     @Override
@@ -265,19 +492,23 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
 
     @Override
     public SearchRow findFirstOrLast(ServerSession session, boolean first) {
+        table.checkIndexAccessGate();
         runIndexOperations(session);
         TransactionMap<IndexKey, IndexKey> map = getTransactionMap(session);
         IndexKey key = first ? map.firstKey() : map.lastKey();
-        while (true) {
-            if (key == null) {
-                return null;
+        while (key != null) {
+            if (IndexKey.isBuildMarker(key)) {
+                key = first ? map.higherKey(key) : map.lowerKey(key);
+                continue;
             }
-            if (key.getColumns()[0] != ValueNull.INSTANCE) {
-                break;
+            Value[] columns = key.getColumns();
+            if (columns != null && columns.length > 0 && columns[0] != null
+                    && columns[0] != ValueNull.INSTANCE && isIndexKeyMatchingRow(session, key)) {
+                return convertToSearchRow(key);
             }
             key = first ? map.higherKey(key) : map.lowerKey(key);
         }
-        return convertToSearchRow(key);
+        return null;
     }
 
     @Override
@@ -287,14 +518,51 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
 
     @Override
     public Cursor findDistinct(ServerSession session) {
+        table.checkIndexAccessGate();
         runIndexOperations(session);
         return new SsiDistinctCursor(session);
+    }
+
+    private static final long BUILD_COMPLETION_MARKER_KEY = Long.MIN_VALUE;
+
+    public Object getBuildLock() {
+        return buildLock;
+    }
+
+    private IndexKey buildCompletionMarker() {
+        Value[] markerColumns = new Value[columns.length];
+        for (int i = 0; i < markerColumns.length; i++) {
+            markerColumns[i] = ValueNull.INSTANCE;
+        }
+        IndexKey marker = IndexKey.create(BUILD_COMPLETION_MARKER_KEY, markerColumns);
+        marker.setBuildMarker(true);
+        return marker;
+    }
+
+    public void writeBuildCompletionMarker() {
+        try {
+            StorageMap<IndexKey, IndexKey> map = getStorageMap();
+            IndexKey marker = buildCompletionMarker();
+            map.put(marker, marker);
+        } catch (Throwable t) {
+            logger.warn("Failed to write index build completion marker for " + getName(), t);
+        }
+    }
+
+    public boolean hasBuildCompletionMarker() {
+        try {
+            return getStorageMap().get(buildCompletionMarker()) != null;
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     @Override
     public boolean needRebuild() {
         try {
-            return dataMap.getRawSize() == 0;
+            // The persisted build-completion marker is authoritative; rawSize
+            // may be temporarily 0 while metadata indexes are still loading.
+            return !hasBuildCompletionMarker();
         } catch (IllegalStateException e) {
             throw DbException.get(ErrorCode.OBJECT_CLOSED, e);
         }
@@ -331,9 +599,10 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
 
     private abstract class StandardSecondaryIndexCursor extends StandardDataIndexCursor {
 
-        private final ServerSession session;
+        protected final ServerSession session;
         private SearchRow searchRow;
         private Row row;
+        private boolean rowIsFull = true;
         // row缓存的是哪个rowKey对应的主表行，-1表示还没有缓存
         private long rowKey = -1;
         // 单条语句/单个游标内"rowKey -> 首次见到时的索引列值"，必须是不可变的列值数组，
@@ -354,9 +623,10 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
             // 不能只判断row是否为null: SsiBuildingCursor的主表尾段直接返回主表行，
             // 而上一条索引项校验时已经缓存了另一行，直接返回会让调用方(比如按rowKey去重的QFlat)
             // 一直拿到第一条主表行，后面的行全被当成重复行丢掉
-            if (searchRow != null && (row == null || rowKey != searchRow.getKey())) {
+            if (searchRow != null && (row == null || rowKey != searchRow.getKey() || !rowIsFull)) {
                 row = table.getRow(session, searchRow.getKey(), columnIndexes);
                 rowKey = row == null ? -1 : searchRow.getKey();
+                rowIsFull = columnIndexes == null;
             }
             return row;
         }
@@ -385,6 +655,7 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
         protected void setCachedRow(Row r) {
             row = r;
             rowKey = r == null ? -1 : r.getKey();
+            rowIsFull = true;
         }
 
         protected SearchRow createSearchRow(IndexKey key) {
@@ -398,7 +669,11 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
             // 每条索引项都必须用它自己对应的主表行来校验，不能复用上一条的缓存
             row = null;
             rowKey = -1;
+            rowIsFull = true;
             IndexKey current = tmCursor.getKey();
+            if (IndexKey.isBuildMarker(current)) {
+                return null;
+            }
             // 索引项可能是墓碑(正在被删)或残留的孤儿项，只有主表行当前值还等于它时才返回，
             // 否则该行会通过更新后的索引项再产出一次，同一个rowKey会返回两次
             if (current.getLockedValue() == null) {
@@ -425,22 +700,16 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
                 if (row == null) {
                     row = table.getRow(session, rowKey);
                     this.rowKey = row == null ? -1 : rowKey;
+                    rowIsFull = true;
                 }
                 IndexKey currentKey = row == null ? null : convertToKey(row);
                 currentColumns = currentKey == null ? null : currentKey.getColumns();
                 rowSnapshots.put(rowKey, currentColumns);
             }
-            if (currentColumns == null)
+            if (currentColumns == null) {
                 return false;
-            Value[] oldColumns = indexKey.getColumns();
-            if (oldColumns == null || currentColumns == null
-                    || oldColumns.length != currentColumns.length)
-                return false;
-            for (int i = 0; i < oldColumns.length; i++) {
-                if (oldColumns[i].compareTo(currentColumns[i]) != 0)
-                    return false;
             }
-            return true;
+            return sameIndexColumns(indexKey.getColumns(), currentColumns);
         }
 
         protected abstract SearchRow nextSearchRow();
@@ -480,6 +749,7 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
         private TransactionMapCursor<IndexKey, IndexKey> tmCursor;
         private final SearchRow last;
         private final Cursor primaryCursor;
+        private final HashSet<Long> indexedRowKeys = new HashSet<>();
 
         public SsiBuildingCursor(ServerSession session,
                 TransactionMapCursor<IndexKey, IndexKey> tmCursor, SearchRow last,
@@ -492,31 +762,47 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
 
         @Override
         protected SearchRow nextSearchRow() {
-            SearchRow searchRow;
-            if (tmCursor != null) {
-                if (tmCursor.next()) {
-                    IndexKey current = getIndexKey(tmCursor);
-                    searchRow = createSearchRow(current);
-                    if (searchRow != null && last != null && compareRows(searchRow, last) > 0) {
-                        searchRow = null;
-                    }
-                } else {
-                    searchRow = null;
-                }
-                if (searchRow != null) {
-                    return searchRow;
-                } else {
+            while (tmCursor != null) {
+                if (!tmCursor.next()) {
                     tmCursor = null;
+                    break;
                 }
+                IndexKey current = getIndexKey(tmCursor);
+                if (current == null) {
+                    continue;
+                }
+                SearchRow searchRow = createSearchRow(current);
+                if (searchRow == null) {
+                    continue;
+                }
+                if (last != null && compareRows(searchRow, last) > 0) {
+                    // The indexed part is sorted by index columns; once an
+                    // entry exceeds the upper bound, later indexed entries do
+                    // too, but the not-yet-indexed primary tail is sorted by
+                    // rowKey and can still contain matching rows. Fall through
+                    // to the primary tail instead of ending the scan here.
+                    tmCursor = null;
+                    break;
+                }
+                indexedRowKeys.add(Long.valueOf(searchRow.getKey()));
+                return searchRow;
             }
-            if (primaryCursor.next()) {
-                searchRow = primaryCursor.get();
+            while (primaryCursor.next()) {
+                SearchRow searchRow = primaryCursor.get();
+                if (indexedRowKeys.contains(Long.valueOf(searchRow.getKey()))) {
+                    continue;
+                }
+                if (last != null && compareRows(searchRow, last) > 0) {
+                    // 主表尾段按rowKey排序而不是按索引列排序，当前行超过上界不代表后续行也超过，
+                    // 必须跳过继续往后找，不能直接结束扫描
+                    continue;
+                }
                 // 主表尾段返回的searchRow就是完整的主表行，直接作为缓存行，get()不用再读一次主表
                 setCachedRow((Row) searchRow);
-            } else {
-                searchRow = null;
+                return searchRow;
             }
-            return searchRow;
+            setCachedRow(null);
+            return null;
         }
     }
 
@@ -532,11 +818,24 @@ public class StandardSecondaryIndex extends StandardDataIndex<IndexKey, IndexKey
 
         @Override
         protected SearchRow nextSearchRow() {
-            IndexKey current = map.higherKey(oldKey); // oldKey从null开始，此时返回第一个元素
-            if (current != null) {
-                oldKey = IndexKey.create(Long.MAX_VALUE, current.getColumns());
+            while (true) {
+                IndexKey current = map.higherKey(oldKey); // oldKey从null开始，此时返回第一个元素
+                if (current == null) {
+                    return null;
+                }
+                if (IndexKey.isBuildMarker(current)) {
+                    oldKey = current;
+                    continue;
+                }
+                Value[] columns = current.getColumns();
+                if (columns != null && columns.length > 0 && columns[0] != null
+                        && isIndexKeyMatchingRow(session, current)) {
+                    oldKey = IndexKey.create(Long.MAX_VALUE, columns);
+                    return createSearchRow(current);
+                }
+                // 跳过孤儿/失效索引项，只推进到当前这一项，避免跳过同值的有效项
+                oldKey = current;
             }
-            return createSearchRow(current);
         }
     }
 }

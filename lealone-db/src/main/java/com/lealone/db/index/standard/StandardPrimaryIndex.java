@@ -17,6 +17,7 @@ import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.index.Cursor;
 import com.lealone.db.index.IndexColumn;
 import com.lealone.db.index.IndexType;
+import com.lealone.db.lock.Lock;
 import com.lealone.db.lock.Lockable;
 import com.lealone.db.result.SortOrder;
 import com.lealone.db.row.Row;
@@ -129,6 +130,27 @@ public class StandardPrimaryIndex extends StandardDataIndex<Row, Row> {
         }
     }
 
+    // 在真正写入任何索引之前预检主键墓碑锁，避免多索引插入时先写入了其他索引再等待重试
+    public int checkAddTombstoneWait(ServerSession session, Row row) {
+        if (mainIndexColumn != -1) {
+            row.setKey(row.getValue(mainIndexColumn).getLong());
+        } else if (row.getKey() == 0) {
+            // 新自动生成的rowKey不可能已有墓碑
+            return Transaction.OPERATION_COMPLETE;
+        }
+        TransactionMap<Row, Row> map = getTransactionMap(session);
+        Lockable old = map.getLockableValue(row);
+        if (old != null && old.getLockedValue() == null) {
+            Lock lock = old.getLock();
+            Transaction t = lock == null ? null : lock.getTransaction();
+            if (t != null && t != session.getTransaction() && !(t.getCommitTimestamp() > 0)
+                    && !t.isClosed()) {
+                return map.addWaitingTransaction(old);
+            }
+        }
+        return Transaction.OPERATION_COMPLETE;
+    }
+
     public void onAddSucceeded(ServerSession session, Row row) {
         if (table.containsLargeObject()) {
             for (int columnId : table.getLargeObjectColumns()) {
@@ -158,7 +180,9 @@ public class StandardPrimaryIndex extends StandardDataIndex<Row, Row> {
         if (checkDuplicateKey) {
             map.addIfAbsent(row, row, ar -> {
                 if (ar.isSucceeded()) {
-                    if (ar.getResult().intValue() == Transaction.OPERATION_DATA_DUPLICATE) {
+                    Integer result = ar.getResult();
+                    int code = result != null ? result.intValue() : Transaction.OPERATION_COMPLETE;
+                    if (code == Transaction.OPERATION_DATA_DUPLICATE) {
                         String sql = "PRIMARY KEY ON " + table.getSQL();
                         if (mainIndexColumn >= 0 && mainIndexColumn < indexColumns.length) {
                             sql += "(" + indexColumns[mainIndexColumn].getSQL() + ")";
@@ -167,8 +191,17 @@ public class StandardPrimaryIndex extends StandardDataIndex<Row, Row> {
                         onException(handler, e);
                         return;
                     }
+                    if (code == Transaction.OPERATION_NEED_WAIT
+                            || code == Transaction.OPERATION_NEED_RETRY) {
+                        // 墓碑仍被其他事务锁住，尚未真正插入：不能设置lastIdentity/alterRows，
+                        // 把wait/retry状态原样向上传递
+                        onComplete(handler, code);
+                        return;
+                    }
                     session.setLastIdentity(row.getKey());
-                    table.alterRowsIfNeeded(session, row, true);
+                    // 复活墓碑时新传入的row对象上的锁会被释放并转移到map里真正存储的旧对象上
+                    if (row.getLock() != null)
+                        table.alterRowsIfNeeded(session, row, true);
                 }
                 handler.handle(ar);
             });
@@ -193,6 +226,35 @@ public class StandardPrimaryIndex extends StandardDataIndex<Row, Row> {
             }
         }
         return false;
+    }
+
+    @Override
+    public int preflightUpdate(ServerSession session, Row oldRow, Row newRow, Value[] oldColumns,
+            int[] updateColumns, boolean isLockedBySelf) {
+        TransactionMap<Row, Row> map = getTransactionMap(session);
+        if (!isLockedBySelf && map.isLocked(oldRow))
+            return map.addWaitingTransaction(oldRow);
+        if (mainIndexColumn != -1 && containsColumn(updateColumns, mainIndexColumn)) {
+            Value oldKey = oldRow.getValue(mainIndexColumn);
+            Value newKey = newRow.getValue(mainIndexColumn);
+            if (!oldKey.equals(newKey)) {
+                int ret = checkAddTombstoneWait(session, newRow);
+                if (ret != Transaction.OPERATION_COMPLETE)
+                    return ret;
+            }
+        }
+        return Transaction.OPERATION_COMPLETE;
+    }
+
+    @Override
+    public int preflightRemove(ServerSession session, Row row, Value[] oldColumns,
+            boolean isLockedBySelf) {
+        if (!isLockedBySelf) {
+            TransactionMap<Row, Row> map = getTransactionMap(session);
+            if (map.isLocked(row))
+                return map.addWaitingTransaction(row);
+        }
+        return Transaction.OPERATION_COMPLETE;
     }
 
     @Override
@@ -264,6 +326,7 @@ public class StandardPrimaryIndex extends StandardDataIndex<Row, Row> {
 
     @Override
     public Cursor find(ServerSession session, CursorParameters<SearchRow> parameters) {
+        table.checkIndexAccessGate();
         Row from = getPK(parameters.from);
         Row to = getPK(parameters.to);
         CursorParameters<Row> newParameters = parameters.copy(from, to);
@@ -273,6 +336,7 @@ public class StandardPrimaryIndex extends StandardDataIndex<Row, Row> {
 
     @Override
     public SearchRow findFirstOrLast(ServerSession session, boolean first) {
+        table.checkIndexAccessGate();
         TransactionMap<Row, Row> map = getTransactionMap(session);
         Row r = first ? map.firstKey() : map.lastKey();
         return r;

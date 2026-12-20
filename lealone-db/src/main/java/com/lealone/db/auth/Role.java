@@ -5,6 +5,9 @@
  */
 package com.lealone.db.auth;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+
 import com.lealone.db.Database;
 import com.lealone.db.DbObjectType;
 import com.lealone.db.lock.DbObjectLock;
@@ -52,20 +55,29 @@ public class Role extends RightOwner {
 
     @Override
     public void removeChildrenAndResources(ServerSession session, DbObjectLock lock) {
-        for (User user : database.getAllUsers()) {
+        // DDL view: latest committed + own transaction changes. Must see roles and
+        // grants created earlier in the same transaction (and concurrent commits
+        // visible after an RR snapshot) so DROP ROLE cleans every reference/meta row.
+        HashSet<Right> rights = new HashSet<>();
+        for (User user : database.getAllUsersForDdl(session)) {
             Right right = user.getRightForRole(this);
             if (right != null) {
-                database.removeDatabaseObject(session, right, lock);
+                rights.add(right);
             }
         }
-        for (Role r2 : database.getAllRoles()) {
+        for (Role r2 : database.getAllRolesForDdl(session)) {
             Right right = r2.getRightForRole(this);
             if (right != null) {
-                database.removeDatabaseObject(session, right, lock);
+                rights.add(right);
             }
         }
-        for (Right right : database.getAllRights()) {
-            if (right.getGrantee() == this) {
+        for (Right right : database.getAllRightsForDdl(session)) {
+            if (right.getGrantee() == this || right.getGrantedRole() == this) {
+                rights.add(right);
+            }
+        }
+        for (Right right : new ArrayList<>(rights)) {
+            if (right != null && !right.isInvalid()) {
                 database.removeDatabaseObject(session, right, lock);
             }
         }

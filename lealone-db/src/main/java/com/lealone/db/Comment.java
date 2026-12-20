@@ -14,13 +14,16 @@ import com.lealone.common.util.StringUtils;
 public class Comment extends DbObjectBase {
 
     private final DbObjectType objectType;
-    private final String objectName;
+    private String objectName;
     private String commentText;
+    // 关联的目标对象(用于并发DROP后的gone校验和按对象清理)。
+    private final DbObject targetObject;
 
     public Comment(Database database, int id, DbObject obj) {
         super(database, id, getKey(obj));
         this.objectType = obj.getType();
         this.objectName = obj.getSQL();
+        this.targetObject = obj;
     }
 
     @Override
@@ -56,6 +59,33 @@ public class Comment extends DbObjectBase {
 
     public String getCommentText() {
         return commentText;
+    }
+
+    public DbObjectType getObjectType() {
+        return objectType;
+    }
+
+    public String getObjectName() {
+        return objectName;
+    }
+
+    public DbObject getTargetObject() {
+        return targetObject;
+    }
+
+    /**
+     * Re-key this comment after its target object was renamed. The caller is
+     * responsible for moving/updating the TDO map entry and metadata row.
+     */
+    public void updateForRename(DbObject obj) {
+        this.objectName = obj.getSQL();
+        this.name = getKey(obj);
+        setModified();
+    }
+
+    public void restoreKeyAndObjectName(String oldName, String oldObjectName) {
+        this.name = oldName;
+        this.objectName = oldObjectName;
     }
 
     /**

@@ -5,11 +5,16 @@
  */
 package com.lealone.db.table;
 
+import java.math.BigInteger;
 import java.sql.Date;
 import java.sql.ResultSetMetaData;
 import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.MathUtils;
@@ -30,6 +35,7 @@ import com.lealone.db.value.ValueDate;
 import com.lealone.db.value.ValueEnum;
 import com.lealone.db.value.ValueInt;
 import com.lealone.db.value.ValueList;
+import com.lealone.db.value.ValueLong;
 import com.lealone.db.value.ValueMap;
 import com.lealone.db.value.ValueNull;
 import com.lealone.db.value.ValueSet;
@@ -74,8 +80,9 @@ public class Column {
     private int columnId;
     private boolean nullable = true;
     private IExpression defaultExpression;
-    private IExpression checkConstraint;
-    private String checkConstraintSQL;
+    private static final AtomicLong NEXT_IDENTITY = new AtomicLong();
+    private long identity = NEXT_IDENTITY.getAndIncrement();
+    private ArrayList<CheckConstraint> checkConstraints;
     private String originalSQL;
     private boolean autoIncrement;
     private long start;
@@ -83,11 +90,43 @@ public class Column {
     private boolean convertNullToDefault;
     private Sequence sequence;
     private boolean isComputed;
+    private boolean generated;
     private IExpression.Evaluator defaultExpressionEvaluator;
-    private IExpression.Evaluator checkConstraintEvaluator;
     private int selectivity;
     private String comment;
     private boolean primaryKey;
+    private String notNullConstraintName;
+
+    /**
+     * Fallback evaluator for computed expressions of columns parsed from DDL
+     * text (for example while replaying table alter history records).
+     */
+    public interface ComputedExpressionEvaluator {
+        Value evaluate(ServerSession session, Table table, IExpression expression, Row row);
+    }
+
+    private static volatile ComputedExpressionEvaluator computedExpressionEvaluator;
+
+    private static final class CheckConstraint {
+        final IExpression expression;
+        final IExpression.Evaluator evaluator;
+        boolean enforced;
+
+        CheckConstraint(IExpression expression, IExpression.Evaluator evaluator,
+                boolean enforced) {
+            this.expression = expression;
+            this.evaluator = evaluator;
+            this.enforced = enforced;
+        }
+
+        CheckConstraint copy() {
+            return new CheckConstraint(expression, evaluator, enforced);
+        }
+    }
+
+    public static void setComputedExpressionEvaluator(ComputedExpressionEvaluator evaluator) {
+        computedExpressionEvaluator = evaluator;
+    }
 
     public Column(String name, int type) {
         this(name, type, -1, -1, -1);
@@ -136,7 +175,13 @@ public class Column {
     public Column getClone() {
         Column newColumn = new Column(name, type, precision, scale, displaySize);
         newColumn.copy(this);
+        // Clones stand for the same logical column and must keep its stable identity.
+        newColumn.identity = identity;
         return newColumn;
+    }
+
+    public void setIdentity(long identity) {
+        this.identity = identity;
     }
 
     /**
@@ -158,8 +203,16 @@ public class Column {
         }
     }
 
-    boolean isComputed() {
+    public boolean isComputed() {
         return isComputed;
+    }
+
+    public boolean isGenerated() {
+        return isComputed && generated;
+    }
+
+    public void setGenerated(boolean generated) {
+        this.generated = generated;
     }
 
     /**
@@ -170,7 +223,32 @@ public class Column {
      * @return the value
      */
     synchronized Value computeValue(ServerSession session, Row row) {
-        return defaultExpressionEvaluator.getExpressionValue(session, defaultExpression, row);
+        if (defaultExpressionEvaluator != null) {
+            return defaultExpressionEvaluator.getExpressionValue(session, defaultExpression, row);
+        }
+        return computeValueWithFallback(session, table, row);
+    }
+
+    synchronized Value computeValue(ServerSession session, Table table, Row row) {
+        if (defaultExpressionEvaluator != null) {
+            return defaultExpressionEvaluator.getExpressionValue(session, defaultExpression, row);
+        }
+        return computeValueWithFallback(session, table, row);
+    }
+
+    /**
+     * Evaluate a computed column for DDL validation without altering table rows.
+     */
+    public Value computeValueForAlter(ServerSession session, Table table, Row row) {
+        return computeValue(session, table, row);
+    }
+
+    private Value computeValueWithFallback(ServerSession session, Table table, Row row) {
+        ComputedExpressionEvaluator evaluator = computedExpressionEvaluator;
+        if (evaluator != null && defaultExpression != null) {
+            return evaluator.evaluate(session, table, defaultExpression, row);
+        }
+        throw DbException.getInternalError("No evaluator for computed column " + name);
     }
 
     /**
@@ -181,7 +259,29 @@ public class Column {
      */
     public void setComputedExpression(IExpression expression) {
         this.isComputed = true;
+        this.generated = false;
         this.defaultExpression = expression;
+    }
+
+    /**
+     * Set a PostgreSQL style generated column expression.
+     *
+     * @param expression the generation expression
+     */
+    public void setGeneratedExpression(IExpression expression) {
+        this.isComputed = true;
+        this.generated = true;
+        this.defaultExpression = expression;
+    }
+
+    /**
+     * Remove the computed/generated expression from this column.
+     */
+    public void removeComputedExpression() {
+        this.isComputed = false;
+        this.generated = false;
+        this.defaultExpression = null;
+        this.defaultExpressionEvaluator = null;
     }
 
     /**
@@ -193,6 +293,10 @@ public class Column {
     public void setTable(Table table, int columnId) {
         this.table = table;
         this.columnId = columnId;
+    }
+
+    public long getIdentity() {
+        return identity;
     }
 
     public Table getTable() {
@@ -251,6 +355,17 @@ public class Column {
 
     public void setNullable(boolean b) {
         nullable = b;
+        if (b) {
+            notNullConstraintName = null;
+        }
+    }
+
+    public String getNotNullConstraintName() {
+        return notNullConstraintName;
+    }
+
+    public void setNotNullConstraintName(String notNullConstraintName) {
+        this.notNullConstraintName = notNullConstraintName;
     }
 
     /**
@@ -300,17 +415,7 @@ public class Column {
                 }
             }
         }
-        if (checkConstraint != null) {
-            Value v;
-            synchronized (this) {
-                // 这里要同步，多个事务会把checkConstraintEvaluator的值修改
-                v = checkConstraintEvaluator.getExpressionValue(session, checkConstraint, value);
-            }
-            // Both TRUE and NULL are ok
-            if (v.isFalse()) {
-                throw DbException.get(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1, checkConstraint.getSQL());
-            }
-        }
+        checkValue(session, value);
         value = value.convertScale(mode.convertOnlyToSmallerScale, scale);
         if (precision > 0) {
             if (!value.checkPrecision(precision)) {
@@ -326,33 +431,591 @@ public class Column {
         return value;
     }
 
+    private void checkValue(ServerSession session, Value value) {
+        if (checkConstraints == null || checkConstraints.isEmpty()) {
+            return;
+        }
+        for (CheckConstraint cc : checkConstraints) {
+            if (!cc.enforced) {
+                continue;
+            }
+            Value v;
+            synchronized (this) {
+                // 这里要同步，多个事务会把 evaluator 的值修改
+                v = cc.evaluator.getExpressionValue(session, cc.expression, value);
+            }
+            // Both TRUE and NULL are ok
+            if (v.isFalse()) {
+                throw DbException.get(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1,
+                        cc.expression.getSQL());
+            }
+        }
+    }
+
+    /**
+     * Validate an existing-row value for ALTER TABLE ADD COLUMN without any
+     * side effects (in particular without advancing sequences or consuming
+     * default expressions). Returns null if the value depends on a
+     * non-constant, non-sequence default expression that cannot be evaluated
+     * safely during validation.
+     */
+    /**
+     * Shared side-effect-free sequence simulation for validating an ADD COLUMN
+     * statement. Multiple columns and rows that share a sequence must see the
+     * same value progression that materialization will later produce.
+     */
+    public static final class AlterValidationContext {
+        private final ServerSession session;
+        private final HashMap<Sequence, Long> lastValues = new HashMap<>();
+        // Validation may traverse a child table and a referenced parent table
+        // with different layout versions/column counts. Keep the target column
+        // count per table instead of sharing one value across the whole context.
+        private final HashMap<Table, Integer> targetColumnCounts = new HashMap<>();
+        private boolean deferred;
+        private int targetColumnCount = -1;
+
+        public AlterValidationContext(ServerSession session) {
+            this.session = session;
+        }
+
+        public void setTargetColumnCount(int targetColumnCount) {
+            this.targetColumnCount = targetColumnCount;
+        }
+
+        public int getTargetColumnCount() {
+            return targetColumnCount;
+        }
+
+        public void setTargetColumnCount(Table table, int targetColumnCount) {
+            if (table != null) {
+                targetColumnCounts.put(table, targetColumnCount);
+            } else {
+                this.targetColumnCount = targetColumnCount;
+            }
+        }
+
+        public int getTargetColumnCount(Table table) {
+            if (table != null) {
+                Integer count = targetColumnCounts.get(table);
+                if (count != null) {
+                    return count.intValue();
+                }
+            }
+            return targetColumnCount;
+        }
+
+        public void deferValidation() {
+            deferred = true;
+        }
+
+        public boolean isDeferred() {
+            return deferred;
+        }
+
+        Value nextSequenceValue(Sequence seq) {
+            Long last = lastValues.get(seq);
+            long current = last != null ? last.longValue() : seq.getCurrentValue(session);
+            long increment = seq.getIncrement();
+            BigInteger candidate = BigInteger.valueOf(current)
+                    .add(BigInteger.valueOf(increment));
+            BigInteger min = BigInteger.valueOf(seq.getMinValue());
+            BigInteger max = BigInteger.valueOf(seq.getMaxValue());
+            boolean outOfLong = candidate.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0
+                    || candidate.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0;
+            boolean outOfRange = candidate.compareTo(max) > 0 || candidate.compareTo(min) < 0;
+            long next;
+            if (outOfLong || outOfRange) {
+                if (!seq.getCycle()) {
+                    throw DbException.get(ErrorCode.SEQUENCE_EXHAUSTED, seq.getName());
+                }
+                next = increment > 0 ? seq.getMinValue() : seq.getMaxValue();
+            } else {
+                next = candidate.longValue();
+            }
+            lastValues.put(seq, next);
+            return ValueLong.get(next);
+        }
+    }
+
+    /**
+     * Whether this column's value for existing rows can be computed during the
+     * side-effect-free pre-validation pass. Computed columns and general
+     * non-constant defaults are validated after materialization instead.
+     */
+    public boolean canValidateForAlter(ServerSession session) {
+        if (isComputed) {
+            return false;
+        }
+        IExpression expr = defaultExpression;
+        if (expr != null && !expr.isConstant()
+                && findSimpleDefaultSequence(session, expr) == null) {
+            return false;
+        }
+        return areCheckConstraintsSideEffectFree();
+    }
+
+    private boolean areCheckConstraintsSideEffectFree() {
+        if (checkConstraints == null || checkConstraints.isEmpty()) {
+            return true;
+        }
+        for (CheckConstraint cc : checkConstraints) {
+            if (cc.enforced && !isExpressionSideEffectFree(cc.expression)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Conservative side-effect-free/determinism check used by DDL validation.
+     * Expressions that reference sequences, Java functions/built-ins or call
+     * arbitrary SQL functions are deferred to post-materialization validation
+     * so pre-validation never consumes sequences or runs non-deterministic
+     * user code.
+     */
+    public static boolean isExpressionSideEffectFree(IExpression expr) {
+        if (expr == null) {
+            return true;
+        }
+        try {
+            HashSet<Object> dependencies = new HashSet<>();
+            expr.getDependencies(dependencies);
+            for (Object dep : dependencies) {
+                if (dep instanceof Sequence
+                        || dep instanceof com.lealone.db.schema.FunctionAlias) {
+                    return false;
+                }
+            }
+        } catch (RuntimeException e) {
+            return false;
+        }
+        String sql = expr.getSQL();
+        if (sql == null) {
+            return false;
+        }
+        return isSqlSideEffectFree(sql);
+    }
+
+    private static boolean isSqlSideEffectFree(String sql) {
+        int len = sql.length();
+        for (int i = 0; i < len; i++) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                i++;
+                while (i < len) {
+                    char q = sql.charAt(i);
+                    if (q == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+            } else if (c == '"') {
+                int start = i;
+                i++;
+                while (i < len) {
+                    if (sql.charAt(i) == '"') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '"') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+                int j = i + 1;
+                while (j < len && Character.isWhitespace(sql.charAt(j))) {
+                    j++;
+                }
+                if (j < len && sql.charAt(j) == '(' && start >= 0) {
+                    // Quoted identifiers can also name functions.
+                    return false;
+                }
+            } else if (Character.isLetter(c) || c == '_' || c == '$') {
+                int start = i;
+                i++;
+                while (i < len) {
+                    char n = sql.charAt(i);
+                    if (Character.isLetterOrDigit(n) || n == '_' || n == '$') {
+                        i++;
+                    } else {
+                        break;
+                    }
+                }
+                String word = sql.substring(start, i).toUpperCase();
+                int j = i;
+                while (j < len && Character.isWhitespace(sql.charAt(j))) {
+                    j++;
+                }
+                if (isSideEffectingKeyword(word)) {
+                    return false;
+                }
+                boolean controlKeyword = "AND".equals(word) || "OR".equals(word)
+                        || "NOT".equals(word) || "IN".equals(word) || "IS".equals(word)
+                        || "NULL".equals(word) || "TRUE".equals(word)
+                        || "FALSE".equals(word) || "CASE".equals(word)
+                        || "WHEN".equals(word) || "THEN".equals(word)
+                        || "ELSE".equals(word) || "END".equals(word)
+                        || "BETWEEN".equals(word) || "LIKE".equals(word)
+                        || "EXISTS".equals(word) || "AS".equals(word);
+                if (j < len && sql.charAt(j) == '(' && !controlKeyword) {
+                    // Any SQL function call may be non-deterministic or have
+                    // side effects; defer it instead of pre-evaluating it.
+                    return false;
+                }
+                i--;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSideEffectingKeyword(String word) {
+        return "NEXTVAL".equals(word) || "CURRVAL".equals(word)
+                || "NEXT".equals(word) || "CURRENT".equals(word)
+                || "SELECT".equals(word) || "RANDOM".equals(word)
+                || "RAND".equals(word) || "SECURE_RAND".equals(word)
+                || "RANDOM_NORMAL".equals(word) || "RANDOM_UUID".equals(word)
+                || "SYS_GUID".equals(word) || "UUIDV4".equals(word)
+                || "UUIDV7".equals(word) || "USER".equals(word)
+                || "CURRENT_USER".equals(word) || "SESSION_ID".equals(word)
+                || "TRANSACTION_ID".equals(word) || "TRANSACTION_ISOLATION_LEVEL".equals(word)
+                || "IDENTITY".equals(word) || "LASTVAL".equals(word)
+                || "LAST_INSERT_ID".equals(word) || "SCOPE_IDENTITY".equals(word)
+                || "MEMORY_FREE".equals(word) || "MEMORY_USED".equals(word)
+                || "DISK_SPACE_USED".equals(word) || "ARRAY_SAMPLE".equals(word)
+                || "ARRAY_SHUFFLE".equals(word) || "CANCEL_SESSION".equals(word)
+                || "SET".equals(word) || "CSVREAD".equals(word)
+                || "CSVWRITE".equals(word) || "FILE_READ".equals(word)
+                || "READONLY".equals(word) || "AUTOCOMMIT".equals(word)
+                || "SCHEMA".equals(word) || "DATABASE".equals(word)
+                || "CURRENT_DATE".equals(word) || "CURRENT_TIME".equals(word)
+                || "CURRENT_TIMESTAMP".equals(word) || "LOCALTIME".equals(word)
+                || "LOCALTIMESTAMP".equals(word) || "NOW".equals(word)
+                || "SYSDATE".equals(word) || "SYSTIMESTAMP".equals(word)
+                || "CURRENT_SCHEMA".equals(word) || "CURRENT_CATALOG".equals(word)
+                || "CURRENT_PATH".equals(word) || "CURRENT_ROLE".equals(word);
+    }
+
+    public Value validateForAlter(ServerSession session, Value value, long sequencePosition) {
+        return validateForAlter(session, value, new AlterValidationContext(session));
+    }
+
+    public Value validateForAlter(ServerSession session, Value value,
+            AlterValidationContext context) {
+        if (context == null) {
+            context = new AlterValidationContext(session);
+        }
+        if (!areCheckConstraintsSideEffectFree()) {
+            context.deferValidation();
+            return null;
+        }
+        final IExpression localDefaultExpression = defaultExpression;
+        if (value == null) {
+            if (localDefaultExpression == null) {
+                value = ValueNull.INSTANCE;
+            } else {
+                Value v = evaluateDefaultForAlter(session, localDefaultExpression, context);
+                if (v == null) {
+                    context.deferValidation();
+                    return null;
+                }
+                value = v.convertTo(type);
+            }
+        } else {
+            value = value.convertTo(type);
+        }
+        Mode mode = session.getDatabase().getMode();
+        if (value == ValueNull.INSTANCE) {
+            if (convertNullToDefault && localDefaultExpression != null) {
+                Value v = evaluateDefaultForAlter(session, localDefaultExpression, context);
+                if (v == null) {
+                    context.deferValidation();
+                    return null;
+                }
+                value = v.convertTo(type);
+            }
+            if (value == ValueNull.INSTANCE && !nullable) {
+                if (mode.convertInsertNullToZero) {
+                    DataType dt = DataType.getDataType(type);
+                    if (dt.decimal) {
+                        value = ValueInt.get(0).convertTo(type);
+                    } else if (dt.type == Value.TIMESTAMP) {
+                        value = ValueTimestamp.get(new Timestamp(session.getTransactionStart()));
+                    } else if (dt.type == Value.TIME) {
+                        value = ValueTime.fromNanos(0);
+                    } else if (dt.type == Value.DATE) {
+                        value = ValueDate.get(new Date(session.getTransactionStart()));
+                    } else {
+                        value = ValueString.get("").convertTo(type);
+                    }
+                } else {
+                    throw DbException.get(ErrorCode.COLUMN_CONTAINS_NULL_VALUES_1, getSQL());
+                }
+            }
+        }
+        checkValue(session, value);
+        value = value.convertScale(mode.convertOnlyToSmallerScale, scale);
+        if (precision > 0 && !value.checkPrecision(precision)) {
+            String s = value.getTraceSQL();
+            if (s.length() > 127) {
+                s = s.substring(0, 128) + "...";
+            }
+            throw DbException.get(ErrorCode.VALUE_TOO_LONG_2, getCreateSQL(),
+                    s + " (" + value.getPrecision() + ")");
+        }
+        return value;
+    }
+
+    private Value evaluateDefaultForAlter(ServerSession session, IExpression expr,
+            AlterValidationContext context) {
+        if (expr.isConstant()) {
+            return expr.getValue(session);
+        }
+        Sequence seq = findSimpleDefaultSequence(session, expr);
+        if (seq != null) {
+            return context.nextSequenceValue(seq);
+        }
+        // Non-constant defaults may have side effects (random, functions, ...).
+        // Callers must use post-materialization validation for them.
+        return null;
+    }
+
+    private static String stripOuterParens(String sql) {
+        String s = sql.trim();
+        while (s.length() >= 2 && s.charAt(0) == '(') {
+            int close = findMatchingParen(s, 0);
+            if (close != s.length() - 1) {
+                break;
+            }
+            s = s.substring(1, close).trim();
+        }
+        return s;
+    }
+
+    private static boolean startsWithIgnoreCase(String s, String prefix) {
+        return s.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    /**
+     * Recognize only a direct sequence next-value expression. Complex
+     * expressions containing a sequence are materialized and validated with
+     * their real values instead of applying a shortcut forecast.
+     */
+    private Sequence findSimpleDefaultSequence(ServerSession session, IExpression expr) {
+        String sql = expr.getSQL();
+        if (sql == null) {
+            return null;
+        }
+        String s = stripOuterParens(sql);
+        if (startsWithIgnoreCase(s, "NEXT VALUE FOR")) {
+            String raw = s.substring("NEXT VALUE FOR".length()).trim();
+            if (raw.isEmpty() || !isSimpleSequenceName(raw)) {
+                return null;
+            }
+            return lookupSequence(session, raw);
+        }
+        if (startsWithIgnoreCase(s, "NEXTVAL")) {
+            int pos = "NEXTVAL".length();
+            while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) {
+                pos++;
+            }
+            if (pos >= s.length() || s.charAt(pos) != '(') {
+                return null;
+            }
+            int close = findMatchingParen(s, pos);
+            if (close != s.length() - 1) {
+                return null;
+            }
+            String args = s.substring(pos + 1, close);
+            String raw = extractNextvalName(args);
+            if (raw == null || !isSimpleSequenceName(raw)) {
+                return null;
+            }
+            return lookupSequence(session, raw);
+        }
+        return null;
+    }
+
+    private static boolean isSimpleSequenceName(String raw) {
+        // Qualified identifier only; reject trailing operators/expressions.
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == ' ' && (i == 0 || raw.charAt(i - 1) != '.')) {
+                // spaces may only occur around a dot or inside quotes
+                return false;
+            }
+            if ("+-*/%()".indexOf(c) >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int findMatchingParen(String sql, int open) {
+        int depth = 0;
+        boolean single = false;
+        boolean dbl = false;
+        for (int i = open; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (single) {
+                if (c == '\'' && i + 1 < sql.length() && sql.charAt(i + 1) == '\'') {
+                    i++;
+                } else if (c == '\'') {
+                    single = false;
+                }
+            } else if (dbl) {
+                if (c == '"') {
+                    dbl = false;
+                }
+            } else if (c == '\'') {
+                single = true;
+            } else if (c == '"') {
+                dbl = true;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static String extractNextvalName(String args) {
+        ArrayList<String> parts = new ArrayList<>();
+        StringBuilder buff = new StringBuilder();
+        boolean single = false;
+        boolean dbl = false;
+        for (int i = 0; i < args.length(); i++) {
+            char c = args.charAt(i);
+            if (single) {
+                if (c == '\'' && i + 1 < args.length() && args.charAt(i + 1) == '\'') {
+                    buff.append(c);
+                    i++;
+                } else if (c == '\'') {
+                    single = false;
+                } else {
+                    buff.append(c);
+                }
+            } else if (dbl) {
+                if (c == '"') {
+                    dbl = false;
+                } else {
+                    buff.append(c);
+                }
+            } else if (c == '\'') {
+                single = true;
+            } else if (c == '"') {
+                dbl = true;
+            } else if (c == ',') {
+                parts.add(buff.toString().trim());
+                buff.setLength(0);
+            } else {
+                buff.append(c);
+            }
+        }
+        parts.add(buff.toString().trim());
+        if (parts.size() == 1) {
+            return parts.get(0).isEmpty() ? null : parts.get(0);
+        }
+        if (parts.size() == 2) {
+            String schema = parts.get(0);
+            String seq = parts.get(1);
+            if (schema.isEmpty() || seq.isEmpty()) {
+                return null;
+            }
+            return schema + "." + seq;
+        }
+        return null;
+    }
+
+    private Sequence lookupSequence(ServerSession session, String rawName) {
+        String name = rawName.trim();
+        while (name.startsWith("(") && name.endsWith(")")) {
+            name = name.substring(1, name.length() - 1).trim();
+        }
+        if (name.isEmpty()) {
+            return null;
+        }
+        String schemaName = null;
+        String seqName = name;
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            schemaName = unquoteIdentifier(name.substring(0, dot).trim());
+            seqName = unquoteIdentifier(name.substring(dot + 1).trim());
+        } else {
+            seqName = unquoteIdentifier(name);
+        }
+        Schema schema = schemaName != null ? session.getDatabase().findSchema(session, schemaName)
+                : (table != null ? table.getSchema()
+                        : session.getDatabase().findSchema(session,
+                                session.getCurrentSchemaName()));
+        if (schema == null) {
+            return null;
+        }
+        Sequence seq = schema.findSequence(session, seqName);
+        if (seq == null) {
+            seq = schema.findSequence(session, seqName.toUpperCase());
+        }
+        return seq;
+    }
+
+    private static String unquoteIdentifier(String s) {
+        if (s.length() >= 2) {
+            char first = s.charAt(0);
+            char last = s.charAt(s.length() - 1);
+            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                return s.substring(1, s.length() - 1);
+            }
+        }
+        return s;
+    }
+
     private void updateSequenceIfRequired(ServerSession session, Value value) {
         if (sequence != null) {
-            if (sequence.isInvalid()) {
+            Sequence seq = sequence;
+            if (seq.isInvalid()) {
                 // 同 SequenceValue.getValue: 序列已经不在 schema 里时要报"序列不存在",
                 // 不能把 null 赋回去再用它调用 tryLock —— 那会变成裸空指针。
-                Sequence newSequence = sequence.getNewSequence(session);
+                Sequence newSequence = seq.getNewSequence(session);
                 if (newSequence == null)
-                    throw DbException.get(ErrorCode.SEQUENCE_NOT_FOUND_1, sequence.getName());
+                    throw DbException.get(ErrorCode.SEQUENCE_NOT_FOUND_1, seq.getName());
                 sequence = newSequence;
+                seq = newSequence;
+            } else {
+                // 当前事务里可能已经ALTER SEQUENCE(旧引用尚未提交替换)，
+                // 显式解析到本次事务看到的live sequence，避免用旧对象的increment/cache。
+                Sequence live = seq.resolveLiveSequence(session);
+                if (live != seq) {
+                    seq = live;
+                }
             }
             // 更新sequence前需要加锁，否则sequence的当前值有可能不是递增的
-            sequence.tryLock(session);
-            long current = sequence.getCurrentValue(session);
-            long inc = sequence.getIncrement();
-            long now = value.getLong();
-            boolean update = false;
-            if (inc > 0 && now > current) {
-                update = true;
-            } else if (inc < 0 && now < current) {
-                update = true;
+            seq.tryLock(session);
+            try {
+                long current = seq.getCurrentValue(session);
+                long inc = seq.getIncrement();
+                long now = value.getLong();
+                boolean update = false;
+                if (inc > 0 && now > current) {
+                    update = true;
+                } else if (inc < 0 && now < current) {
+                    update = true;
+                }
+                if (update) {
+                    seq.modify(session, now + inc, null, null, null, true, true);
+                    session.setLastIdentity(now);
+                    seq.flush(session, 0, true);
+                }
+            } finally {
+                // getCurrentValue/modify/flush抛异常时也必须释放非事务序列本次新增的锁
+                seq.unlockIfNotTransactional(session);
             }
-            if (update) {
-                sequence.modify(session, now + inc, null, null, null, true, true);
-                session.setLastIdentity(now);
-                sequence.flush(session, 0, true);
-            }
-            sequence.unlockIfNotTransactional(session);
         }
     }
 
@@ -447,14 +1110,24 @@ public class Column {
             String sql = defaultExpression.getSQL();
             if (sql != null) {
                 if (isComputed) {
-                    buff.append(" AS ").append(sql);
-                } else if (defaultExpression != null) {
+                    if (generated) {
+                        buff.append(" GENERATED ALWAYS AS ").append(StringUtils.enclose(sql))
+                                .append(" STORED");
+                    } else {
+                        buff.append(" AS ").append(sql);
+                    }
+                } else {
                     buff.append(" DEFAULT ").append(sql);
                 }
             }
         }
         if (!nullable) {
-            buff.append(" NOT NULL");
+            if (notNullConstraintName != null) {
+                buff.append(" CONSTRAINT ").append(quoteIdentifier(notNullConstraintName))
+                        .append(" NOT NULL");
+            } else {
+                buff.append(" NOT NULL");
+            }
         }
         if (convertNullToDefault) {
             buff.append(" NULL_TO_DEFAULT");
@@ -468,8 +1141,13 @@ public class Column {
         if (comment != null) {
             buff.append(" COMMENT ").append(StringUtils.quoteStringSQL(comment));
         }
-        if (checkConstraint != null) {
-            buff.append(" CHECK ").append(checkConstraintSQL);
+        if (checkConstraints != null) {
+            for (CheckConstraint cc : checkConstraints) {
+                buff.append(" CHECK ").append(cc.expression.getSQL());
+                if (!cc.enforced) {
+                    buff.append(" NOT ENFORCED");
+                }
+            }
         }
         return buff.toString();
     }
@@ -562,6 +1240,11 @@ public class Column {
      */
     public void addCheckConstraint(ServerSession session, IExpression expr,
             IExpression.Evaluator evaluator) {
+        addCheckConstraint(session, expr, evaluator, true);
+    }
+
+    public void addCheckConstraint(ServerSession session, IExpression expr,
+            IExpression.Evaluator evaluator, boolean enforced) {
         if (expr == null) {
             return;
         }
@@ -573,50 +1256,128 @@ public class Column {
             expr = evaluator.optimizeExpression(session, expr);
             name = oldName;
         }
-        // check if the column is mapped
-        synchronized (this) {
-            evaluator.getExpressionValue(session, expr, ValueNull.INSTANCE);
+        // Check that the expression is mapped/evaluatable, but never evaluate
+        // expressions that may have side effects (for example NEXTVAL or
+        // RANDOM) merely while parsing DDL.
+        if (isExpressionSideEffectFree(expr)) {
+            synchronized (this) {
+                evaluator.getExpressionValue(session, expr, ValueNull.INSTANCE);
+            }
         }
-        if (checkConstraint == null) {
-            checkConstraint = expr;
-            checkConstraintEvaluator = evaluator;
-        } else {
-            checkConstraint = session.getDatabase().getSQLEngine().createConditionAndOr(true,
-                    checkConstraint, expr);
+        if (checkConstraints == null) {
+            checkConstraints = new ArrayList<>();
         }
-        checkConstraintSQL = getCheckConstraintSQL(session, name);
+        checkConstraints.add(new CheckConstraint(expr, evaluator, enforced));
+    }
 
+    public boolean isCheckEnforced() {
+        if (checkConstraints == null || checkConstraints.isEmpty()) {
+            return true;
+        }
+        for (CheckConstraint cc : checkConstraints) {
+            if (cc.enforced) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void setCheckEnforced(boolean enforced) {
+        if (checkConstraints != null) {
+            for (CheckConstraint cc : checkConstraints) {
+                cc.enforced = enforced;
+            }
+        }
     }
 
     /**
      * Remove the check constraint if there is one.
      */
     public void removeCheckConstraint() {
-        checkConstraint = null;
-        checkConstraintSQL = null;
+        checkConstraints = null;
     }
 
     /**
-     * Get the check constraint expression for this column if set.
+     * Get the combined check constraint expression for this column if set.
      *
      * @param session the session
      * @param asColumnName the column name to use
      * @return the constraint expression
      */
     public IExpression getCheckConstraint(ServerSession session, String asColumnName) {
-        if (checkConstraint == null) {
+        if (checkConstraints == null || checkConstraints.isEmpty()) {
             return null;
         }
+        IExpression combined = null;
+        for (int i = 0; i < checkConstraints.size(); i++) {
+            IExpression expr = getCheckConstraint(session, i, asColumnName);
+            if (combined == null) {
+                combined = expr;
+            } else {
+                combined = session.getDatabase().getSQLEngine().createConditionAndOr(true,
+                        combined, expr);
+            }
+        }
+        return combined;
+    }
+
+    public IExpression getCheckConstraint(ServerSession session, int index,
+            String asColumnName) {
+        if (checkConstraints == null || index < 0 || index >= checkConstraints.size()) {
+            return null;
+        }
+        CheckConstraint cc = checkConstraints.get(index);
         com.lealone.sql.SQLParser parser = session.createParser();
         String sql;
         synchronized (this) {
             String oldName = name;
             name = asColumnName;
-            sql = checkConstraint.getSQL();
+            sql = cc.expression.getSQL();
             name = oldName;
         }
-        IExpression expr = parser.parseExpression(sql);
-        return expr;
+        return parser.parseExpression(sql);
+    }
+
+    public int getCheckConstraintCount() {
+        return checkConstraints == null ? 0 : checkConstraints.size();
+    }
+
+    public boolean isCheckConstraintEnforced(int index) {
+        return checkConstraints != null && index >= 0 && index < checkConstraints.size()
+                && checkConstraints.get(index).enforced;
+    }
+
+    public void copyCheckConstraints(ServerSession session, Column source, String asColumnName,
+            IExpression.Evaluator evaluator) {
+        if (source.checkConstraints == null) {
+            return;
+        }
+        for (int i = 0; i < source.checkConstraints.size(); i++) {
+            boolean enforced = source.isCheckConstraintEnforced(i);
+            IExpression expr = source.getCheckConstraint(session, i, asColumnName);
+            addCheckConstraint(session, expr, evaluator, enforced);
+        }
+    }
+
+    public void renameCheckConstraints(ServerSession session, String newName,
+            IExpression.Evaluator evaluator) {
+        if (checkConstraints == null || checkConstraints.isEmpty()) {
+            return;
+        }
+        ArrayList<CheckConstraint> old = checkConstraints;
+        checkConstraints = new ArrayList<>(old.size());
+        for (CheckConstraint cc : old) {
+            com.lealone.sql.SQLParser parser = session.createParser();
+            String sql;
+            synchronized (this) {
+                String oldName = name;
+                name = newName;
+                sql = cc.expression.getSQL();
+                name = oldName;
+            }
+            IExpression expr = parser.parseExpression(sql);
+            addCheckConstraint(session, expr, evaluator, cc.enforced);
+        }
     }
 
     String getDefaultSQL() {
@@ -658,12 +1419,19 @@ public class Column {
     void getDependencies(Set<DbObject> dependencies) {
         if (sequence != null) {
             dependencies.add(sequence);
+            // ALTER SEQUENCE提交后旧引用是live sequence的alias，依赖检查也要覆盖live对象
+            Sequence live = sequence.getLiveAlias();
+            if (live != sequence) {
+                dependencies.add(live);
+            }
         }
         if (defaultExpression != null) {
             defaultExpression.getDependencies(dependencies);
         }
-        if (checkConstraint != null) {
-            checkConstraint.getDependencies(dependencies);
+        if (checkConstraints != null) {
+            for (CheckConstraint cc : checkConstraints) {
+                cc.expression.getDependencies(dependencies);
+            }
         }
     }
 
@@ -705,7 +1473,8 @@ public class Column {
         if (autoIncrement || newColumn.autoIncrement) {
             return false;
         }
-        if (checkConstraint != null || newColumn.checkConstraint != null) {
+        if ((checkConstraints != null && !checkConstraints.isEmpty())
+                || (newColumn.checkConstraints != null && !newColumn.checkConstraints.isEmpty())) {
             return false;
         }
         if (convertNullToDefault || newColumn.convertNullToDefault) {
@@ -726,8 +1495,16 @@ public class Column {
      * @param source the source column
      */
     public void copy(Column source) {
-        checkConstraint = source.checkConstraint;
-        checkConstraintSQL = source.checkConstraintSQL;
+        // Keep the destination's stable identity; callers that need the source
+        // identity assign it explicitly (for example getClone).
+        if (source.checkConstraints == null) {
+            checkConstraints = null;
+        } else {
+            checkConstraints = new ArrayList<>(source.checkConstraints.size());
+            for (CheckConstraint cc : source.checkConstraints) {
+                checkConstraints.add(cc.copy());
+            }
+        }
         displaySize = source.displaySize;
         name = source.name;
         precision = source.precision;
@@ -743,8 +1520,26 @@ public class Column {
         sequence = source.sequence;
         comment = source.comment;
         isComputed = source.isComputed;
+        generated = source.generated;
         selectivity = source.selectivity;
         primaryKey = source.primaryKey;
+        notNullConstraintName = source.notNullConstraintName;
+    }
+
+    /**
+     * Restore column state from a rollback snapshot while keeping the current
+     * logical identity (name/table/position) of this live column.
+     */
+    public void restoreFromSnapshot(Column source) {
+        long currentIdentity = identity;
+        String currentName = name;
+        Table currentTable = table;
+        int currentColumnId = columnId;
+        copy(source);
+        identity = currentIdentity;
+        name = currentName;
+        table = currentTable;
+        columnId = currentColumnId;
     }
 
     public boolean isCollectionType() {

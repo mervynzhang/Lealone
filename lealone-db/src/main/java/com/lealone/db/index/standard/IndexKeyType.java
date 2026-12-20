@@ -6,6 +6,7 @@
 package com.lealone.db.index.standard;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 import com.lealone.common.util.DataUtils;
 import com.lealone.db.DataBuffer;
@@ -17,9 +18,56 @@ import com.lealone.db.value.CompareMode;
 import com.lealone.db.value.Value;
 import com.lealone.db.value.ValueArray;
 import com.lealone.db.value.ValueLong;
+import com.lealone.db.value.ValueNull;
 import com.lealone.storage.FormatVersion;
 
 public abstract class IndexKeyType extends StandardDataType {
+
+    // 墓碑保留列值再序列化时附加的标记值，用于重启后仍保持BTree的排序全序
+    private static final String DELETED_MARKER = "\u0000LealoneDeletedIndexKey";
+
+    private static boolean isBuildMarkerToken(Value v) {
+        return v instanceof com.lealone.db.value.ValueString
+                && IndexKey.BUILD_MARKER_VALUE
+                        .equals(((com.lealone.db.value.ValueString) v).getString());
+    }
+
+    private static boolean isDeletedMarker(Value v) {
+        return v != null && v != com.lealone.db.value.ValueNull.INSTANCE
+                && v.getType() == Value.STRING && DELETED_MARKER.equals(v.getString());
+    }
+
+    private static boolean hasNullColumn(Value[] columns) {
+        if (columns == null || columns.length == 0)
+            return true;
+        for (Value v : columns) {
+            if (v == null)
+                return true;
+        }
+        return false;
+    }
+
+    private static int compareMissing(IndexKey aKey, IndexKey bKey, boolean aMissing,
+            boolean bMissing) {
+        if (aMissing && bMissing) {
+            return Long.compare(aKey.getKey(), bKey.getKey());
+        }
+        return aMissing ? -1 : 1;
+    }
+
+    private static boolean isBuildMarker(IndexKey key) {
+        return IndexKey.isBuildMarker(key);
+    }
+
+    private static boolean hasSqlNull(Value[] columns) {
+        if (columns == null)
+            return false;
+        for (Value v : columns) {
+            if (v == ValueNull.INSTANCE)
+                return true;
+        }
+        return false;
+    }
 
     public static IndexKeyType create(CompareMode compareMode, int[] sortTypes,
             StandardSecondaryIndex index) {
@@ -38,24 +86,43 @@ public abstract class IndexKeyType extends StandardDataType {
      */
     protected final boolean isUnique;
 
+    /**
+     * For unique indexes, whether NULL values compare equal (NULLS NOT DISTINCT).
+     */
+    protected final boolean nullsNotDistinct;
+
     public IndexKeyType(CompareMode compareMode, int[] sortTypes, StandardSecondaryIndex index) {
         super(compareMode, sortTypes);
         this.index = index;
         this.isUnique = index.getIndexType().isUnique();
+        this.nullsNotDistinct = index.getIndexType().isNullsNotDistinct();
     }
 
     @Override
     public Object read(ByteBuffer buff, int formatVersion) {
         long key;
         Value[] columns;
+        boolean deleted = false;
+        boolean buildMarker = false;
         Value v = DataBuffer.readValue(buff);
         if (v instanceof ValueArray)
             columns = ((ValueArray) v).getList();
         else
             columns = new Value[] { v };
+        boolean oldFormat = FormatVersion.isOldFormatVersion(formatVersion);
+        if (!oldFormat && columns.length > 0 && columns.length == sortTypes.length + 1) {
+            Value last = columns[columns.length - 1];
+            if (isBuildMarkerToken(last)) {
+                buildMarker = true;
+                columns = Arrays.copyOf(columns, columns.length - 1);
+            } else if (isDeletedMarker(last)) {
+                deleted = true;
+                columns = Arrays.copyOf(columns, columns.length - 1);
+            }
+        }
         if (columns.length == 0)
             columns = null;
-        if (FormatVersion.isOldFormatVersion(formatVersion)) {
+        if (oldFormat) {
             if (columns != null) {
                 key = columns[columns.length - 1].getLong();
                 Value[] newColumns = new Value[columns.length - 1];
@@ -68,22 +135,56 @@ public abstract class IndexKeyType extends StandardDataType {
             key = DataUtils.readVarLong(buff);
         }
         if (columns == null || columns.length == 0) {
-            // 墓碑不保存列值，按索引的列数创建对应的key，并标记为已删除
+            // 旧的墓碑格式没有列值，按索引的列数创建对应的key，并标记为已删除
             IndexKey iKey = sortTypes.length == 1 //
                     ? new SingleIndexKey(key, null)
                     : new CompoundIndexKey(key, null);
             iKey.setDeleted(true);
             return iKey;
         }
-        return IndexKey.create(key, columns);
+        IndexKey iKey = IndexKey.create(key, columns);
+        if (buildMarker) {
+            iKey.setBuildMarker(true);
+        } else if (deleted || hasNullColumn(columns)) {
+            iKey.setDeleted(true);
+        }
+        return iKey;
     }
 
     @Override
     public void write(DataBuffer buff, Object obj, int formatVersion) {
         IndexKey iKey = (IndexKey) obj;
+        boolean oldFormat = FormatVersion.isOldFormatVersion(formatVersion);
+        if (iKey.isBuildMarker() && !oldFormat) {
+            Value[] cols = iKey.getColumns();
+            if (cols == null) {
+                cols = new Value[0];
+            }
+            Value[] encoded = new Value[cols.length + 1];
+            System.arraycopy(cols, 0, encoded, 0, cols.length);
+            encoded[cols.length] = com.lealone.db.value.ValueString
+                    .get(IndexKey.BUILD_MARKER_VALUE);
+            buff.writeValue(ValueArray.get(encoded));
+            buff.putVarLong(iKey.getKey());
+            return;
+        }
         Value[] columns;
         if (iKey.isDeleted()) {
-            // 墓碑不把列值写到磁盘，避免重启后被当成正常的索引项
+            if (!oldFormat) {
+                columns = iKey.getColumns();
+                if (hasNullColumn(columns)) {
+                    columns = null;
+                }
+                if (columns != null) {
+                    // 新的墓碑保留列值，并在最后附加标记；否则重启后比较器无法保持原来的顺序
+                    Value[] encoded = new Value[columns.length + 1];
+                    System.arraycopy(columns, 0, encoded, 0, columns.length);
+                    encoded[columns.length] = com.lealone.db.value.ValueString.get(DELETED_MARKER);
+                    buff.writeValue(ValueArray.get(encoded));
+                    buff.putVarLong(iKey.getKey());
+                    return;
+                }
+            }
             columns = new Value[0];
         } else {
             columns = iKey.getColumns();
@@ -92,7 +193,7 @@ public abstract class IndexKeyType extends StandardDataType {
             if (columns == null)
                 columns = new Value[0];
         }
-        if (FormatVersion.isOldFormatVersion(formatVersion)) {
+        if (oldFormat) {
             Value[] newColumns = new Value[columns.length + 1];
             System.arraycopy(columns, 0, newColumns, 0, columns.length);
             newColumns[columns.length] = ValueLong.get(iKey.getKey());
@@ -147,19 +248,27 @@ public abstract class IndexKeyType extends StandardDataType {
             }
             IndexKey aKey = (IndexKey) a;
             IndexKey bKey = (IndexKey) b;
+            boolean aMarker = isBuildMarker(aKey);
+            boolean bMarker = isBuildMarker(bKey);
+            if (aMarker || bMarker) {
+                if (aMarker && bMarker) {
+                    return Long.compare(aKey.getKey(), bKey.getKey());
+                }
+                return aMarker ? -1 : 1;
+            }
             // 删除的索引项保留了列值，所以这里总能拿到列值，比较函数仍然是全序的
             Value ax = aKey.getColumn(0);
             Value bx = bKey.getColumn(0);
-            if (bx == null) {
-                bx = (Value) index.getDataMap().getOldValue(bKey);
-                if (bx == null)
-                    return 1;
+            if (ax == null || bx == null) {
+                return compareMissing(aKey, bKey, ax == null, bx == null);
             }
             int comp = compareValue(ax, bx, sortTypes[0]);
-            if (comp == 0 && !isUnique) // 唯一索引key不需要比较最后的rowId
-                return Long.compare(aKey.getKey(), bKey.getKey());
-            else
-                return Long.signum(comp);
+            if (comp == 0) { // 唯一索引key不需要比较最后的rowId，除非是NULLS DISTINCT的NULL键
+                if (!isUnique || (!nullsNotDistinct && (ax == ValueNull.INSTANCE
+                        || bx == ValueNull.INSTANCE)))
+                    return Long.compare(aKey.getKey(), bKey.getKey());
+            }
+            return Long.signum(comp);
         }
 
         @Override
@@ -206,29 +315,34 @@ public abstract class IndexKeyType extends StandardDataType {
             }
             IndexKey aKey = (IndexKey) a;
             IndexKey bKey = (IndexKey) b;
+            boolean aMarker = isBuildMarker(aKey);
+            boolean bMarker = isBuildMarker(bKey);
+            if (aMarker || bMarker) {
+                if (aMarker && bMarker) {
+                    return Long.compare(aKey.getKey(), bKey.getKey());
+                }
+                return aMarker ? -1 : 1;
+            }
             Value[] ax = aKey.getColumns();
             Value[] bx = bKey.getColumns();
-            if (ax == null) {
-                ax = (Value[]) index.getDataMap().getOldValue(aKey);
-                if (ax == null)
-                    return -1;
-            }
-            if (bx == null) {
-                bx = (Value[]) index.getDataMap().getOldValue(bKey);
-                if (bx == null)
-                    return 1;
+            boolean aMissing = ax == null || ax.length == 0;
+            boolean bMissing = bx == null || bx.length == 0;
+            if (aMissing || bMissing) {
+                return compareMissing(aKey, bKey, aMissing, bMissing);
             }
             int comp = compareValues(ax, bx);
-            if (comp == 0 && !isUnique) // 唯一索引key不需要比较最后的rowId
-                return Long.compare(aKey.getKey(), bKey.getKey());
-            else
-                return Long.signum(comp);
+            if (comp == 0) { // 唯一索引key不需要比较最后的rowId，除非是NULLS DISTINCT的NULL键
+                if (!isUnique || (!nullsNotDistinct && hasSqlNull(ax)))
+                    return Long.compare(aKey.getKey(), bKey.getKey());
+            }
+            return Long.signum(comp);
         }
 
         @Override
         public int getMemory(Object obj) {
             IndexKey k = (IndexKey) obj;
-            return 32 + RowType.getColumnsMemory(k.getColumns());
+            Value[] columns = k.getColumns();
+            return 32 + (columns != null ? RowType.getColumnsMemory(columns) : 0);
         }
 
         @Override

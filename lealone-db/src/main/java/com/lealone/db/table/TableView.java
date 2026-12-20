@@ -86,6 +86,105 @@ public class TableView extends Table {
         }
     }
 
+    /**
+     * Complete in-memory snapshot of a view definition (query SQL, column
+     * metadata, compiled query/index, dependent-table registrations, comment
+     * and caches). Used by CREATE OR REPLACE VIEW in-place rollback.
+     */
+    public static final class InPlaceState {
+        private final TableView view;
+        private final String querySQL;
+        private final String[] columnNames;
+        private final boolean recursive;
+        private final DbException createException;
+        private final Column[] columns;
+        private final ArrayList<Table> tables;
+        private final IQuery viewQuery;
+        private final ViewIndex index;
+        private final String comment;
+        private final boolean hidden;
+        private final User owner;
+        private final IQuery topQuery;
+        private final boolean tableExpression;
+        private final long lastModificationCheck;
+        private final long maxDataModificationId;
+
+        private InPlaceState(TableView view, String querySQL, String[] columnNames,
+                boolean recursive, DbException createException, Column[] columns,
+                ArrayList<Table> tables, IQuery viewQuery, ViewIndex index, String comment,
+                boolean hidden, User owner, IQuery topQuery, boolean tableExpression,
+                long lastModificationCheck, long maxDataModificationId) {
+            this.view = view;
+            this.querySQL = querySQL;
+            this.columnNames = columnNames;
+            this.recursive = recursive;
+            this.createException = createException;
+            this.columns = columns;
+            this.tables = tables;
+            this.viewQuery = viewQuery;
+            this.index = index;
+            this.comment = comment;
+            this.hidden = hidden;
+            this.owner = owner;
+            this.topQuery = topQuery;
+            this.tableExpression = tableExpression;
+            this.lastModificationCheck = lastModificationCheck;
+            this.maxDataModificationId = maxDataModificationId;
+        }
+
+        public TableView getView() {
+            return view;
+        }
+
+        public void restore() {
+            view.restoreInPlaceState(this);
+        }
+    }
+
+    public InPlaceState captureInPlaceState() {
+        synchronized (this) {
+            return new InPlaceState(this, querySQL,
+                    columnNames == null ? null : columnNames.clone(), recursive, createException,
+                    columns, tables == null ? null : new ArrayList<>(tables), viewQuery, index,
+                    comment, isHidden, owner, topQuery, tableExpression, lastModificationCheck,
+                    maxDataModificationId);
+        }
+    }
+
+    private void restoreInPlaceState(InPlaceState state) {
+        if (state == null || state.view != this) {
+            return;
+        }
+        synchronized (this) {
+            if (tables != null) {
+                for (Table t : tables) {
+                    t.removeView(this);
+                }
+            }
+            querySQL = state.querySQL;
+            columnNames = state.columnNames == null ? null : state.columnNames.clone();
+            recursive = state.recursive;
+            createException = state.createException;
+            viewQuery = state.viewQuery;
+            index = state.index;
+            comment = state.comment;
+            isHidden = state.hidden;
+            owner = state.owner;
+            topQuery = state.topQuery;
+            tableExpression = state.tableExpression;
+            lastModificationCheck = state.lastModificationCheck;
+            maxDataModificationId = state.maxDataModificationId;
+            SynchronizedVerifier.check(indexCache);
+            indexCache.clear();
+            tables = state.tables == null ? null : new ArrayList<>(state.tables);
+            setColumns(state.columns);
+            if (getId() != 0) {
+                addViewToTables();
+            }
+            setModified();
+        }
+    }
+
     private synchronized void init(String querySQL, ArrayList<CommandParameter> params,
             String[] columnNames, ServerSession session, boolean recursive) {
         this.querySQL = querySQL;

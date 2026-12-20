@@ -39,6 +39,7 @@ import com.lealone.db.api.ErrorCode;
 import com.lealone.db.async.Future;
 import com.lealone.db.auth.Right;
 import com.lealone.db.constraint.ConstraintReferential;
+import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.schema.Schema;
 import com.lealone.db.schema.SchemaObject;
 import com.lealone.db.schema.SchemaObjectBase;
@@ -119,6 +120,25 @@ public class Service extends SchemaObjectBase {
     @Override
     public String getCreateSQL() {
         return sql;
+    }
+
+    @Override
+    public void removeChildrenAndResources(ServerSession session, DbObjectLock lock) {
+        Database db = getDatabase();
+        if (db != null) {
+            ArrayList<Right> rights = new ArrayList<>();
+            for (Right right : db.getAllRightsForDdl(session)) {
+                if (right != null && !right.isInvalid() && right.getGrantedObject() == this) {
+                    rights.add(right);
+                }
+            }
+            for (Right right : rights) {
+                if (!right.isInvalid()) {
+                    db.removeDatabaseObject(session, right, lock);
+                }
+            }
+        }
+        super.removeChildrenAndResources(session, lock);
     }
 
     public boolean isWorkflow() {
@@ -520,13 +540,18 @@ public class Service extends SchemaObjectBase {
         }
     }
 
-    public static Service getService(ServerSession session, Database db, String schemaName,
+    private static Service findService(ServerSession session, Database db, String schemaName,
             String serviceName) {
         // 调用服务前数据库可能没有初始化
         if (!db.isInitialized())
             db.init();
         Schema schema = db.getSchema(session, schemaName);
-        Service service = schema.getService(session, serviceName);
+        return schema.getService(session, serviceName);
+    }
+
+    public static Service getService(ServerSession session, Database db, String schemaName,
+            String serviceName) {
+        Service service = findService(session, db, schemaName, serviceName);
         service.init();
         return service;
     }
@@ -613,11 +638,7 @@ public class Service extends SchemaObjectBase {
                 "service method not implemented: " + executor.getClass().getName() + "." + methodName);
     }
 
-    // 服务方法的返回类型，找不到时返回Value.UNKNOWN
-    public static int getServiceMethodReturnType(ServerSession session, String serviceName,
-            String methodName) {
-        Service service = getService(session, session.getDatabase(), session.getCurrentSchemaName(),
-                serviceName);
+    private static int getMethodReturnType(Service service, String methodName) {
         List<ServiceMethod> serviceMethods = service.getServiceMethods();
         if (serviceMethods != null) {
             for (ServiceMethod m : serviceMethods) {
@@ -630,6 +651,16 @@ public class Service extends SchemaObjectBase {
         return Value.UNKNOWN;
     }
 
+    // 服务方法的返回类型，找不到时返回Value.UNKNOWN。
+    // 元数据查询只读取声明信息，不触发服务实现的初始化/动态编译，但仍检查执行权限。
+    public static int getServiceMethodReturnType(ServerSession session, String serviceName,
+            String methodName) {
+        Service service = findService(session, session.getDatabase(),
+                session.getCurrentSchemaName(), serviceName);
+        checkRight(session, service);
+        return getMethodReturnType(service, methodName);
+    }
+
     // 通过jdbc调用
     public static Object execute(ServerSession session, String serviceName, String methodName,
             Value[] methodArgs) {
@@ -638,9 +669,10 @@ public class Service extends SchemaObjectBase {
 
     public static Future<?> executeAsync(ServerSession session, String serviceName, String methodName,
             Value[] methodArgs) {
-        Service service = getService(session, session.getDatabase(), session.getCurrentSchemaName(),
-                serviceName);
+        Service service = findService(session, session.getDatabase(),
+                session.getCurrentSchemaName(), serviceName);
         checkRight(session, service);
+        service.init();
         return executeServiceAsync(service.getExecutor(), methodName, methodArgs);
     }
 
@@ -660,8 +692,9 @@ public class Service extends SchemaObjectBase {
             serviceName = serviceName.toUpperCase();
             methodName = methodName.toUpperCase();
         }
-        Service service = getService(session, db, schemaName, serviceName);
+        Service service = findService(session, db, schemaName, serviceName);
         checkRight(session, service);
+        service.init();
         return executeServiceAsync(service.getExecutor(disableDynamicCompile), methodName,
                 methodArgs);
     }
@@ -679,8 +712,9 @@ public class Service extends SchemaObjectBase {
             if (db.getSettings().databaseToUpper) {
                 methodName = methodName.toUpperCase();
             }
-            Service service = getService(session, db, a[1], a[2]);
+            Service service = findService(session, db, a[1], a[2]);
             checkRight(session, service);
+            service.init();
             return executeServiceAsync(service.getExecutor(), methodName, json);
         } else {
             throw new RuntimeException("service " + serviceName + " not found");

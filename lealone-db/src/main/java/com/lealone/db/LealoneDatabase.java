@@ -14,6 +14,7 @@ import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.CaseInsensitiveMap;
 import com.lealone.common.util.ShutdownHookUtils;
 import com.lealone.db.api.ErrorCode;
+import com.lealone.db.auth.Right;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.plugin.PluginManager;
 import com.lealone.db.schema.Schema;
@@ -36,6 +37,9 @@ public class LealoneDatabase extends Database
     private static final CaseInsensitiveMap<String> UNSUPPORTED_SCHEMA_MAP = new CaseInsensitiveMap<>();
     private static final CaseInsensitiveMap<Object[]> CLOSED_DATABASES = new CaseInsensitiveMap<>();
     private static LealoneDatabase INSTANCE = new LealoneDatabase();
+    // shutdown hook关闭的数据库在事务引擎最终checkpoint完成前仍要参与flushIndexOperations，
+    // 但已经从正常数据库注册表移除(避免被当成打开中的数据库返回)
+    private final CaseInsensitiveMap<Database> closingDatabases = new CaseInsensitiveMap<>();
 
     public static LealoneDatabase getInstance() {
         return INSTANCE;
@@ -55,10 +59,16 @@ public class LealoneDatabase extends Database
 
     private static void setGlobalShutdownHook() {
         ShutdownHookUtils.setGlobalShutdownHook(1, LealoneDatabase.class, () -> {
-            LealoneDatabase.getInstance().closeAllDatabases(true);
-            // TransactionEngine内部会关闭Scheduler
-            for (TransactionEngine te : PluginManager.getPlugins(TransactionEngine.class)) {
-                te.close();
+            LealoneDatabase db = LealoneDatabase.getInstance();
+            db.closeAllDatabases(true);
+            // TransactionEngine内部会关闭Scheduler，并触发最终checkpoint
+            try {
+                for (TransactionEngine te : PluginManager.getPlugins(TransactionEngine.class)) {
+                    te.close();
+                }
+            } finally {
+                // 最终checkpoint完成后才能清理正在关闭的数据库
+                db.clearClosingDatabases();
             }
         });
     }
@@ -89,8 +99,20 @@ public class LealoneDatabase extends Database
     public long flushIndexOperations() {
         long minTid = super.flushIndexOperations();
         for (Database db : getDatabases()) {
-            // getDatabases()包含自己，不能递归调用自己
-            if (db != this && db.isInitialized()) {
+            // getDatabases()包含自己，不能递归调用自己；
+            // 正在关闭的数据库也要参与(它的closingPendingIndexTransactionId要限制beforeClose的lastTransactionId)
+            if (db != this && (db.isInitialized() || db.isClosing())) {
+                long tid = db.flushIndexOperations();
+                if (tid < minTid)
+                    minTid = tid;
+            }
+        }
+        List<Database> closing;
+        synchronized (CLOSED_DATABASES) {
+            closing = new ArrayList<>(closingDatabases.values());
+        }
+        for (Database db : closing) {
+            if (db != this) {
                 long tid = db.flushIndexOperations();
                 if (tid < minTid)
                     minTid = tid;
@@ -136,6 +158,24 @@ public class LealoneDatabase extends Database
                 getDatabasesMap().remove(dbName); // 要放到同步块中
                 CLOSED_DATABASES.put(dbName, new Object[] { db.getCreateSQL(), db.getId() });
             }
+        }
+    }
+
+    // shutdown hook路径: 从正常注册表移除，但保留到最终checkpoint完成后再清理
+    void closeDatabaseForShutdown(Database db) {
+        if (db == null)
+            return;
+        String dbName = db.getName();
+        synchronized (CLOSED_DATABASES) {
+            getDatabasesMap().remove(dbName);
+            CLOSED_DATABASES.put(dbName, new Object[] { db.getCreateSQL(), db.getId() });
+            closingDatabases.put(dbName, db);
+        }
+    }
+
+    void clearClosingDatabases() {
+        synchronized (CLOSED_DATABASES) {
+            closingDatabases.clear();
         }
     }
 
@@ -222,26 +262,45 @@ public class LealoneDatabase extends Database
 
     @Override
     public void gc(TransactionEngine te) {
+        Right.cleanupFinishedTransactions();
         // getDatabases()会copy一份，因为closeIfNeeded()可能会关闭数据库，避免ConcurrentModificationException
         for (Database db : getDatabases()) {
             long metaId = db.getModificationMetaId();
-            if (metaId == db.getLastGcMetaId())
+            boolean metaChanged = metaId != db.getLastGcMetaId();
+            boolean hasDetached = db.hasDetachedSchemas();
+            boolean hasPendingOrphan = db.hasPendingOrphanMetaRows();
+            if (!metaChanged && !hasDetached && !hasPendingOrphan) {
+                if (!db.isInitialized() || !db.hasGcWork())
+                    continue;
+            }
+            if (!metaChanged && !db.isInitialized())
                 continue;
-            db.setLastGcMetaId(metaId);
+            if (metaChanged)
+                db.setLastGcMetaId(metaId);
 
             // 数据库没有进行初始化时不进行GC
             if (!db.isInitialized())
                 continue;
+            if (db.hasPendingOrphanMetaRows())
+                db.flushOrphanMetaRows();
+            // 已删除schema的TDO不再能通过getAllSchemas()访问，必须在数据库级可达gc中推进，
+            // 否则等待RR快照结束的pending invalidation/id/storage清理永远不会执行。
+            db.gcDetachedSchemas(te);
             if (db.getSessionCount() == 0 && db.closeIfNeeded())
                 continue;
-            for (TransactionalDbObjects tObjects : db.getTransactionalDbObjectsArray()) {
-                if (tObjects != null)
-                    tObjects.gc(te);
-            }
-            for (Schema schema : db.getAllSchemas()) {
-                for (TransactionalDbObjects tObjects : schema.getTransactionalDbObjectsArray()) {
+            // meta id未变化时普通schema的TDO仍可能有等待RR结束的pending
+            // invalidation/history(例如DROP TABLE删除meta行不会推进meta id)，
+            // 必须纳入GC循环定期推进。
+            if (metaChanged || db.hasGcWork()) {
+                for (TransactionalDbObjects tObjects : db.getTransactionalDbObjectsArray()) {
                     if (tObjects != null)
                         tObjects.gc(te);
+                }
+                for (Schema schema : db.getAllSchemas()) {
+                    for (TransactionalDbObjects tObjects : schema.getTransactionalDbObjectsArray()) {
+                        if (tObjects != null)
+                            tObjects.gc(te);
+                    }
                 }
             }
         }

@@ -30,6 +30,11 @@ public abstract class Constraint extends SchemaObjectBase implements Comparable<
     public static final String CHECK = "CHECK";
 
     /**
+     * The constraint type name for not-null constraints.
+     */
+    public static final String NOT_NULL = "NOT NULL";
+
+    /**
      * The constraint type name for referential constraints.
      */
     public static final String REFERENTIAL = "REFERENTIAL";
@@ -136,6 +141,17 @@ public abstract class Constraint extends SchemaObjectBase implements Comparable<
      * @return the index
      */
     public abstract Index getUniqueIndex();
+
+    /**
+     * Snapshot index ownership flags that may be transferred while dropping a
+     * constraint, so rollback can restore the exact prior ownership state.
+     */
+    public Object snapshotIndexOwnership() {
+        return null;
+    }
+
+    public void restoreIndexOwnership(Object state) {
+    }
 
     public Table getTable() {
         return table;

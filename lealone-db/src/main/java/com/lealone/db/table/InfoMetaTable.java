@@ -325,7 +325,7 @@ public class InfoMetaTable extends MetaTable {
     }
 
     private ArrayList<Table> getAllTables(ServerSession session) {
-        ArrayList<Table> tables = database.getAllTablesAndViews(true);
+        ArrayList<Table> tables = database.getAllTablesAndViews(session, true);
         ArrayList<Table> tempTables = session.getLocalTempTables();
         tables.addAll(tempTables);
         return tables;
@@ -722,7 +722,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case SEQUENCES: {
-            for (SchemaObject obj : database.getAllSchemaObjects(DbObjectType.SEQUENCE)) {
+            for (SchemaObject obj : database.getAllSchemaObjects(session, DbObjectType.SEQUENCE)) {
                 Sequence s = (Sequence) obj;
                 add(rows,
                         // SEQUENCE_CATALOG
@@ -747,7 +747,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case USERS: {
-            for (User u : database.getAllUsers()) {
+            for (User u : database.getAllUsers(session)) {
                 if (admin || session.getUser() == u) {
                     add(rows,
                             // NAME
@@ -763,7 +763,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case ROLES: {
-            for (Role r : database.getAllRoles()) {
+            for (Role r : database.getAllRoles(session)) {
                 if (admin || session.getUser().isRoleGranted(r)) {
                     add(rows,
                             // NAME
@@ -778,7 +778,7 @@ public class InfoMetaTable extends MetaTable {
         }
         case RIGHTS: {
             if (admin) {
-                for (Right r : database.getAllRights()) {
+                for (Right r : database.getAllRights(session)) {
                     Role role = r.getGrantedRole();
                     DbObject grantee = r.getGrantee();
                     String rightType = grantee.getType() == DbObjectType.USER ? "USER" : "ROLE";
@@ -836,8 +836,8 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case FUNCTION_ALIASES: {
-            for (SchemaObject aliasAsSchemaObject : database
-                    .getAllSchemaObjects(DbObjectType.FUNCTION_ALIAS)) {
+            for (SchemaObject aliasAsSchemaObject : database.getAllSchemaObjects(session,
+                    DbObjectType.FUNCTION_ALIAS)) {
                 FunctionAlias alias = (FunctionAlias) aliasAsSchemaObject;
                 for (FunctionAlias.JavaMethod method : alias.getJavaMethods()) {
                     int returnsResult = method.getDataType() == Value.NULL
@@ -872,7 +872,7 @@ public class InfoMetaTable extends MetaTable {
                     );
                 }
             }
-            for (SchemaObject schemaObject : database.getAllSchemaObjects(DbObjectType.AGGREGATE)) {
+            for (SchemaObject schemaObject : database.getAllSchemaObjects(session, DbObjectType.AGGREGATE)) {
                 UserAggregate agg = (UserAggregate) schemaObject;
                 int returnsResult = DatabaseMetaData.procedureReturnsResult;
                 add(rows,
@@ -906,8 +906,8 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case FUNCTION_COLUMNS: {
-            for (SchemaObject aliasAsSchemaObject : database
-                    .getAllSchemaObjects(DbObjectType.FUNCTION_ALIAS)) {
+            for (SchemaObject aliasAsSchemaObject : database.getAllSchemaObjects(session,
+                    DbObjectType.FUNCTION_ALIAS)) {
                 FunctionAlias alias = (FunctionAlias) aliasAsSchemaObject;
                 for (FunctionAlias.JavaMethod method : alias.getJavaMethods()) {
                     Class<?>[] columnList = method.getColumnClasses();
@@ -962,7 +962,7 @@ public class InfoMetaTable extends MetaTable {
         }
         case SCHEMAS: {
             String collation = database.getCompareMode().getName();
-            for (Schema schema : database.getAllSchemas()) {
+            for (Schema schema : database.getAllSchemas(session)) {
                 add(rows,
                         // CATALOG_NAME
                         catalog,
@@ -984,7 +984,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case TABLE_PRIVILEGES: {
-            for (Right r : database.getAllRights()) {
+            for (Right r : database.getAllRights(session)) {
                 DbObject object = r.getGrantedObject();
                 if (!(object instanceof Table)) {
                     continue;
@@ -997,12 +997,13 @@ public class InfoMetaTable extends MetaTable {
                 if (!checkIndex(session, tableName, indexFrom, indexTo)) {
                     continue;
                 }
-                addPrivileges(rows, r.getGrantee(), catalog, table, null, r.getRightMask());
+                addPrivileges(rows, r.getGrantor(), r.getGrantee(), catalog, table, null,
+                        r.getRightMask());
             }
             break;
         }
         case COLUMN_PRIVILEGES: {
-            for (Right r : database.getAllRights()) {
+            for (Right r : database.getAllRights(session)) {
                 DbObject object = r.getGrantedObject();
                 if (!(object instanceof Table)) {
                     continue;
@@ -1018,7 +1019,8 @@ public class InfoMetaTable extends MetaTable {
                 DbObject grantee = r.getGrantee();
                 int mask = r.getRightMask();
                 for (Column column : table.getColumns()) {
-                    addPrivileges(rows, grantee, catalog, table, column.getName(), mask);
+                    addPrivileges(rows, r.getGrantor(), grantee, catalog, table, column.getName(),
+                        mask);
                 }
             }
             break;
@@ -1066,7 +1068,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case CROSS_REFERENCES: {
-            for (SchemaObject obj : database.getAllSchemaObjects(DbObjectType.CONSTRAINT)) {
+            for (SchemaObject obj : database.getAllSchemaObjects(session, DbObjectType.CONSTRAINT)) {
                 Constraint constraint = (Constraint) obj;
                 if (!(constraint.getConstraintType().equals(Constraint.REFERENTIAL))) {
                     continue;
@@ -1117,7 +1119,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case CONSTRAINTS: {
-            for (SchemaObject obj : database.getAllSchemaObjects(DbObjectType.CONSTRAINT)) {
+            for (SchemaObject obj : database.getAllSchemaObjects(session, DbObjectType.CONSTRAINT)) {
                 Constraint constraint = (Constraint) obj;
                 String constraintType = constraint.getConstraintType();
                 String checkExpression = null;
@@ -1180,10 +1182,56 @@ public class InfoMetaTable extends MetaTable {
                         // ID
                         "" + constraint.getId());
             }
+            // Named NOT NULL constraints are stored on columns, expose them as constraints too.
+            for (Table table : getAllTables(session)) {
+                if (hideTable(table, session)) {
+                    continue;
+                }
+                String tableName = identifier(table.getName());
+                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
+                    continue;
+                }
+                for (Column column : table.getColumns()) {
+                    String constraintName = column.getNotNullConstraintName();
+                    if (constraintName == null) {
+                        continue;
+                    }
+                    String columnName = identifier(column.getName());
+                    String sql = "ALTER TABLE " + table.getSQL() + " ADD CONSTRAINT "
+                            + database.quoteIdentifier(constraintName) + " NOT NULL " + column.getSQL();
+                    add(rows,
+                            // CONSTRAINT_CATALOG
+                            catalog,
+                            // CONSTRAINT_SCHEMA
+                            identifier(table.getSchema().getName()),
+                            // CONSTRAINT_NAME
+                            identifier(constraintName),
+                            // CONSTRAINT_TYPE
+                            Constraint.NOT_NULL,
+                            // TABLE_CATALOG
+                            catalog,
+                            // TABLE_SCHEMA
+                            identifier(table.getSchema().getName()),
+                            // TABLE_NAME
+                            tableName,
+                            // UNIQUE_INDEX_NAME
+                            null,
+                            // CHECK_EXPRESSION
+                            column.getSQL() + " IS NOT NULL",
+                            // COLUMN_LIST
+                            columnName,
+                            // REMARKS
+                            "",
+                            // SQL
+                            sql,
+                            // ID
+                            "" + table.getId());
+                }
+            }
             break;
         }
         case CONSTANTS: {
-            for (SchemaObject obj : database.getAllSchemaObjects(DbObjectType.CONSTANT)) {
+            for (SchemaObject obj : database.getAllSchemaObjects(session, DbObjectType.CONSTANT)) {
                 Constant constant = (Constant) obj;
                 Value value = constant.getValue();
                 add(rows,
@@ -1205,7 +1253,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case DOMAINS: {
-            for (SchemaObject schemaObject : database.getAllSchemaObjects(DbObjectType.AGGREGATE)) {
+            for (SchemaObject schemaObject : database.getAllSchemaObjects(session, DbObjectType.AGGREGATE)) {
                 UserDataType dt = (UserDataType) schemaObject;
                 Column col = dt.getColumn();
                 add(rows,
@@ -1241,8 +1289,18 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case TRIGGERS: {
-            for (SchemaObject obj : database.getAllSchemaObjects(DbObjectType.TRIGGER)) {
-                TriggerObject trigger = (TriggerObject) obj;
+            ArrayList<TriggerObject> triggers = new ArrayList<>();
+            for (SchemaObject obj : database.getAllSchemaObjects(session, DbObjectType.TRIGGER)) {
+                triggers.add((TriggerObject) obj);
+            }
+            if (session != null) {
+                for (TriggerObject localTrigger : session.getLocalTempTriggers()) {
+                    if (!triggers.contains(localTrigger)) {
+                        triggers.add(localTrigger);
+                    }
+                }
+            }
+            for (TriggerObject trigger : triggers) {
                 Table table = trigger.getTable();
                 add(rows,
                         // TRIGGER_CATALOG
@@ -1393,7 +1451,7 @@ public class InfoMetaTable extends MetaTable {
             break;
         }
         case SERVICES: {
-            for (SchemaObject obj : database.getAllSchemaObjects(DbObjectType.SERVICE)) {
+            for (SchemaObject obj : database.getAllSchemaObjects(session, DbObjectType.SERVICE)) {
                 Service service = (Service) obj;
                 add(rows,
                         // ID
@@ -1407,7 +1465,7 @@ public class InfoMetaTable extends MetaTable {
         case PLUGINS: {
             List<PluginObject> pluginObjects;
             if (LealoneDatabase.isSuperAdmin(session)) {
-                pluginObjects = LealoneDatabase.getInstance().getAllPluginObjects();
+                pluginObjects = LealoneDatabase.getInstance().getAllPluginObjects(session);
             } else {
                 pluginObjects = new ArrayList<>(0);
             }
@@ -1447,24 +1505,24 @@ public class InfoMetaTable extends MetaTable {
         }
     }
 
-    private void addPrivileges(ArrayList<Row> rows, DbObject grantee, String catalog, Table table,
-            String column, int rightMask) {
+    private void addPrivileges(ArrayList<Row> rows, String grantor, DbObject grantee,
+            String catalog, Table table, String column, int rightMask) {
         if ((rightMask & Right.SELECT) != 0) {
-            addPrivilege(rows, grantee, catalog, table, column, "SELECT");
+            addPrivilege(rows, grantor, grantee, catalog, table, column, "SELECT");
         }
         if ((rightMask & Right.INSERT) != 0) {
-            addPrivilege(rows, grantee, catalog, table, column, "INSERT");
+            addPrivilege(rows, grantor, grantee, catalog, table, column, "INSERT");
         }
         if ((rightMask & Right.UPDATE) != 0) {
-            addPrivilege(rows, grantee, catalog, table, column, "UPDATE");
+            addPrivilege(rows, grantor, grantee, catalog, table, column, "UPDATE");
         }
         if ((rightMask & Right.DELETE) != 0) {
-            addPrivilege(rows, grantee, catalog, table, column, "DELETE");
+            addPrivilege(rows, grantor, grantee, catalog, table, column, "DELETE");
         }
     }
 
-    private void addPrivilege(ArrayList<Row> rows, DbObject grantee, String catalog, Table table,
-            String column, String right) {
+    private void addPrivilege(ArrayList<Row> rows, String grantor, DbObject grantee,
+            String catalog, Table table, String column, String right) {
         String isGrantable = "NO";
         if (grantee.getType() == DbObjectType.USER) {
             User user = (User) grantee;
@@ -1473,10 +1531,11 @@ public class InfoMetaTable extends MetaTable {
                 isGrantable = "YES";
             }
         }
+        String grantorName = grantor == null ? null : identifier(grantor);
         if (column == null) {
             add(rows,
                     // GRANTOR
-                    null,
+                    grantorName,
                     // GRANTEE
                     identifier(grantee.getName()),
                     // TABLE_CATALOG
@@ -1492,7 +1551,7 @@ public class InfoMetaTable extends MetaTable {
         } else {
             add(rows,
                     // GRANTOR
-                    null,
+                    grantorName,
                     // GRANTEE
                     identifier(grantee.getName()),
                     // TABLE_CATALOG

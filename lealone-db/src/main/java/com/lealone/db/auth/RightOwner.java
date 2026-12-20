@@ -122,6 +122,23 @@ public abstract class RightOwner extends DbObjectBase {
     }
 
     /**
+     * Remove a right mapping only if it still points at the given Right.
+     * Used when rolling back a newly added grant without clobbering a
+     * previously existing grant restored by another rollback state.
+     */
+    void revokeRight(DbObject object, Right expected) {
+        if (grantedRights == null) {
+            return;
+        }
+        if (grantedRights.get(object) == expected) {
+            grantedRights.remove(object);
+            if (grantedRights.isEmpty()) {
+                grantedRights = null;
+            }
+        }
+    }
+
+    /**
      * Grant a role to this object.
      *
      * @param role the role
@@ -150,6 +167,21 @@ public abstract class RightOwner extends DbObjectBase {
         grantedRoles.remove(role);
         if (grantedRoles.isEmpty()) {
             grantedRoles = null;
+        }
+    }
+
+    /**
+     * Remove a role mapping only if it still points at the given Right.
+     */
+    void revokeRole(Role role, Right expected) {
+        if (grantedRoles == null || role == null) {
+            return;
+        }
+        if (grantedRoles.get(role) == expected) {
+            grantedRoles.remove(role);
+            if (grantedRoles.isEmpty()) {
+                grantedRoles = null;
+            }
         }
     }
 
