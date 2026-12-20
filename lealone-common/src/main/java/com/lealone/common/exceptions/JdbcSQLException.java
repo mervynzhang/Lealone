@@ -41,17 +41,24 @@ public class JdbcSQLException extends SQLException {
      * @param stackTrace the stack trace
      */
     private static Throwable sanitizeCause(Throwable cause) {
-        return sanitizeCause(cause, 0);
-    }
-
-    private static Throwable sanitizeCause(Throwable cause, int depth) {
         if (cause == null || !DbException.isErrorSqlLimitActive()) {
             return cause;
         }
+        return sanitizeCause(cause, new java.util.IdentityHashMap<>());
+    }
+
+    private static Throwable sanitizeCause(Throwable cause,
+            java.util.IdentityHashMap<Throwable, Boolean> seen) {
+        if (cause == null) {
+            return null;
+        }
+        if (seen.put(cause, Boolean.TRUE) != null || seen.size() > 128) {
+            return new RuntimeException(DbException.limitErrorMessage(cause.toString()));
+        }
         String cm = cause.getMessage();
         String limited = DbException.limitErrorMessage(cm);
-        Throwable inner = depth < 8 ? cause.getCause() : null;
-        Throwable sanitizedInner = sanitizeCause(inner, depth + 1);
+        Throwable inner = cause.getCause();
+        Throwable sanitizedInner = sanitizeCause(inner, seen);
         if (limited != cm || sanitizedInner != inner) {
             return new RuntimeException(limited, sanitizedInner);
         }

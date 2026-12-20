@@ -89,8 +89,15 @@ public class AOStorage extends StorageBase {
     }
 
     @Override
+    public void closeImmediately() {
+        super.closeImmediately();
+        closedMapNames.clear();
+    }
+
+    @Override
     public void drop() {
         super.drop();
+        closedMapNames.clear();
         AOStorageBuilder.removeCache(getStoragePath());
     }
 
