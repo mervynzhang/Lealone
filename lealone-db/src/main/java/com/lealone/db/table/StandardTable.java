@@ -7,11 +7,13 @@ package com.lealone.db.table;
 
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -111,6 +113,8 @@ public class StandardTable extends Table {
     private final ReentrantLock standardIndexReconcileLock = new ReentrantLock();
     private final ReentrantReadWriteLock standardIndexAdmissionLock = new ReentrantReadWriteLock();
     private final Map<Index, RuntimeException> reconcileErrors = new IdentityHashMap<>();
+    private final Set<Index> addingIndexes = Collections
+            .newSetFromMap(new IdentityHashMap<Index, Boolean>());
 
     public StandardTable(CreateTableData data, StorageEngine storageEngine) {
         super(data.schema, data.id, data.tableName, data.persistIndexes, data.persistData);
@@ -534,6 +538,9 @@ public class StandardTable extends Table {
             }
             // 可以边构建边查询
             if (index.needRebuild()) {
+                synchronized (pendingIndexReconcileLock) {
+                    addingIndexes.add(index);
+                }
                 if (getRowCountApproximation() > 0) {
                     boolean synchronousBuild = false;
                     if (session != null && !session.isAutoCommit()) {
@@ -544,10 +551,10 @@ public class StandardTable extends Table {
                         }
                     }
                     if (synchronousBuild && index instanceof HashIndex
-                            && hasAnyActiveWriteTransaction(null)) {
-                        // Hash index build uses a separate system session and
-                        // cannot see this transaction's uncommitted rows; reject
-                        // explicitly instead of publishing an empty index.
+                            && hasUncommittedWritesForSession(session)) {
+                        // The synchronous hash build reads committed rows; reject
+                        // explicitly instead of publishing an empty index when this
+                        // transaction has uncommitted changes on the table.
                         throw DbException.getUnsupportedException(
                                 "CREATE HASH INDEX on non-empty table inside explicit transaction");
                     }
@@ -566,6 +573,9 @@ public class StandardTable extends Table {
                 }
             }
             indexes = copyOnAdd(indexes, index); // 包含Delegate索引
+            synchronized (pendingIndexReconcileLock) {
+                addingIndexes.remove(index);
+            }
             setModified();
             return index;
         } catch (RuntimeException e) {
@@ -600,6 +610,9 @@ public class StandardTable extends Table {
                 index.remove(session);
             }
         } catch (Throwable ignore) {
+        }
+        synchronized (pendingIndexReconcileLock) {
+            addingIndexes.remove(index);
         }
         clearReconcileError(index);
         if (objectId > 0 && database != null) {
@@ -1383,6 +1396,32 @@ public class StandardTable extends Table {
         }
     }
 
+    private boolean hasUncommittedWritesForSession(ServerSession session) {
+        if (session == null) {
+            return false;
+        }
+        Transaction tx;
+        try {
+            tx = session.peekTransaction();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (tx == null) {
+            return false;
+        }
+        synchronized (activeWriteTransactions) {
+            Boolean active = activeWriteTransactions.get(tx);
+            if (active == null) {
+                return false;
+            }
+            try {
+                return !tx.isClosed();
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+    }
+
     @Override
     public boolean hasAnyActiveWriteTransaction(ServerSession session) {
         if (primaryIndex == null || primaryIndex.isClosed()) {
@@ -1476,10 +1515,16 @@ public class StandardTable extends Table {
 
     @Override
     public void markPendingStandardIndexReconcileFailure(Index index, RuntimeException error) {
-        if (index == null || error == null || index.isClosed() || index.isInvalid()) {
+        if (index == null || error == null) {
             return;
         }
         synchronized (pendingIndexReconcileLock) {
+            if (index.isClosed() || index.isInvalid()) {
+                return;
+            }
+            if (!indexes.contains(index) && !addingIndexes.contains(index)) {
+                return;
+            }
             reconcileErrors.put(index, error);
             pendingIndexReconcile.remove(index);
         }

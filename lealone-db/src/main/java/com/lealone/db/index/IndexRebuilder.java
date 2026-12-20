@@ -22,6 +22,7 @@ import com.lealone.db.async.AsyncResultHandler;
 import com.lealone.db.index.hash.HashIndex;
 import com.lealone.db.lock.DbObjectLock;
 import com.lealone.db.row.Row;
+import com.lealone.db.scheduler.SchedulerThread;
 import com.lealone.db.session.ServerSession;
 import com.lealone.db.table.Table;
 import com.lealone.transaction.Transaction;
@@ -29,15 +30,32 @@ import com.lealone.transaction.Transaction;
 public class IndexRebuilder implements Runnable {
 
     private static final ThreadLocal<Consumer<Index>> BUILD_OBSERVER = new ThreadLocal<>();
+    private static final ThreadLocal<Object> BUILD_OBSERVER_OWNER = new ThreadLocal<>();
 
-    public static Consumer<Index> setBuildObserver(Consumer<Index> observer) {
+    public static Consumer<Index> setBuildObserver(Consumer<Index> observer, Object owner) {
         Consumer<Index> old = BUILD_OBSERVER.get();
         if (observer == null) {
             BUILD_OBSERVER.remove();
+            BUILD_OBSERVER_OWNER.remove();
         } else {
             BUILD_OBSERVER.set(observer);
+            BUILD_OBSERVER_OWNER.set(owner != null ? owner : Boolean.TRUE);
         }
         return old;
+    }
+
+    public static Object getBuildObserverOwner() {
+        return BUILD_OBSERVER_OWNER.get();
+    }
+
+    public static void restoreBuildObserver(Consumer<Index> observer, Object owner) {
+        if (observer == null) {
+            BUILD_OBSERVER.remove();
+            BUILD_OBSERVER_OWNER.remove();
+        } else {
+            BUILD_OBSERVER.set(observer);
+            BUILD_OBSERVER_OWNER.set(owner);
+        }
     }
 
     private final ServerSession session;
@@ -92,7 +110,11 @@ public class IndexRebuilder implements Runnable {
         index.setBuilding(true);
         Consumer<Index> observer = BUILD_OBSERVER.get();
         if (observer != null) {
-            observer.accept(index);
+            Object owner = BUILD_OBSERVER_OWNER.get();
+            Object current = SchedulerThread.currentSession();
+            if (current == null || current == owner) {
+                observer.accept(index);
+            }
         }
         try {
             if (index instanceof StandardSecondaryIndex && (table.getSchema() == null
