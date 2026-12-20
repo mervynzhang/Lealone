@@ -45,9 +45,6 @@ public class ConstraintReferentialTest extends ConstraintTestBase {
         // 测试ON DELETE SET DEFAULT
 
         sql = "ALTER TABLE child_table ADD CONSTRAINT IF NOT EXISTS c_ref2 FOREIGN KEY(f1) REFERENCES parent_table(f1)"
-                + " ON DELETE CASCADE ON UPDATE RESTRICT ON DELETE NO ACTION ON UPDATE SET NULL"
-                + " ON DELETE SET DEFAULT NOT DEFERRABLE";
-        sql = "ALTER TABLE child_table ADD CONSTRAINT IF NOT EXISTS c_ref2 FOREIGN KEY(f1) REFERENCES parent_table(f1)"
                 + " ON DELETE SET DEFAULT";
         executeUpdate(sql);
         assertFound("child_table", "c_ref2");

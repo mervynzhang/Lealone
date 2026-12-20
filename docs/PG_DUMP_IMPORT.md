@@ -168,6 +168,7 @@ UTF-8/八进制/反斜杠/默认值）、numeric、JSON/JSONB、timestamp/timest
 owner/default privileges/statistics、POSTGRESQL DUMP 显式事务提交/回滚、
 并发 DDL 锁冲突失败、CSV 引号/CRLF/`\.`、BOM、同行多语句、保留字序列名、
 错误行号/截断、`pg_catalog.nextval` 等回归场景。
-开发期间另用临时 TCP server 探针验证过真实 150k 行 dump 的 autoCommit/显式事务、
-并发 reader、FK 大表性能、显式事务嵌套查询不重入和同调度线程其它会话 bytea 语义隔离；
-这些 server 场景目前未纳入仓库自动化测试，回归时需另行复验。
+开发期间另用临时探针验证过：真实 TCP server 150k 行 dump 的 autoCommit/显式事务、
+并发 reader、FK 大表性能、显式事务嵌套查询不重入和跨会话 bytea 隔离；非连续主键
+`ALTER TABLE ADD PRIMARY KEY` 重启后索引类型/唯一性；以及 TCP/嵌入模式取消与锁等待取消。
+这些 server/重启/取消场景目前未纳入仓库自动化测试，回归时需另行复验。
