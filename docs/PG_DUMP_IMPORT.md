@@ -19,7 +19,8 @@ RESTORE FROM POSTGRESQL DUMP '/path/to/dump.sql';
 COMMIT;   -- 或 ROLLBACK;
 ```
 
-导入**非幂等**：目标已有同名对象时会报对象已存在；默认 autoCommit 模式下失败时
+导入**非幂等**：目标已有同名表/索引/序列等对象时会报对象已存在（`CREATE SCHEMA`
+会转为 `IF NOT EXISTS`，已有 schema 可复用）；默认 autoCommit 模式下失败时
 前面已执行的语句不会自动回滚，可能留下部分导入结果。需要原子导入时请使用显式事务
 （会整体回滚，但大 dump 会占用更长事务/锁资源）。
 
@@ -43,8 +44,10 @@ pg_restore -f dump.sql backup.dump
   `NOT VALID` 也会剥离（导入时按校验约束创建）；`COMMENT ON CONSTRAINT` 跳过并告警；
   列名/约束名为 `deferrable` 的标识符不会被误删；外键 `MATCH FULL/SIMPLE/PARTIAL`
   子句会剥离并告警（按普通外键语义导入，不保留 MATCH FULL 的严格语义）；
+  `CHECK (...) NO INHERIT` 的 `NO INHERIT` 剥离；PG15+ 列级 FK action
+  （`ON DELETE SET NULL (col)`/`SET DEFAULT (col)`）会报受控不支持错误；
   列级 `COLLATE` 与索引列 `COLLATE`/opclass 会剥离并告警（索引唯一性保留），
-  列名 `COLLATE` 等标识符不受影响；
+  列名/约束名 `COLLATE`/`deferrable` 等标识符不受影响；
 - `ALTER SEQUENCE ... RESTART WITH`；
 - `pg_catalog.setval(seq, value, is_called)` 按 PostgreSQL 语义恢复序列状态：
   支持 `is_called=false/true`、序列边界（MAXVALUE/MINVALUE）耗尽、CYCLE 回绕、
@@ -79,7 +82,8 @@ pg_restore -f dump.sql backup.dump
   时标准字符串中的反斜杠不是转义符，`'C:\'` 这类以反斜杠结尾的值不会吞掉后续 SQL）；
 - `COPY ... FROM stdin` 的 TEXT/CSV 数据块：`\N`、反斜杠转义、CSV 引号、quoted 字段内
   的 CR/CRLF/LF 原样保留、引号内的 `\.` 行不提前终止；
-  支持 `WITH (FORMAT csv|text, DELIMITER ..., NULL ..., HEADER ...)`；
+  支持 `WITH (FORMAT csv|text, DELIMITER ..., NULL ..., HEADER ...)`；text 格式的
+  `NULL ''`（空字符串作为 NULL 标记）不支持，会报参数错误（pg_dump 默认输出不使用该选项）；
 - `pg_dump --inserts` / `--column-inserts`（含 `OVERRIDING SYSTEM VALUE` 和 SQL
   bytea 字面量）；
 - 普通/唯一/复合/表达式/INCLUDE/GIN 等索引的导入策略：
@@ -118,10 +122,12 @@ pg_restore -f dump.sql backup.dump
 
 - 不直接解析 PostgreSQL 物理数据目录/`pg_basebackup`，也不解析 `pg_dump -Fc`
   二进制归档（请先 `pg_restore -f` 转 plain SQL）；
-- 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB，超过会报受控错误
-  （不会 OOM 关闭数据库）；dollar-tag 最长约 64 字符，超长按普通 `$` 处理并受
+- 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB（若 JVM 最大堆小于 256MiB，
+  SQL 语句上限自动收紧到 8MiB 以避免大语句解析 OOM），超过会报受控错误
+  （不会 OOM 关闭数据库）；dollar-tag 名称最长 63 字符，超长按普通 `$` 处理并受
   16MiB 语句上限保护；未闭合 dollar-quote 会一直读到文件末尾并按 SQL 解析失败报错；
-  RESTORE 失败时的异常 SQL 上下文会截断到约 512 字符并带 dump 行号；
+  RESTORE 失败时的异常 SQL 上下文和超长值错误消息会截断到约 512 字符并带 dump 行号
+  （包括延迟执行的序列注释与索引构建失败）；
 - 不支持 `--quote-all-identifiers`（类型名也被加引号时会解析失败）；
   需要时用默认 pg_dump（只对必要标识符加引号）；
 - 当前 Lealone 引擎的对象名查找始终大小写不敏感（`database_to_upper=false` 只影响
@@ -155,12 +161,13 @@ fixture（`lealone-test/src/test/resources/pgdump/` 下）：
 
 并覆盖 schema/普通表（含 `UNLOGGED`）、NULL、bytea（hex/escape 纯 ASCII/非 BMP
 UTF-8/八进制/反斜杠/默认值）、numeric、JSON/JSONB、timestamp/timestamptz、
-序列边界/CYCLE/AS integer/setval/重启持久化、identity smallint/int/bigint 边界、约束
+序列边界/CYCLE/AS integer/setval、identity smallint/int 边界、约束
 （主键/唯一/检查/外键/DEFERRABLE/MATCH/SET DEFAULT/NOT VALID）、普通/唯一/部分/
 表达式/INCLUDE/GIN/opclass/COLLATE/文本列索引、列级 COLLATE、SET STORAGE/COMPRESSION、
 物化视图及跨 schema 同名表、表级 reloptions、命名 dollar-quote/`$$` 嵌套、注释、
 owner/default privileges/statistics、POSTGRESQL DUMP 显式事务提交/回滚、
 并发 DDL 锁冲突失败、CSV 引号/CRLF/`\.`、BOM、同行多语句、保留字序列名、
 错误行号/截断、`pg_catalog.nextval` 等回归场景。
-TCP server 模式另通过真实 150k 行 dump 验证 autoCommit/显式事务、并发 reader、
-FK 大表性能、显式事务嵌套查询不重入，以及同调度线程其它会话的 bytea 语义隔离。
+开发期间另用临时 TCP server 探针验证过真实 150k 行 dump 的 autoCommit/显式事务、
+并发 reader、FK 大表性能、显式事务嵌套查询不重入和同调度线程其它会话 bytea 语义隔离；
+这些 server 场景目前未纳入仓库自动化测试，回归时需另行复验。
