@@ -2728,14 +2728,22 @@ public class ServerSession extends SessionBase implements InternalSession {
     }
 
     @Override
-    public void setYieldableCommand(YieldableCommand yieldableCommand) {
+    public synchronized void setYieldableCommand(YieldableCommand yieldableCommand) {
         this.yieldableCommand = yieldableCommand;
     }
 
-    public void endYieldableCommandIfMatch(PreparedSQLStatement.Yieldable<?> yieldable) {
+    private synchronized void endYieldableCommandIfMatch(YieldableCommand c) {
+        if (yieldableCommand == c) {
+            yieldableCommand = null;
+            reset();
+        }
+    }
+
+    public synchronized void endYieldableCommandIfMatch(PreparedSQLStatement.Yieldable<?> yieldable) {
         YieldableCommand c = yieldableCommand;
         if (c != null && c.getYieldable() == yieldable) {
-            endYieldableCommand();
+            yieldableCommand = null;
+            reset();
         }
     }
 
@@ -2809,10 +2817,11 @@ public class ServerSession extends SessionBase implements InternalSession {
 
     @Override
     public YieldableCommand getYieldableCommand(boolean checkTimeout, TimeoutListener timeoutListener) {
-        if (yieldableCommand == null)
+        YieldableCommand c = yieldableCommand;
+        if (c == null)
             return null;
-        if (yieldableCommand.getYieldable().isStopped()) {
-            endYieldableCommand();
+        if (c.getYieldable().isStopped()) {
+            endYieldableCommandIfMatch(c);
             return null;
         }
         if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt

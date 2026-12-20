@@ -144,10 +144,6 @@ public class CompareLike extends Condition {
             if (invalidPattern) {
                 return ValueExpression.getNull();
             }
-            if ("%".equals(p)) {
-                // optimization for X LIKE '%': convert to X IS NOT NULL
-                return new Comparison(session, Comparison.IS_NOT_NULL, left, null).optimize(session);
-            }
             if (isFullMatch() && (!ignoreCase || left.getType() == Value.STRING_IGNORECASE)) {
                 // optimization for X LIKE 'Hello': convert to X = 'Hello'
                 Value value = ValueString.get(patternString);
