@@ -122,9 +122,9 @@ pg_restore -f dump.sql backup.dump
 
 - 不直接解析 PostgreSQL 物理数据目录/`pg_basebackup`，也不解析 `pg_dump -Fc`
   二进制归档（请先 `pg_restore -f` 转 plain SQL）；
-- 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB（若 JVM 最大堆小于 256MiB，
-  SQL 语句上限按堆自动收紧到约 maxMemory/20、最低 1MiB，以避免大语句解析 OOM），
-  超过会报受控错误（不会 OOM 关闭数据库）；dollar-tag 名称最长 63 字符，超长按普通 `$` 处理并受
+- 单条 SQL 语句（按字符数）和单行 COPY 数据上限 16MiB；实际生效上限按 JVM 最大堆
+  收紧为 `min(16MiB, max(1MiB, maxMemory/64))`（如 64MiB 堆约 1MiB、256MiB 堆约
+  4MiB、1GiB 及以上堆 16MiB），超过会报受控 `22001` 错误（不会 OOM 关闭数据库）；dollar-tag 名称最长 63 字符，超长按普通 `$` 处理并受
   16MiB 语句上限保护；未闭合 dollar-quote 会一直读到文件末尾并按 SQL 解析失败报错；
   RESTORE 失败时的异常 SQL 上下文和超长值错误消息会截断到约 512 字符并带 dump 行号
   （包括延迟执行的序列注释与索引构建失败）；
