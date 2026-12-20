@@ -155,6 +155,22 @@ public class ServerSession extends SessionBase implements InternalSession {
     private HashMap<String, Procedure> procedures;
     private boolean autoCommitAtTransactionEnd;
     private volatile long cancelAt;
+    private volatile Runnable statementCancelPump;
+
+    public Runnable getStatementCancelPump() {
+        return statementCancelPump;
+    }
+
+    public void setStatementCancelPump(Runnable pump) {
+        this.statementCancelPump = pump;
+    }
+
+    public void pumpStatementCancel(int row) {
+        Runnable pump = statementCancelPump;
+        if (pump != null && (row & 63) == 0) {
+            pump.run();
+        }
+    }
     private final long sessionStart = System.currentTimeMillis();
     private long transactionStart;
     private long currentCommandStart;
@@ -2788,6 +2804,23 @@ public class ServerSession extends SessionBase implements InternalSession {
     public YieldableCommand getYieldableCommand(boolean checkTimeout, TimeoutListener timeoutListener) {
         if (yieldableCommand == null)
             return null;
+        if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt
+                && (sessionStatus == SessionStatus.WAITING
+                        || sessionStatus == SessionStatus.RETRYING_RETURN_ACK)) {
+            if (timeoutListener != null) {
+                DbException e = DbException.get(ErrorCode.STATEMENT_WAS_CANCELED);
+                timeoutListener.onTimeout(yieldableCommand, e);
+                if (sharedTransactionParent != null) {
+                    retryForLockTimeout();
+                } else {
+                    cancelAt = 0;
+                    rollback(true);
+                }
+                return null;
+            } else if (sessionStatus == SessionStatus.WAITING) {
+                retryForLockTimeout();
+            }
+        }
         wakeUpIfNeeded();
         // session处于以下状态时不会被当成候选的对象
         switch (sessionStatus) {

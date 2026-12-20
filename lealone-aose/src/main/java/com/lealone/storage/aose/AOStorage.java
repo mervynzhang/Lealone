@@ -68,6 +68,11 @@ public class AOStorage extends StorageBase {
     }
 
     @Override
+    public boolean isInMemory() {
+        return config.containsKey(StorageSetting.IN_MEMORY.name());
+    }
+
+    @Override
     public boolean hasMap(String name) {
         if (super.hasMap(name)) {
             return true;

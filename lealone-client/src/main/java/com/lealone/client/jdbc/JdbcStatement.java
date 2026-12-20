@@ -49,7 +49,7 @@ public class JdbcStatement extends JdbcWrapper implements Statement {
     protected int maxRows;
     protected int fetchSize = SysProperties.SERVER_RESULT_SET_FETCH_SIZE;
     protected int updateCount;
-    private Command executingCommand;
+    private volatile Command executingCommand;
     private ArrayList<String> batchCommands;
     private boolean escapeProcessing = true;
 
