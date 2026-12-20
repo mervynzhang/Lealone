@@ -253,6 +253,12 @@ public abstract class SchedulerBase implements Scheduler {
      * for a scheduler task (for example waiting for an async index rebuild).
      */
     public void runPeriodicTasksNow() {
+        // Scheduler task lists are not thread-safe. Only the scheduler's own
+        // thread may pump them; callers on other threads must wait for the
+        // scheduler thread instead (for example embedded JDBC callers).
+        if (!SchedulerThread.isScheduler() || SchedulerThread.currentScheduler() != this) {
+            return;
+        }
         runMiscTasks();
         runPeriodicTasks();
     }
