@@ -148,7 +148,7 @@ public class CompareLike extends Condition {
                 // optimization for X LIKE '%': convert to X IS NOT NULL
                 return new Comparison(session, Comparison.IS_NOT_NULL, left, null).optimize(session);
             }
-            if (isFullMatch()) {
+            if (isFullMatch() && (!ignoreCase || left.getType() == Value.STRING_IGNORECASE)) {
                 // optimization for X LIKE 'Hello': convert to X = 'Hello'
                 Value value = ValueString.get(patternString);
                 Expression expr = ValueExpression.get(value);
@@ -179,7 +179,7 @@ public class CompareLike extends Condition {
 
     @Override
     public void createIndexConditions(ServerSession session, TableFilter filter) {
-        if (regexp) {
+        if (regexp || ignoreCase) {
             return;
         }
         if (!(left instanceof ExpressionColumn)) {

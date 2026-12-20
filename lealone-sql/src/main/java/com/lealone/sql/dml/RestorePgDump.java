@@ -596,6 +596,9 @@ public class RestorePgDump extends ManipulationStatement {
             if (containsIgnoreCase(out, "cast") && containsIgnoreCase(out, "text")) {
                 out = rewriteTokenTextTypes(out);
             }
+            if (out.indexOf("~~") >= 0 || out.indexOf("!~") >= 0 || out.indexOf(" ~ ") >= 0) {
+                out = transformOutsideQuotes(out, RestorePgDump::rewritePgPatternOperatorChunk);
+            }
             return out;
         }
         Matcher schemaMatcher = CREATE_SCHEMA.matcher(sql);
@@ -647,6 +650,7 @@ public class RestorePgDump extends ManipulationStatement {
                 out = NOT_VALID_CLAUSE.matcher(out).replaceAll("");
                 out = NO_INHERIT_CLAUSE.matcher(out).replaceAll("");
             }
+            out = rewritePgPatternOperatorChunk(out);
             return out;
         });
         if (tableDdl) {
@@ -2014,6 +2018,22 @@ public class RestorePgDump extends ManipulationStatement {
             pos++;
         }
         return pos;
+    }
+
+    private static String rewritePgPatternOperatorChunk(String chunk) {
+        if (chunk.indexOf('~') < 0) {
+            return chunk;
+        }
+        String out = chunk;
+        // Longest operators first; PostgreSQL dumps LIKE/ILIKE/regex CHECKs
+        // using these internal operator spellings.
+        out = out.replace("!~~*", " NOT ILIKE ");
+        out = out.replace("!~~", " NOT LIKE ");
+        out = out.replace("~~*", " ILIKE ");
+        out = out.replace("~~", " LIKE ");
+        out = out.replace("!~ ", " NOT REGEXP ");
+        out = out.replace("~ ", " REGEXP ");
+        return out;
     }
 
     private static String transformOutsideQuotes(String sql,
