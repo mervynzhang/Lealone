@@ -342,9 +342,14 @@ public class PgDumpImportTest extends SqlAssertTestBase {
                             + "CREATE INDEX ff_a_idx ON app.ff_t(a) WITH (fillfactor='70');\n"
                             + "CREATE TABLE app.mv_base(id INT);\n"
                             + "CREATE MATERIALIZED VIEW app.mv AS SELECT id FROM app.mv_base WITH NO DATA;\n"
+                            + "ALTER MATERIALIZED VIEW app.mv OWNER TO postgres;\n"
                             + "REFRESH MATERIALIZED VIEW app.mv;\n"
                             + "COMMENT ON MATERIALIZED VIEW app.mv IS 'mv comment';\n"
+                            + "COMMENT ON COLUMN app.mv.id IS 'mv id comment';\n"
                             + "CREATE INDEX mv_idx ON app.mv(id);\n"
+                            + "CREATE SCHEMA other;\n"
+                            + "CREATE TABLE other.mv(id INT, code VARCHAR(10));\n"
+                            + "CREATE UNIQUE INDEX other_mv_code_uq ON other.mv(code);\n"
                             + "CREATE TABLE app.parent(id INT, code VARCHAR(10), "
                             + "CONSTRAINT parent_code_key UNIQUE(code));\n"
                             + "COMMENT ON INDEX app.parent_code_key IS 'code index';\n"
@@ -358,12 +363,16 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
                     + "WHERE INDEX_NAME='FF_A_IDX'");
             assertQueryEquals(0L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES "
-                    + "WHERE TABLE_NAME='MV'");
+                    + "WHERE TABLE_SCHEMA='APP' AND TABLE_NAME='MV'");
             executeUpdate("INSERT INTO app.parent VALUES (1, 'c1')");
             assertSqlFails("INSERT INTO app.parent VALUES (2, 'c1')");
             assertQueryEquals(0L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
                     + "WHERE INDEX_NAME='PI_K_ACTIVE'");
             assertQueryEquals(2L, "SELECT COUNT(*) FROM app.pi WHERE k='x'");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='OTHER_MV_CODE_UQ'");
+            executeUpdate("INSERT INTO other.mv VALUES (1, 'c')");
+            assertSqlFails("INSERT INTO other.mv VALUES (2, 'c')");
         } finally {
             cleanup();
             Files.deleteIfExists(file);
@@ -394,6 +403,92 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             cleanup();
             Files.deleteIfExists(file);
         }
+    }
+
+    @Test
+    public void importsDollarEdgesTableOptionsAndDeferrableIdentifiers() throws Exception {
+        Path file = Files.createTempFile("pgdump-dollar-edge-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.dq(id INT, c TEXT);\n"
+                            + "COMMENT ON TABLE app.dq IS $$comment has $tag$abc$tag$ inside$$;\n"
+                            + "CREATE TABLE app.dq2(id INT);\n"
+                            + "COMMENT ON TABLE app.dq2 IS $tag$hello $taX world$tag$;\n"
+                            + "CREATE TABLE app.dqdef(id INT, x TEXT DEFAULT $t$foo)bar$t$, y TEXT);\n"
+                            + "CREATE SEQUENCE app.dqs START WITH 1;\n"
+                            + "COMMENT ON SEQUENCE app.dqs IS $tag$seq; comment$tag$;\n"
+                            + "CREATE TABLE app.tfill(id INT) WITH (fillfactor='70');\n"
+                            + "CREATE TABLE app.tcheck(v INT);\n"
+                            + "ALTER TABLE app.tcheck ADD CONSTRAINT tcheck_ck CHECK (v > 0) NOT VALID;\n"
+                            + "COMMENT ON CONSTRAINT tcheck_ck ON app.tcheck IS 'ck comment';\n"
+                            + "CREATE TABLE app.tstat(set INT, statistics INT);\n"
+                            + "ALTER TABLE app.tstat ADD CONSTRAINT tstat_uq UNIQUE(set, statistics);\n"
+                            + "CREATE TABLE app.deft(id INT, deferrable INT);\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+            assertTrue(count > 0);
+            assertEquals("comment has $tag$abc$tag$ inside",
+                    queryString("SELECT REMARKS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='DQ'"));
+            assertEquals("hello $taX world",
+                    queryString("SELECT REMARKS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='DQ2'"));
+            assertQueryEquals(12, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='DQDEF' AND COLUMN_NAME='X'");
+            assertQueryEquals(12, "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='DQDEF' AND COLUMN_NAME='Y'");
+            assertEquals("seq; comment", queryString(
+                    "SELECT REMARKS FROM INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_NAME='DQS'"));
+            executeUpdate("INSERT INTO app.tcheck VALUES (1)");
+            assertSqlFails("INSERT INTO app.tcheck VALUES (-1)");
+            executeUpdate("INSERT INTO app.tstat VALUES (1, 2)");
+            assertSqlFails("INSERT INTO app.tstat VALUES (1, 2)");
+            executeUpdate("INSERT INTO app.deft VALUES (1, 2)");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM app.deft WHERE deferrable=2");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME='DEFT' AND COLUMN_NAME='DEFERRABLE'");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void importsHashIndexInExplicitTransactionAsBtree() throws Exception {
+        Path file = Files.createTempFile("pgdump-hash-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.ht(id INT PRIMARY KEY, a INT);\n"
+                            + "COPY app.ht (id, a) FROM stdin;\n"
+                            + "1\t10\n"
+                            + "2\t20\n"
+                            + "3\t10\n"
+                            + "\\.\n"
+                            + "CREATE INDEX ht_a_idx ON app.ht USING hash (a);\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            executeUpdate("BEGIN");
+            int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+            assertTrue(count > 0);
+            assertQueryEquals(2L, "SELECT COUNT(*) FROM app.ht WHERE a=10");
+            executeUpdate("COMMIT");
+            assertQueryEquals(2L, "SELECT COUNT(*) FROM app.ht WHERE a=10");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.INDEXES "
+                    + "WHERE INDEX_NAME='HT_A_IDX'");
+            executeUpdate("INSERT INTO app.ht VALUES (4, 10)");
+            assertQueryEquals(3L, "SELECT COUNT(*) FROM app.ht WHERE a=10");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
+    public void preservesLegacyBinaryStringSemantics() throws Exception {
+        assertQueryEquals(2L, "SELECT OCTET_LENGTH(CAST('0102' AS BINARY))");
+        assertSqlFails("SELECT CAST('ABCDEFGH' AS BINARY)");
+        assertQueryEquals(2L, "SELECT OCTET_LENGTH(CAST('0102' AS BINARY))");
     }
 
     @Test
@@ -475,7 +570,7 @@ public class PgDumpImportTest extends SqlAssertTestBase {
             executeUpdate("INSERT INTO app.bytea_default(id) VALUES (3)");
             assertArrayEquals(new byte[] { 0x00 },
                     queryBytes("SELECT b FROM app.bytea_default WHERE id=3"));
-            executeUpdate("INSERT INTO app.bytea_default(id, b) VALUES (4, '\\x0102')");
+            executeUpdate("INSERT INTO app.bytea_default(id, b) VALUES (4, X'0102')");
             assertArrayEquals(new byte[] { 0x01, 0x02 },
                     queryBytes("SELECT b FROM app.bytea_default WHERE id=4"));
 
@@ -590,6 +685,17 @@ public class PgDumpImportTest extends SqlAssertTestBase {
         dropQuietly("DROP TABLE IF EXISTS app.mv_base");
         dropQuietly("DROP TABLE IF EXISTS app.parent");
         dropQuietly("DROP TABLE IF EXISTS app.pi");
+        dropQuietly("DROP TABLE IF EXISTS app.dq");
+        dropQuietly("DROP TABLE IF EXISTS app.dq2");
+        dropQuietly("DROP TABLE IF EXISTS app.dqdef");
+        dropQuietly("DROP TABLE IF EXISTS app.tfill");
+        dropQuietly("DROP TABLE IF EXISTS app.tcheck");
+        dropQuietly("DROP TABLE IF EXISTS app.tstat");
+        dropQuietly("DROP TABLE IF EXISTS app.deft");
+        dropQuietly("DROP TABLE IF EXISTS app.ht");
+        dropQuietly("DROP SEQUENCE IF EXISTS app.dqs");
+        dropQuietly("DROP TABLE IF EXISTS other.mv");
+        dropQuietly("DROP SCHEMA IF EXISTS other");
         dropQuietly("DROP TABLE IF EXISTS app.dq");
         dropQuietly("DROP TABLE IF EXISTS app.tz");
         dropQuietly("DROP SEQUENCE IF EXISTS app.custom_seq");
