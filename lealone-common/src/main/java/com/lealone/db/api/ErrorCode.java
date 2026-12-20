@@ -119,6 +119,12 @@ public class ErrorCode {
     public static final int INVALID_DATETIME_CONSTANT_2 = 22007;
 
     /**
+     * The error with code <code>22004</code> is thrown when a NULL value is not
+     * allowed, for example by the PostgreSQL compatible error_on_null() function.
+     */
+    public static final int NULL_VALUE_NOT_ALLOWED = 22004;
+
+    /**
      * The error with code <code>22012</code> is thrown when trying to divide
      * a value by zero. Example:
      * <pre>
@@ -137,6 +143,13 @@ public class ErrorCode {
      * </pre>
      */
     public static final int DATA_CONVERSION_ERROR_1 = 22018;
+
+    /**
+     * The error with code <code>22023</code> is thrown when a function receives
+     * an invalid parameter value, for example an unrecognized encode format or
+     * invalid random() bounds.
+     */
+    public static final int INVALID_PARAMETER_VALUE = 22023;
 
     /**
      * The error with code <code>22025</code> is thrown when using an invalid

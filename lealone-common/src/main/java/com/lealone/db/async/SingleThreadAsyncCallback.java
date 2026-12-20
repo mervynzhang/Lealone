@@ -5,7 +5,11 @@
  */
 package com.lealone.db.async;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.api.ErrorCode;
 import com.lealone.db.scheduler.Scheduler;
 import com.lealone.db.scheduler.SchedulerThread;
 
@@ -16,8 +20,7 @@ public class SingleThreadAsyncCallback<T> extends AsyncCallback<T> {
     private AsyncHandler<T> successHandler;
     private AsyncHandler<Throwable> failureHandler;
     private volatile AsyncResult<T> asyncResult;
-    // 只有非调度线程真正在等的时候才需要加锁唤醒
-    private volatile Thread waitingThread;
+    private final CountDownLatch latch = new CountDownLatch(1);
 
     @Override
     protected T await(long timeoutMillis) {
@@ -28,59 +31,72 @@ public class SingleThreadAsyncCallback<T> extends AsyncCallback<T> {
         if (t instanceof SchedulerThread) {
             Scheduler scheduler = ((SchedulerThread) t).getScheduler();
             scheduler.await(this, timeoutMillis);
-            return getResult(asyncResult);
+            AsyncResult<T> ar = asyncResult;
+            if (ar == null)
+                throw newTimeoutException(timeoutMillis);
+            return getResult(ar);
         }
         // 非调度线程(比如JDBC客户端线程)不能用调度器等待，直接阻塞等待结果。
-        // 原来这里直接抛内部错误，服务端稍慢一点同步JDBC调用就会失败。
-        synchronized (this) {
-            waitingThread = t;
-            try {
-                long deadline = timeoutMillis > 0 ? System.currentTimeMillis() + timeoutMillis : 0;
-                while (asyncResult == null) {
-                    try {
-                        if (deadline == 0) {
-                            wait();
-                        } else {
-                            long remaining = deadline - System.currentTimeMillis();
-                            if (remaining <= 0)
-                                break;
-                            wait(remaining);
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
+        // 用 CountDownLatch 支持多个线程同时等待，也避免超时/中断后静默返回 null。
+        try {
+            if (timeoutMillis > 0) {
+                if (!latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                    AsyncResult<T> ar = asyncResult;
+                    if (ar == null)
+                        throw newTimeoutException(timeoutMillis);
+                    return getResult(ar);
                 }
-            } finally {
-                waitingThread = null;
+            } else {
+                latch.await();
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw DbException.convert(e);
         }
-        return asyncResult != null ? getResult(asyncResult) : null;
+        AsyncResult<T> ar = asyncResult;
+        return ar != null ? getResult(ar) : null;
+    }
+
+    private static DbException newTimeoutException(long timeoutMillis) {
+        return DbException.get(ErrorCode.NETWORK_TIMEOUT_1, "callback timeout: " + timeoutMillis + "ms");
     }
 
     @Override
     public Future<T> onSuccess(AsyncHandler<T> handler) {
-        successHandler = handler;
-        if (asyncResult != null && asyncResult.isSucceeded()) {
-            handler.handle(asyncResult.getResult());
+        AsyncResult<T> ar;
+        synchronized (this) {
+            successHandler = handler;
+            ar = asyncResult;
+        }
+        // 回调必须在锁外执行: handler 内部可能重入回调或等待其他锁
+        if (ar != null && ar.isSucceeded()) {
+            handler.handle(ar.getResult());
         }
         return this;
     }
 
     @Override
     public Future<T> onFailure(AsyncHandler<Throwable> handler) {
-        failureHandler = handler;
-        if (asyncResult != null && asyncResult.isFailed()) {
-            handler.handle(asyncResult.getCause());
+        AsyncResult<T> ar;
+        synchronized (this) {
+            failureHandler = handler;
+            ar = asyncResult;
+        }
+        if (ar != null && ar.isFailed()) {
+            handler.handle(ar.getCause());
         }
         return this;
     }
 
     @Override
     public Future<T> onComplete(AsyncResultHandler<T> handler) {
-        completeHandler = handler;
-        if (asyncResult != null) {
-            handler.handle(asyncResult);
+        AsyncResult<T> ar;
+        synchronized (this) {
+            completeHandler = handler;
+            ar = asyncResult;
+        }
+        if (ar != null) {
+            handler.handle(ar);
         }
         return this;
     }
@@ -97,20 +113,24 @@ public class SingleThreadAsyncCallback<T> extends AsyncCallback<T> {
 
     @Override
     public void setAsyncResult(AsyncResult<T> asyncResult) {
-        // 常见情况没有线程在等，直接用volatile写，不进管程
-        this.asyncResult = asyncResult;
-        if (waitingThread != null) {
-            synchronized (this) {
-                notifyAll();
-            }
+        AsyncResultHandler<T> complete;
+        AsyncHandler<T> success;
+        AsyncHandler<Throwable> failure;
+        synchronized (this) {
+            this.asyncResult = asyncResult;
+            complete = completeHandler;
+            success = successHandler;
+            failure = failureHandler;
         }
-        if (completeHandler != null)
-            completeHandler.handle(asyncResult);
+        // 先发布结果并唤醒等待者, 再在锁外执行回调, 避免 handler 阻塞/重入造成死锁
+        latch.countDown();
+        if (complete != null)
+            complete.handle(asyncResult);
 
-        if (successHandler != null && asyncResult != null && asyncResult.isSucceeded())
-            successHandler.handle(asyncResult.getResult());
+        if (success != null && asyncResult != null && asyncResult.isSucceeded())
+            success.handle(asyncResult.getResult());
 
-        if (failureHandler != null && asyncResult != null && asyncResult.isFailed())
-            failureHandler.handle(asyncResult.getCause());
+        if (failure != null && asyncResult != null && asyncResult.isFailed())
+            failure.handle(asyncResult.getCause());
     }
 }

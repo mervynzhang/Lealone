@@ -173,58 +173,102 @@ public class BackupManifest {
         out.closeEntry();
     }
 
+    public static boolean isValidEntryName(String name) {
+        if (name == null || name.length() == 0)
+            return false;
+        if (name.indexOf('\0') >= 0)
+            return false;
+        String n = name.replace('\\', '/');
+        if (n.startsWith("/") || n.endsWith("/"))
+            return false;
+        if (n.length() >= 2 && n.charAt(1) == ':')
+            return false;
+        String[] parts = n.split("/");
+        for (String p : parts) {
+            if (p.length() == 0 || ".".equals(p) || "..".equals(p))
+                return false;
+        }
+        return true;
+    }
+
     public static BackupManifest parse(byte[] bytes) {
         BackupManifest m = new BackupManifest();
         String text = new String(bytes, StandardCharsets.UTF_8);
         StringBuilder buff = new StringBuilder();
         String declaredId = null;
-        for (String line : text.split("\n")) {
-            if (line.isEmpty()) {
-                continue;
-            }
-            int pos = line.indexOf('=');
-            if (pos < 0) {
-                continue;
-            }
-            String key = line.substring(0, pos);
-            String value = line.substring(pos + 1);
-            if ("ID".equals(key)) {
-                declaredId = value;
-                continue;
-            }
-            buff.append(line).append('\n');
-            switch (key) {
-            case "TYPE":
-                m.type = value;
-                break;
-            case "BASE_ID":
-                m.baseId = value;
-                break;
-            case "CREATED":
-                m.created = Long.parseLong(value);
-                break;
-            case "ENTRY": {
-                String[] a = value.split("\t");
-                if (a.length >= 5) {
-                    m.addEntry(new Entry(a[0], Long.parseLong(a[1]), Long.parseLong(a[2]),
-                            Integer.parseInt(a[3]), Integer.parseInt(a[4])));
-                } else if (a.length >= 3) {
-                    m.addEntry(new Entry(a[0], Long.parseLong(a[1]), Long.parseLong(a[2])));
+        try {
+            for (String line : text.split("\n")) {
+                if (line.isEmpty()) {
+                    continue;
                 }
-                break;
+                int pos = line.indexOf('=');
+                if (pos < 0) {
+                    continue;
+                }
+                String key = line.substring(0, pos);
+                String value = line.substring(pos + 1);
+                if ("ID".equals(key)) {
+                    if (declaredId != null)
+                        throw DbException.getInternalError("backup manifest has duplicate id");
+                    declaredId = value;
+                    continue;
+                }
+                buff.append(line).append('\n');
+                switch (key) {
+                case "TYPE":
+                    m.type = value;
+                    break;
+                case "BASE_ID":
+                    m.baseId = value;
+                    break;
+                case "CREATED":
+                    m.created = Long.parseLong(value);
+                    break;
+                case "ENTRY": {
+                    String[] a = value.split("\t");
+                    if (a.length >= 5) {
+                        if (!isValidEntryName(a[0]))
+                            throw DbException.getInternalError("invalid entry name in backup manifest: " + a[0]);
+                        m.addEntry(new Entry(a[0], Long.parseLong(a[1]), Long.parseLong(a[2]),
+                                Integer.parseInt(a[3]), Integer.parseInt(a[4])));
+                    } else if (a.length >= 3) {
+                        if (!isValidEntryName(a[0]))
+                            throw DbException.getInternalError("invalid entry name in backup manifest: " + a[0]);
+                        m.addEntry(new Entry(a[0], Long.parseLong(a[1]), Long.parseLong(a[2])));
+                    } else {
+                        throw DbException.getInternalError("invalid entry in backup manifest: " + line);
+                    }
+                    break;
+                }
+                case "DEL":
+                    if (!isValidEntryName(value))
+                        throw DbException.getInternalError("invalid deleted entry name in backup manifest: " + value);
+                    m.deleted.add(value);
+                    break;
+                default:
+                    break;
+                }
             }
-            case "DEL":
-                m.deleted.add(value);
-                break;
-            default:
-                break;
-            }
+        } catch (NumberFormatException e) {
+            throw DbException.getInternalError("invalid number in backup manifest: " + e);
         }
         m.text = buff.toString();
         m.id = declaredId;
         // 校验清单本身没有被篡改
-        if (declaredId != null && !declaredId.equals(sha256(buff.toString().getBytes(StandardCharsets.UTF_8)))) {
+        if (declaredId == null || declaredId.isEmpty()) {
+            throw DbException.getInternalError("backup manifest has no id");
+        }
+        if (!declaredId.equals(sha256(buff.toString().getBytes(StandardCharsets.UTF_8)))) {
             throw DbException.getInternalError("backup manifest is corrupted, id mismatch");
+        }
+        if (TYPE_FULL.equals(m.type)) {
+            m.baseId = null;
+        } else if (TYPE_INCREMENTAL.equals(m.type)) {
+            if (m.baseId == null || m.baseId.isEmpty()) {
+                throw DbException.getInternalError("incremental backup manifest has no base id");
+            }
+        } else {
+            throw DbException.getInternalError("invalid backup manifest type: " + m.type);
         }
         return m;
     }

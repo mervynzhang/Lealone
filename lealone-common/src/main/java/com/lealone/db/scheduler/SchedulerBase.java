@@ -26,8 +26,15 @@ public abstract class SchedulerBase implements Scheduler {
     protected final String name;
 
     protected final long loopInterval;
-    protected boolean started;
-    protected boolean stopped;
+    protected volatile boolean started;
+    protected volatile boolean stopped;
+    protected volatile boolean startAttempted;
+    protected volatile boolean startSucceeded;
+    protected volatile boolean stopCompleted;
+
+    public static final int LIFECYCLE_NEVER_STARTED = 0;
+    public static final int LIFECYCLE_RUNNING = 1;
+    public static final int LIFECYCLE_STOPPED = 2;
 
     protected SchedulerThread thread;
     protected SchedulerFactory schedulerFactory;
@@ -88,15 +95,25 @@ public abstract class SchedulerBase implements Scheduler {
     public synchronized void start() {
         if (started)
             return;
-        thread.start();
         started = true;
         stopped = false;
+        startAttempted = true;
+        startSucceeded = false;
+        stopCompleted = false;
+        try {
+            thread.start();
+            startSucceeded = true;
+        } catch (Throwable t) {
+            started = false;
+            stopped = true;
+            throw t;
+        }
     }
 
     @Override
     public synchronized void stop() {
-        started = false;
         stopped = true;
+        started = false;
         wakeUp();
     }
 
@@ -112,6 +129,28 @@ public abstract class SchedulerBase implements Scheduler {
     @Override
     public boolean isStopped() {
         return stopped;
+    }
+
+    public boolean isStartAttempted() {
+        return startAttempted;
+    }
+
+    public boolean isStartSucceeded() {
+        return startSucceeded;
+    }
+
+    public boolean isStopCompleted() {
+        return stopCompleted;
+    }
+
+    public synchronized int getLifecycleState() {
+        if (stopped) {
+            return LIFECYCLE_STOPPED;
+        }
+        if (started) {
+            return LIFECYCLE_RUNNING;
+        }
+        return LIFECYCLE_NEVER_STARTED;
     }
 
     protected abstract void runTasks();
@@ -138,7 +177,11 @@ public abstract class SchedulerBase implements Scheduler {
                 handleException(getName() + ".runTasks exception", t);
             }
         }
-        onStopped();
+        try {
+            onStopped();
+        } finally {
+            stopCompleted = true;
+        }
     }
 
     @Override

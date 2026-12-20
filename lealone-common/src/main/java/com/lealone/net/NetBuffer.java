@@ -6,6 +6,7 @@
 package com.lealone.net;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.lealone.db.DataBuffer;
 
@@ -13,6 +14,11 @@ public class NetBuffer {
 
     protected DataBuffer dataBuffer;
     protected int packetCount;
+    private final ReentrantLock writeLock = new ReentrantLock();
+
+    public ReentrantLock getWriteLock() {
+        return writeLock;
+    }
 
     public NetBuffer(DataBuffer dataBuffer) {
         this.dataBuffer = dataBuffer;

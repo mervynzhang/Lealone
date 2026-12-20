@@ -250,12 +250,16 @@ public class DataBuffer {
      * @param s the string, must not be null
      * @return this
      * @throws NullPointerException if s is null
+     * @throws IllegalArgumentException if s is too long
      */
     public DataBuffer putChars(String s) {
         if (s == null) {
             throw new NullPointerException("s");
         }
         int len = s.length();
+        if (len > (Integer.MAX_VALUE >> 1)) {
+            throw new IllegalArgumentException("String is too long: " + len);
+        }
         ByteBuffer b = ensureCapacity(len << 1);
         for (int i = 0; i < len; i++) {
             b.putChar(s.charAt(i));

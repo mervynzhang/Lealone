@@ -13,6 +13,7 @@ import java.util.List;
 
 import com.lealone.common.util.MathUtils;
 import com.lealone.common.util.StatementBuilder;
+import com.lealone.common.util.Utils;
 import com.lealone.db.Constants;
 
 /**
@@ -125,9 +126,22 @@ public class ValueList extends Value {
     @Override
     public Object getObject() {
         int len = values.size();
-        Object[] list = (Object[]) Array.newInstance(componentType, len);
-        for (int i = 0; i < len; i++) {
-            list[i] = values.get(i).getObject();
+        Class<?> type = componentType;
+        if (type == null)
+            type = Object.class;
+        else if (type.isPrimitive())
+            type = Utils.getNonPrimitiveClass(type);
+        Object[] list;
+        try {
+            list = (Object[]) Array.newInstance(type, len);
+            for (int i = 0; i < len; i++) {
+                list[i] = values.get(i).getObject();
+            }
+        } catch (ArrayStoreException e) {
+            list = new Object[len];
+            for (int i = 0; i < len; i++) {
+                list[i] = values.get(i).getObject();
+            }
         }
         return Arrays.asList(list);
     }

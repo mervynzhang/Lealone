@@ -15,21 +15,68 @@ import java.util.List;
 import com.lealone.common.exceptions.DbException;
 import com.lealone.common.util.MathUtils;
 import com.lealone.common.util.StatementBuilder;
-import com.lealone.db.LocalDataHandler;
+import com.lealone.common.util.Utils;
 import com.lealone.db.Constants;
+import com.lealone.db.DataHandler;
+import com.lealone.db.LocalDataHandler;
+
+/**
+ * Holds the nullable Value-returning get(DataHandler, java.sql.Array) method so
+ * code compiled against that historical descriptor can still link, while
+ * ValueArray keeps the public ValueArray-returning legacy signature.
+ */
+abstract class ValueArrayBase extends Value {
+    public static Value get(DataHandler dataHandler, java.sql.Array array) {
+        return ValueArray.getNullable(dataHandler, array);
+    }
+}
 
 /**
  * Implementation of the ARRAY data type.
  */
-public class ValueArray extends Value {
+public class ValueArray extends ValueArrayBase {
 
     private final Class<?> componentType;
     private final Value[] values;
     private int hash;
 
     private ValueArray(Class<?> componentType, Value[] list) {
-        this.componentType = componentType;
+        this.componentType = normalizeComponentType(componentType, list);
         this.values = list;
+    }
+
+    // 只有所有转换后的元素都能安全放进该组件类型的数组时才保留组件类型,
+    // 否则退回 Object.class, 避免 getObject() 时出现 ArrayStoreException/IllegalArgumentException
+    private static Class<?> normalizeComponentType(Class<?> componentType, Value[] list) {
+        if (componentType == null)
+            return Object.class;
+        if (componentType == Object.class || list == null || list.length == 0)
+            return componentType;
+        boolean primitive = componentType.isPrimitive();
+        Class<?> expected = primitive ? Utils.getNonPrimitiveClass(componentType) : componentType;
+        for (Value v : list) {
+            if (v == null || v.getType() == Value.NULL) {
+                if (primitive)
+                    return Object.class;
+                continue;
+            }
+            Object o;
+            try {
+                o = v.getObject();
+            } catch (RuntimeException e) {
+                return Object.class;
+            }
+            if (o == null) {
+                if (primitive)
+                    return Object.class;
+            } else if (primitive) {
+                if (o.getClass() != expected)
+                    return Object.class;
+            } else if (!componentType.isAssignableFrom(o.getClass())) {
+                return Object.class;
+            }
+        }
+        return componentType;
     }
 
     private ValueArray(Value[] list) {
@@ -48,24 +95,49 @@ public class ValueArray extends Value {
     }
 
     public static ValueArray get(java.sql.Array array) {
+        return get(new LocalDataHandler(), array);
+    }
+
+    public static ValueArray get(DataHandler dataHandler, java.sql.Array array) {
+        Value v = getNullable(dataHandler, array);
+        if (v instanceof ValueArray)
+            return (ValueArray) v;
+        // 旧的ValueArray返回类型无法表示 SQL NULL，两个旧重载统一返回空数组；
+        // 需要 SQL NULL 语义的调用方使用 getNullable
+        return new ValueArray(new Value[0]);
+    }
+
+    /**
+     * Get an array value or SQL NULL for a java.sql.Array. Unlike the legacy
+     * ValueArray-returning overloads this method can represent SQL NULL.
+     */
+    public static Value getNullable(java.sql.Array array) {
+        return getNullable(new LocalDataHandler(), array);
+    }
+
+    public static Value getNullable(DataHandler dataHandler, java.sql.Array array) {
+        if (array == null)
+            return ValueNull.INSTANCE;
+        if (dataHandler == null)
+            dataHandler = new LocalDataHandler();
         try {
             Object arrayObject = array.getArray();
             if (arrayObject == null)
-                return new ValueArray(new Value[0]);
+                return ValueNull.INSTANCE;
             // 用反射按下标取元素: 基本类型数组(int[]/boolean[]...)不能直接强转成 Object[]，
             // 元素为 null 时也不能调 toString()
-            int size = java.lang.reflect.Array.getLength(arrayObject);
+            int size = Array.getLength(arrayObject);
             Value[] values = new Value[size];
-            LocalDataHandler dataHandler = new LocalDataHandler();
             for (int i = 0; i < size; i++) {
                 // 按元素自己的 Java 类型转换, 不要把 int/boolean/日期都变成字符串
-                values[i] = DataType.convertToValue(dataHandler, java.lang.reflect.Array.get(arrayObject, i),
-                        Value.UNKNOWN);
+                values[i] = DataType.convertToValue(dataHandler, Array.get(arrayObject, i), Value.UNKNOWN);
             }
-            return new ValueArray(values);
+            Class<?> componentType = arrayObject.getClass().getComponentType();
+            return get(componentType != null ? componentType : Object.class, values);
         } catch (SQLException e) {
             throw DbException.convert(e);
         }
+        // 不能释放调用方传入的 java.sql.Array, 它的生命周期由调用方管理
     }
 
     /**
@@ -148,11 +220,19 @@ public class ValueArray extends Value {
     @Override
     public Object getObject() {
         int len = values.length;
-        Object[] list = (Object[]) Array.newInstance(componentType, len);
-        for (int i = 0; i < len; i++) {
-            list[i] = values[i].getObject();
+        try {
+            Object list = Array.newInstance(componentType, len);
+            for (int i = 0; i < len; i++) {
+                Array.set(list, i, values[i].getObject());
+            }
+            return list;
+        } catch (IllegalArgumentException | ArrayStoreException e) {
+            Object[] list = new Object[len];
+            for (int i = 0; i < len; i++) {
+                list[i] = values[i].getObject();
+            }
+            return list;
         }
-        return list;
     }
 
     @Override

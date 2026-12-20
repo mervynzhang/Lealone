@@ -104,7 +104,8 @@ public class ValueMap extends Value {
         StatementBuilder buff = new StatementBuilder("{");
         for (Entry<Value, Value> e : map.entrySet()) {
             buff.appendExceptFirst(",");
-            buff.append(quote(e.getKey().getString())).append(':').append(jsonValue(e.getValue()));
+            String key = e.getKey().getString();
+            buff.append(quote(key == null ? "null" : key)).append(':').append(jsonValue(e.getValue()));
         }
         return buff.append('}').toString();
     }
@@ -114,14 +115,18 @@ public class ValueMap extends Value {
         case Value.NULL:
             return "null";
         case Value.BOOLEAN:
+            return v.getBoolean() ? "true" : "false";
         case Value.BYTE:
         case Value.SHORT:
         case Value.INT:
         case Value.LONG:
-        case Value.FLOAT:
-        case Value.DOUBLE:
         case Value.DECIMAL:
             return v.getString();
+        case Value.FLOAT:
+        case Value.DOUBLE: {
+            double d = v.getDouble();
+            return Double.isFinite(d) ? v.getString() : "null";
+        }
         case Value.MAP:
             // 嵌套的Map要按JSON对象输出, 不能整个压成一个带引号的字符串
             return ((ValueMap) v).getJson();
@@ -147,6 +152,8 @@ public class ValueMap extends Value {
     }
 
     private static String quote(String s) {
+        if (s == null)
+            return "\"null\"";
         StringBuilder b = new StringBuilder(s.length() + 2).append('"');
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);

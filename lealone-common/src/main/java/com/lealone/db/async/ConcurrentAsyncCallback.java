@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.lealone.common.exceptions.DbException;
+import com.lealone.db.api.ErrorCode;
 import com.lealone.db.scheduler.Scheduler;
 import com.lealone.db.scheduler.SchedulerThread;
 
@@ -32,58 +33,93 @@ public class ConcurrentAsyncCallback<T> extends AsyncCallback<T> {
 
     @Override
     protected T await(long timeoutMillis) {
-        if (asyncResult != null)
-            return getResult(asyncResult);
+        AsyncResult<T> ar = asyncResult;
+        if (ar != null)
+            return getResult(ar);
         Thread t = Thread.currentThread();
         if (t instanceof SchedulerThread) {
             Scheduler scheduler = ((SchedulerThread) t).getScheduler();
             scheduler.await(this, timeoutMillis);
-            return getResult(asyncResult);
+            ar = asyncResult;
+            if (ar == null)
+                throw newTimeoutException(timeoutMillis);
+            return getResult(ar);
         }
-        if (latchObjectRef.compareAndSet(null, new LatchObject(new CountDownLatch(1)))) {
-            CountDownLatch latch = latchObjectRef.get().latch;
+        CountDownLatch latch = getOrCreateLatch();
+        if (latch != null) {
             try {
-                if (timeoutMillis > 0)
-                    latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
-                else
+                if (timeoutMillis > 0) {
+                    if (!latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                        ar = asyncResult;
+                        if (ar == null)
+                            throw newTimeoutException(timeoutMillis);
+                        return getResult(ar);
+                    }
+                } else {
                     latch.await();
-                if (asyncResult != null && asyncResult.isFailed())
-                    throw DbException.convert(asyncResult.getCause());
+                }
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw DbException.convert(e);
             }
-            if (asyncResult != null)
-                return asyncResult.getResult();
-            else
-                return null;
-        } else {
-            return getResult(asyncResult);
         }
+        ar = asyncResult;
+        if (ar == null)
+            throw newTimeoutException(timeoutMillis);
+        return getResult(ar);
+    }
+
+    private static DbException newTimeoutException(long timeoutMillis) {
+        return DbException.get(ErrorCode.NETWORK_TIMEOUT_1,
+                "callback timeout: " + timeoutMillis + "ms");
+    }
+
+    private CountDownLatch getOrCreateLatch() {
+        LatchObject lo = latchObjectRef.get();
+        if (lo != null)
+            return lo.latch;
+        LatchObject newLo = new LatchObject(new CountDownLatch(1));
+        if (latchObjectRef.compareAndSet(null, newLo))
+            return newLo.latch;
+        lo = latchObjectRef.get();
+        return lo != null ? lo.latch : null;
     }
 
     @Override
-    public synchronized Future<T> onSuccess(AsyncHandler<T> handler) {
-        successHandler = handler;
-        if (asyncResult != null && asyncResult.isSucceeded()) {
-            handler.handle(asyncResult.getResult());
+    public Future<T> onSuccess(AsyncHandler<T> handler) {
+        AsyncResult<T> ar;
+        synchronized (this) {
+            successHandler = handler;
+            ar = asyncResult;
+        }
+        if (ar != null && ar.isSucceeded()) {
+            handler.handle(ar.getResult());
         }
         return this;
     }
 
     @Override
-    public synchronized Future<T> onFailure(AsyncHandler<Throwable> handler) {
-        failureHandler = handler;
-        if (asyncResult != null && asyncResult.isFailed()) {
-            handler.handle(asyncResult.getCause());
+    public Future<T> onFailure(AsyncHandler<Throwable> handler) {
+        AsyncResult<T> ar;
+        synchronized (this) {
+            failureHandler = handler;
+            ar = asyncResult;
+        }
+        if (ar != null && ar.isFailed()) {
+            handler.handle(ar.getCause());
         }
         return this;
     }
 
     @Override
-    public synchronized Future<T> onComplete(AsyncResultHandler<T> handler) {
-        completeHandler = handler;
-        if (asyncResult != null) {
-            handler.handle(asyncResult);
+    public Future<T> onComplete(AsyncResultHandler<T> handler) {
+        AsyncResult<T> ar;
+        synchronized (this) {
+            completeHandler = handler;
+            ar = asyncResult;
+        }
+        if (ar != null) {
+            handler.handle(ar);
         }
         return this;
     }
@@ -101,22 +137,26 @@ public class ConcurrentAsyncCallback<T> extends AsyncCallback<T> {
     }
 
     @Override
-    public synchronized void setAsyncResult(AsyncResult<T> asyncResult) { // 复制集群场景可能会调用多次
-        this.asyncResult = asyncResult;
-        try {
-            if (completeHandler != null) {
-                completeHandler.handle(asyncResult);
-            }
-
-            if (successHandler != null && asyncResult != null && asyncResult.isSucceeded()) {
-                successHandler.handle(asyncResult.getResult());
-            }
-
-            if (failureHandler != null && asyncResult != null && asyncResult.isFailed()) {
-                failureHandler.handle(asyncResult.getCause());
-            }
-        } finally {
-            countDown();
+    public void setAsyncResult(AsyncResult<T> asyncResult) { // 复制集群场景可能会调用多次
+        AsyncResultHandler<T> complete;
+        AsyncHandler<T> success;
+        AsyncHandler<Throwable> failure;
+        synchronized (this) {
+            this.asyncResult = asyncResult;
+            complete = completeHandler;
+            success = successHandler;
+            failure = failureHandler;
+        }
+        // 先在锁外发布并唤醒等待者, 再在锁外执行回调, 避免 handler 阻塞/重入造成死锁
+        countDown();
+        if (complete != null) {
+            complete.handle(asyncResult);
+        }
+        if (success != null && asyncResult != null && asyncResult.isSucceeded()) {
+            success.handle(asyncResult.getResult());
+        }
+        if (failure != null && asyncResult != null && asyncResult.isFailed()) {
+            failure.handle(asyncResult.getCause());
         }
     }
 

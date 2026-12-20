@@ -60,6 +60,116 @@ public class ValueUuid extends Value {
         return new ValueUuid(high, low);
     }
 
+    private static long lastV7TimeMillis;
+    private static int lastV7RandA;
+
+    /**
+     * Create a new UUID version 7 (Unix epoch time based, RFC 9562).
+     *
+     * @return the new UUID
+     */
+    public static ValueUuid getNewV7() {
+        long millis = System.currentTimeMillis();
+        int randA;
+        synchronized (ValueUuid.class) {
+            if (millis > lastV7TimeMillis) {
+                lastV7TimeMillis = millis;
+                lastV7RandA = (int) (MathUtils.secureRandomLong() & 0x0fffL);
+            } else {
+                lastV7RandA++;
+                if (lastV7RandA > 0x0fff) {
+                    lastV7TimeMillis++;
+                    lastV7RandA = 0;
+                }
+            }
+            millis = lastV7TimeMillis;
+            randA = lastV7RandA;
+        }
+        long high = ((millis & 0xffffffffffffL) << 16) | 0x7000L | (randA & 0x0fffL);
+        long low = MathUtils.secureRandomLong();
+        low = (low & 0x3fffffffffffffffL) | 0x8000000000000000L;
+        return new ValueUuid(high, low);
+    }
+
+    private static final long GREGORIAN_TO_UNIX_MILLIS = 12219292800000L;
+    private static final long GREGORIAN_TO_UNIX_MICROS = GREGORIAN_TO_UNIX_MILLIS * 1000L;
+
+    /**
+     * Whether this UUID uses the RFC 9562 variant (10xx).
+     *
+     * @return true if the variant bits are 10
+     */
+    public boolean hasRfcVariant() {
+        return (low >>> 62) == 2L;
+    }
+
+    /**
+     * Extract the UUID version field. Returns -1 for non-RFC variants.
+     *
+     * @return the version (0-15), or -1 if not in RFC variant
+     */
+    public int extractVersion() {
+        if (!hasRfcVariant()) {
+            return -1;
+        }
+        return (int) ((high >>> 12) & 0x0fL);
+    }
+
+    private long extractV1Ticks() {
+        // UUID version 1 stores 60-bit 100-nanosecond intervals since 1582-10-15.
+        byte[] data = getBytes();
+        return ((long) (data[0] & 0xff) << 24)
+                | ((long) (data[1] & 0xff) << 16)
+                | ((long) (data[2] & 0xff) << 8)
+                | (long) (data[3] & 0xff)
+                | ((long) (data[4] & 0xff) << 40)
+                | ((long) (data[5] & 0xff) << 32)
+                | ((long) (data[6] & 0x0f) << 56)
+                | ((long) (data[7] & 0xff) << 48);
+    }
+
+    /**
+     * Extract the Unix epoch timestamp in milliseconds from a version 1 or 7 UUID.
+     *
+     * @return the timestamp in milliseconds, or null if the variant is invalid or
+     *         the version does not contain a timestamp
+     */
+    public Long extractTimestampMillis() {
+        if (!hasRfcVariant()) {
+            return null;
+        }
+        int version = (int) ((high >>> 12) & 0x0fL);
+        if (version == 7) {
+            return high >>> 16;
+        }
+        if (version == 1) {
+            return extractV1Ticks() / 10000L - GREGORIAN_TO_UNIX_MILLIS;
+        }
+        return null;
+    }
+
+    /**
+     * Extract the Unix epoch timestamp in microseconds from a version 1 or 7 UUID.
+     * Version 1 timestamps are stored in 100-nanosecond ticks; like PostgreSQL we
+     * retain their microsecond precision instead of truncating to milliseconds.
+     *
+     * @return the timestamp in microseconds, or null if the variant is invalid or
+     *         the version does not contain a timestamp
+     */
+    public Long extractTimestampMicros() {
+        if (!hasRfcVariant()) {
+            return null;
+        }
+        int version = (int) ((high >>> 12) & 0x0fL);
+        if (version == 7) {
+            return (high >>> 16) * 1000L;
+        }
+        if (version == 1) {
+            return extractV1Ticks() / 10L - GREGORIAN_TO_UNIX_MICROS;
+        }
+        return null;
+    }
+
     /**
      * Get or create a UUID for the given 16 bytes.
      *

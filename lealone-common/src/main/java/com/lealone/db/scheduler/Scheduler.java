@@ -46,6 +46,22 @@ public interface Scheduler extends AsyncTaskHandler, Runnable {
 
     boolean isStopped();
 
+    default boolean isStartSucceeded() {
+        return isStarted();
+    }
+
+    default boolean isStopCompleted() {
+        return false;
+    }
+
+    default int getLifecycleState() {
+        if (isStopped()) {
+            return SchedulerBase.LIFECYCLE_STOPPED;
+        }
+        return isStarted() ? SchedulerBase.LIFECYCLE_RUNNING
+                : SchedulerBase.LIFECYCLE_NEVER_STARTED;
+    }
+
     void wakeUp();
 
     <T> AsyncResult<T> await(AsyncCallback<T> ac, long timeoutMillis);

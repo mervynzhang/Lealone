@@ -10,6 +10,8 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.zip.ZipOutputStream;
 
+import com.lealone.common.exceptions.DbException;
+
 // 备份过程中收集条目信息，最后写入manifest；有基准包时只写新增或变化的文件，并算出删除清单
 public class BackupContext {
 
@@ -57,6 +59,10 @@ public class BackupContext {
 
     public void finish() throws IOException {
         if (base != null) {
+            if (base.isIncremental()) {
+                throw DbException.getUnsupportedException(
+                        "incremental backup cannot be based on an incremental backup");
+            }
             result.setIncremental(base.getId());
             for (BackupManifest.Entry e : base.getEntries()) {
                 if (!present.contains(e.name)) {

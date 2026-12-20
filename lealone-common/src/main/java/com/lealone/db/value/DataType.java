@@ -500,16 +500,21 @@ public class DataType {
                 if (array == null) {
                     return ValueNull.INSTANCE;
                 }
-                Object[] list = (Object[]) array.getArray();
-                if (list == null) {
+                Object arrayObject = array.getArray();
+                if (arrayObject == null) {
                     return ValueNull.INSTANCE;
                 }
-                int len = list.length;
+                int len = java.lang.reflect.Array.getLength(arrayObject);
                 Value[] values = new Value[len];
+                DataHandler dataHandler = session != null ? session.getDataHandler() : null;
                 for (int i = 0; i < len; i++) {
-                    values[i] = DataType.convertToValue(session, list[i], Value.NULL);
+                    Object element = java.lang.reflect.Array.get(arrayObject, i);
+                    values[i] = dataHandler != null
+                            ? DataType.convertToValue(dataHandler, element, Value.NULL)
+                            : DataType.convertToValue(element, Value.NULL);
                 }
-                v = ValueArray.get(values);
+                Class<?> componentType = arrayObject.getClass().getComponentType();
+                v = ValueArray.get(componentType != null ? componentType : Object.class, values);
                 break;
             }
             case Value.RESULT_SET: {
@@ -899,10 +904,18 @@ public class DataType {
                 v[i] = convertToValue(dataHandler, o[i], type);
             }
             return ValueArray.get(x.getClass().getComponentType(), v);
+        } else if (x.getClass().isArray()) {
+            // 基本类型数组(int[]/boolean[]...)不能强转成 Object[]
+            int len = java.lang.reflect.Array.getLength(x);
+            Value[] v = new Value[len];
+            for (int i = 0; i < len; i++) {
+                v[i] = convertToValue(dataHandler, java.lang.reflect.Array.get(x, i), type);
+            }
+            return ValueArray.get(x.getClass().getComponentType(), v);
         } else if (x instanceof Character) {
             return ValueStringFixed.get(((Character) x).toString());
         } else if (x instanceof java.sql.Array) {
-            return ValueArray.get((java.sql.Array) x);
+            return ValueArray.getNullable(dataHandler, (java.sql.Array) x);
         } else if (x instanceof List) {
             return ValueList.get((List<?>) x);
         } else if (x instanceof Set) {

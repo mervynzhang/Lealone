@@ -24,6 +24,8 @@ import com.lealone.db.DataHandler;
 public class FileStorageInputStream extends InputStream {
 
     private static final Logger logger = LoggerFactory.getLogger(FileStorageInputStream.class);
+    // 单个block解压后的大小上限，避免损坏文件/错误密码解出的垃圾长度导致巨大内存分配
+    private static final int MAX_BLOCK_SIZE = 16 * 1024 * 1024;
 
     private FileStorage fileStorage;
     private final boolean alwaysClose;
@@ -145,7 +147,8 @@ public class FileStorageInputStream extends InputStream {
         // 不能按这个垃圾长度去分配内存，那样会抛OutOfMemoryError，整个数据库都会被强行关闭
         long available = fileStorage.length() - fileStorage.getFilePointer()
                 + Constants.FILE_BLOCK_SIZE;
-        if (remainingInBuffer < 0 || remainingInBuffer > available) {
+        if (remainingInBuffer < 0 || remainingInBuffer > available
+                || remainingInBuffer > MAX_BLOCK_SIZE) {
             // 块长度落在文件范围外: 文件损坏, 或者加密文件的密码不对(块头解出来是垃圾)。
             // 这里仍然按"读到末尾"处理(调用方 RUNSCRIPT 有自己的密码标记校验, 会报明确的加密错误;
             // 其它调用方拿到短读也不会崩), 但不能一声不响: 数据被截断必须留痕, 否则
@@ -171,6 +174,12 @@ public class FileStorageInputStream extends InputStream {
         page.getInt();
         if (compress != null) {
             int uncompressed = page.getInt();
+            if (uncompressed < 0 || uncompressed > MAX_BLOCK_SIZE) {
+                logger.warn("Uncompressed block length {} is out of range, file: {}",
+                        uncompressed, fileStorage.getFileName());
+                close();
+                return;
+            }
             byte[] buff = DataUtils.newBytes(remainingInBuffer);
             page.read(buff, 0, remainingInBuffer);
             page.reset();

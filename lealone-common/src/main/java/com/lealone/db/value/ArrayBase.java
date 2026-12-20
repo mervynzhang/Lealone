@@ -231,6 +231,8 @@ public abstract class ArrayBase extends TraceObject implements Array {
         rs.addColumn("INDEX", Types.BIGINT, 0, 0);
         // TODO array result set: there are multiple data types possible
         rs.addColumn("VALUE", Types.NULL, 0, 0);
+        if (array == null)
+            return rs;
         for (int i = 0; i < array.length; i++) {
             rs.addRow(Long.valueOf(offset + i + 1), array[i]);
         }
@@ -244,11 +246,27 @@ public abstract class ArrayBase extends TraceObject implements Array {
     }
 
     private Object[] get() {
-        return (Object[]) value.convertTo(Value.ARRAY).getObject();
+        Value arrayValue = value.convertTo(Value.ARRAY);
+        if (arrayValue == null || arrayValue.getType() == Value.NULL)
+            return null;
+        Object array = arrayValue.getObject();
+        if (array == null)
+            return null;
+        if (array instanceof Object[])
+            return (Object[]) array;
+        // 基本类型数组(int[]/boolean[]...)不能强转成 Object[]
+        int len = java.lang.reflect.Array.getLength(array);
+        Object[] list = new Object[len];
+        for (int i = 0; i < len; i++) {
+            list[i] = java.lang.reflect.Array.get(array, i);
+        }
+        return list;
     }
 
     private Object[] get(long index, int count) {
         Object[] array = get();
+        if (array == null)
+            return null;
         if (count < 0 || count > array.length) {
             throw DbException.getInvalidValueException("count (1.." + array.length + ")", count);
         }
