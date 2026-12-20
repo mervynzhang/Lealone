@@ -2732,6 +2732,13 @@ public class ServerSession extends SessionBase implements InternalSession {
         this.yieldableCommand = yieldableCommand;
     }
 
+    public void endYieldableCommandIfMatch(PreparedSQLStatement.Yieldable<?> yieldable) {
+        YieldableCommand c = yieldableCommand;
+        if (c != null && c.getYieldable() == yieldable) {
+            endYieldableCommand();
+        }
+    }
+
     /**
      * Whether there is a real in-flight yieldable statement. Unlike
      * getYieldableCommand(), this is false when the session only holds the
@@ -2804,6 +2811,10 @@ public class ServerSession extends SessionBase implements InternalSession {
     public YieldableCommand getYieldableCommand(boolean checkTimeout, TimeoutListener timeoutListener) {
         if (yieldableCommand == null)
             return null;
+        if (yieldableCommand.getYieldable().isStopped()) {
+            endYieldableCommand();
+            return null;
+        }
         if (cancelAt != 0 && System.currentTimeMillis() >= cancelAt
                 && (sessionStatus == SessionStatus.WAITING
                         || sessionStatus == SessionStatus.RETRYING_RETURN_ACK)) {

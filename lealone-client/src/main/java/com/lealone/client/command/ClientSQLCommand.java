@@ -31,7 +31,7 @@ public class ClientSQLCommand implements SQLCommand {
     protected ClientSession session;
     protected final String sql;
     protected int fetchSize;
-    protected int commandId;
+    protected volatile int commandId;
     protected boolean isQuery;
 
     public ClientSQLCommand(ClientSession session, String sql, int fetchSize) {
