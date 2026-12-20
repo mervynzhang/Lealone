@@ -62,6 +62,13 @@ public class DbException extends RuntimeException {
         return current == null || current == owner;
     }
 
+    public static String limitErrorMessage(String message) {
+        if (message == null || !isErrorSqlLimitActive() || message.length() <= ERROR_SQL_LIMIT) {
+            return message;
+        }
+        return message.substring(0, ERROR_SQL_LIMIT) + "...";
+    }
+
     public static String limitErrorSql(String sql) {
         if (sql == null || !isErrorSqlLimitActive() || sql.length() <= ERROR_SQL_LIMIT) {
             return sql;
@@ -430,6 +437,11 @@ public class DbException extends RuntimeException {
      */
     private static JdbcSQLException getJdbcSQLException(int errorCode, Throwable cause,
             String... params) {
+        if (isErrorSqlLimitActive() && params != null) {
+            for (int i = 0; i < params.length; i++) {
+                params[i] = limitErrorMessage(params[i]);
+            }
+        }
         String sqlState = ErrorCode.getState(errorCode);
         String message = translate(sqlState, params);
         return new JdbcSQLException(message, null, sqlState, errorCode, cause, null);

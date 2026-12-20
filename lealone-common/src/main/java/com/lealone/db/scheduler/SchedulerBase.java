@@ -268,7 +268,9 @@ public abstract class SchedulerBase implements Scheduler {
         AsyncPeriodicTask task = periodicTasks.getHead();
         while (task != null) {
             try {
-                task.resetLast();
+                if (task.isPrompt()) {
+                    task.resetLast();
+                }
                 task.run();
             } catch (Throwable t) {
                 handleException("Failed to run periodic task: " + task, t);

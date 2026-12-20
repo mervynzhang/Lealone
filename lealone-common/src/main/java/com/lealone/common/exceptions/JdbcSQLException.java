@@ -43,7 +43,7 @@ public class JdbcSQLException extends SQLException {
     public JdbcSQLException(String message, String sql, String state, int errorCode, Throwable cause,
             String stackTrace) {
         super(message, state, errorCode, cause);
-        this.originalMessage = message;
+        this.originalMessage = DbException.limitErrorMessage(message);
         this.cause = cause;
         this.stackTrace = stackTrace;
         setSQL(sql, false);
