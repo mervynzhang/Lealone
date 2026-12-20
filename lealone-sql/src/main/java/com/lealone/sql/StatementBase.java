@@ -409,6 +409,7 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
 
     @Override
     public void cancel() {
+        session.cancel();
     }
 
     /**

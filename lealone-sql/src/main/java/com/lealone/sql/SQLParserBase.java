@@ -2362,9 +2362,40 @@ public class SQLParserBase implements SQLParser {
     }
 
     protected void setSQL(StatementBase command, String start, int startIndex) {
-        String sql = originalSQL.substring(startIndex, lastParseIndex).trim();
-        if (start != null) {
-            sql = start + " " + sql;
+        int end = lastParseIndex;
+        while (end > startIndex && Character.isWhitespace(originalSQL.charAt(end - 1))) {
+            end--;
+        }
+        String sql;
+        boolean wholeStatement = startIndex == 0 && end >= originalSQL.length() - 1
+                && (originalSQL.isEmpty() || originalSQL.charAt(originalSQL.length() - 1) != ';');
+        if (start == null && wholeStatement) {
+            sql = originalSQL;
+        } else if (start != null && wholeStatement
+                && originalSQL.regionMatches(true, 0, start, 0, start.length())
+                && start.length() < originalSQL.length()
+                && Character.isWhitespace(originalSQL.charAt(start.length()))) {
+            sql = originalSQL;
+        } else if (start != null && end >= originalSQL.length() - 1
+                && (originalSQL.isEmpty() || originalSQL.charAt(originalSQL.length() - 1) != ';')
+                && startIndex > 0 && start.length() <= startIndex
+                && originalSQL.regionMatches(true, 0, start, 0, start.length())
+                && start.length() < originalSQL.length()
+                && Character.isWhitespace(originalSQL.charAt(start.length()))) {
+            int p = start.length();
+            while (p < startIndex && Character.isWhitespace(originalSQL.charAt(p))) {
+                p++;
+            }
+            sql = p == startIndex ? originalSQL
+                    : originalSQL.substring(startIndex, end).trim();
+            if (sql != originalSQL && start != null) {
+                sql = start + " " + sql;
+            }
+        } else {
+            sql = originalSQL.substring(startIndex, end).trim();
+            if (start != null) {
+                sql = start + " " + sql;
+            }
         }
         command.setSQL(sql);
     }
