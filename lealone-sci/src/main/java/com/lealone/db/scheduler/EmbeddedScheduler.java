@@ -136,7 +136,10 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
             po = pageOperations.poll();
         }
         while (po != null) {
+            Session oldSession = getCurrentSession();
+            Session oldThreadSession = SchedulerThread.pushCurrentSession(po.getSession());
             try {
+                setCurrentSession(po.getSession());
                 PageOperationResult result = po.run(this);
                 if (result == PageOperationResult.LOCKED) {
                     lockedPageOperation = po;
@@ -147,6 +150,9 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                 }
             } catch (Throwable t) {
                 handleException("Failed to run page operation: " + po, t);
+            } finally {
+                SchedulerThread.restoreCurrentSession(oldThreadSession);
+                setCurrentSession(oldSession);
             }
             pageOperationSize.decrementAndGet();
             po = pageOperations.poll();
@@ -206,6 +212,7 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
 
         private void runTask(AsyncTask task) {
             Session old = scheduler.getCurrentSession();
+            Session oldThreadSession = SchedulerThread.pushCurrentSession(session);
             scheduler.setCurrentSession(session);
             try {
                 task.run();
@@ -214,6 +221,7 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                         "Failed to run async session task: " + task + ", session id: " + getSessionId(),
                         t);
             } finally {
+                SchedulerThread.restoreCurrentSession(oldThreadSession);
                 scheduler.setCurrentSession(old);
             }
         }
@@ -247,7 +255,15 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
 
     @Override
     public <T> AsyncResult<T> await(AsyncCallback<T> ac, long timeoutMillis) {
-        return executeNextStatement(ac, timeoutMillis);
+        // While a command synchronously awaits a nested query/result on the
+        // scheduler thread, never re-enter its own suspended YieldableCommand.
+        Session excluded = getCurrentSession();
+        addExcludedSession(excluded);
+        try {
+            return executeNextStatement(ac, timeoutMillis);
+        } finally {
+            removeExcludedSession(excluded);
+        }
     }
 
     private static long deadlineNanos(long timeoutMillis) {
@@ -343,8 +359,10 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                     }
                 }
             }
+            Session oldSession = getCurrentSession();
+            Session oldThreadSession = SchedulerThread.pushCurrentSession(c.getSession());
             try {
-                currentSession = c.getSession();
+                setCurrentSession(c.getSession());
                 c.run();
 
                 if (ac != null) {
@@ -354,6 +372,9 @@ public class EmbeddedScheduler extends InternalSchedulerBase {
                 }
             } catch (Throwable t) {
                 handleException("Failed to execute statement: " + c, t);
+            } finally {
+                SchedulerThread.restoreCurrentSession(oldThreadSession);
+                setCurrentSession(oldSession);
             }
         }
     }

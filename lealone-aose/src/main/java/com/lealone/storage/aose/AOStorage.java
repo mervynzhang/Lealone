@@ -7,6 +7,8 @@ package com.lealone.storage.aose;
 
 import java.io.InputStream;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.lealone.common.util.CaseInsensitiveMap;
 import com.lealone.common.util.DataUtils;
@@ -55,13 +57,52 @@ public class AOStorage extends StorageBase {
         return AOStorageEngine.NAME;
     }
 
+    private final Set<String> closedMapNames = ConcurrentHashMap.newKeySet();
+
+    @Override
+    public void closeMap(String name) {
+        if (maps.containsKey(name)) {
+            super.closeMap(name);
+            closedMapNames.add(name);
+        }
+    }
+
+    @Override
+    public boolean isInMemory() {
+        return config.containsKey(StorageSetting.IN_MEMORY.name());
+    }
+
+    @Override
+    public boolean hasMap(String name) {
+        if (super.hasMap(name)) {
+            return true;
+        }
+        if (closedMapNames.contains(name)) {
+            return false;
+        }
+        if (!isInMemory()) {
+            String storagePath = getStoragePath();
+            if (storagePath != null && name != null) {
+                return FileUtils.exists(storagePath + "/" + name);
+            }
+        }
+        return false;
+    }
+
     public boolean isReadOnly() {
         return config.containsKey(DbSetting.READ_ONLY.name());
     }
 
     @Override
+    public void closeImmediately() {
+        super.closeImmediately();
+        closedMapNames.clear();
+    }
+
+    @Override
     public void drop() {
         super.drop();
+        closedMapNames.clear();
         AOStorageBuilder.removeCache(getStoragePath());
     }
 
@@ -101,6 +142,7 @@ public class AOStorage extends StorageBase {
                         listener.afterStorageMapOpen(map);
                     // 执行完afterStorageMapOpen后再put，确保其他线程拿到的是一个就绪后的map
                     maps.put(name, map);
+                    closedMapNames.remove(name);
                 }
             }
         }
