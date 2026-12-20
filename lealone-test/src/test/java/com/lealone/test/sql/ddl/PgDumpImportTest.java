@@ -90,6 +90,36 @@ public class PgDumpImportTest extends SqlAssertTestBase {
     }
 
     @Test
+    public void importsPgPatternOperatorsAndIlike() throws Exception {
+        Path file = Files.createTempFile("pgdump-pattern-", ".sql");
+        try {
+            Files.writeString(file,
+                    "CREATE SCHEMA app;\n"
+                            + "CREATE TABLE app.pat(id INT, s TEXT, CONSTRAINT ck_s CHECK (s ~~* 'a%'));\n"
+                            + "CREATE TABLE app.pat2(id INT, v TEXT, CONSTRAINT ck_v CHECK (v ~ '%'));\n"
+                            + "CREATE TABLE app.pat3(id INT, i INT, w TEXT, CONSTRAINT ck_w CHECK (i > 0 AND w !~~ 'b%'));\n"
+                            + "CREATE TABLE app.patq(id INT, q TEXT);\n"
+                            + "INSERT INTO app.pat VALUES (1, 'Abc');\n"
+                            + "INSERT INTO app.pat2 VALUES (1, 'a%b');\n"
+                            + "INSERT INTO app.pat3 VALUES (1, 1, 'abc');\n"
+                            + "INSERT INTO app.patq VALUES (1, 'abc'), (2, NULL);\n",
+                    StandardCharsets.UTF_8);
+            cleanup();
+            int count = executeUpdate("RESTORE FROM POSTGRESQL DUMP '" + sqlPath(file) + "'");
+            assertTrue(count > 0);
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM app.pat WHERE s ILIKE 'a%'");
+            assertQueryEquals(1L, "SELECT COUNT(*) FROM app.pat2 WHERE v REGEXP '%'");
+            assertSqlFails("INSERT INTO app.pat2 VALUES (2, 'abc')");
+            assertQueryEquals(0L, "SELECT COUNT(*) FROM app.patq WHERE q NOT LIKE '%'");
+            assertSqlFails("INSERT INTO app.pat VALUES (2, 'xyz')");
+            assertSqlFails("INSERT INTO app.pat3 VALUES (2, 1, 'bcd')");
+        } finally {
+            cleanup();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
     public void importsBomSameLineStatementsAndOwnerText() throws Exception {
         Path file = Files.createTempFile("pgdump-owner-", ".sql");
         try {
