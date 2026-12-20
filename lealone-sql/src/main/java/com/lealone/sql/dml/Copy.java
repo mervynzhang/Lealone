@@ -865,6 +865,7 @@ public class Copy extends ManipulationStatement {
         protected void executeLoopUpdate() {
             int budget = MAX_ROWS_PER_STEP;
             while (!loopEnd && pendingException == null && budget-- > 0) {
+                session.pumpStatementCancel(rowsRead);
                 if (rowNeedsRetry) {
                     // 保留当前行的表达式/保存点和已经准备好的 Row，从同一行重试
                     rowNeedsRetry = false;

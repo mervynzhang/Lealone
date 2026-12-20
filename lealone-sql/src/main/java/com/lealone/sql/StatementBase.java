@@ -591,6 +591,7 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
     protected <K> K syncExecute(YieldableBase<K> yieldable) {
         yieldable.disableYield();
         while (!yieldable.isStopped()) {
+            session.checkCanceled();
             yieldable.run();
             if (yieldable.isStopped()) {
                 break;
@@ -606,6 +607,7 @@ public abstract class StatementBase implements PreparedSQLStatement, ParsedSQLSt
                 // page operation 回调，同样不能直接反复 run 造成空转。
                 int spinCount = 0;
                 while (!yieldable.isStopped()) {
+                    session.checkCanceled();
                     status = session.getStatus();
                     boolean stillWaiting = status == SessionStatus.WAITING
                             || status == SessionStatus.STATEMENT_RUNNING

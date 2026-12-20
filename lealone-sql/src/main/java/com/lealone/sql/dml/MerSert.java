@@ -379,6 +379,7 @@ public abstract class MerSert extends ManipulationStatement {
 
         private void executeListLoop() {
             while (pendingException == null && index < listSize) {
+                session.pumpStatementCancel(index);
                 if (rowStarted) {
                     if (rowRetry) {
                         // 保留当前 index 和准备好的 row，重试同一行（不重跑表达式/触发器）
@@ -468,6 +469,7 @@ public abstract class MerSert extends ManipulationStatement {
                 rowInProgress = false;
             }
             while (pendingException == null) {
+                session.pumpStatementCancel(updateCount);
                 if (pendingSelectValues != null) {
                     Value[] values = pendingSelectValues;
                     Row row;

@@ -314,6 +314,7 @@ public abstract class YieldableBase<T> implements Yieldable<T> {
         if (stopped)
             return;
         try {
+            session.checkCanceled();
             if (!started) {
                 start();
                 started = true;

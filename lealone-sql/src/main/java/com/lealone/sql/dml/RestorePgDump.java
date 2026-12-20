@@ -129,6 +129,7 @@ public class RestorePgDump extends ManipulationStatement {
     private final Set<Index> trackedIndexes = java.util.Collections
             .newSetFromMap(new IdentityHashMap<Index, Boolean>());
     private final Map<Index, String> trackedIndexNames = new IdentityHashMap<>();
+    private long lastStatementPumpNanos;
 
     public RestorePgDump(ServerSession session) {
         super(session);
@@ -161,10 +162,13 @@ public class RestorePgDump extends ManipulationStatement {
         skippedMaterializedViews.clear();
         trackedIndexes.clear();
         trackedIndexNames.clear();
+        lastStatementPumpNanos = 0;
         Path path = Paths.get(fileName).toAbsolutePath().normalize();
         if (!Files.isRegularFile(path)) {
             throw DbException.get(ErrorCode.FILE_NOT_FOUND_1, fileName);
         }
+        Runnable oldCancelPump = session.getStatementCancelPump();
+        session.setStatementCancelPump(() -> pumpCancelForStatement(0));
         Object oldPgBytea = Value.setPgByteaMode(true, session);
         Object oldErrorLimit = DbException.setErrorSqlLimit(true, session);
         Object oldObserverOwner = IndexRebuilder.getBuildObserverOwner();
@@ -194,13 +198,13 @@ public class RestorePgDump extends ManipulationStatement {
                 }
                 lastLine = statement.line;
                 lastSql = statement.sql;
-                long now = System.nanoTime();
-                if ((statementCount & 127) == 0
-                        || now - lastCancelCheckNanos >= 20_000_000L) {
-                    checkCanceledAndPump();
-                    lastCancelCheckNanos = System.nanoTime();
-                }
                 try {
+                    long now = System.nanoTime();
+                    if ((statementCount & 127) == 0
+                            || now - lastCancelCheckNanos >= 20_000_000L) {
+                        checkCanceledAndPump();
+                        lastCancelCheckNanos = System.nanoTime();
+                    }
                     if (statement.copy) {
                         executeCopy(statement, parser);
                     } else {
@@ -213,6 +217,7 @@ public class RestorePgDump extends ManipulationStatement {
             }
             for (DeferredComment comment : deferredSequenceComments) {
                 try {
+                    pumpCancelForStatement(statementCount);
                     executeSql(comment.sql);
                     statementCount++;
                 } catch (DbException e) {
@@ -235,6 +240,7 @@ public class RestorePgDump extends ManipulationStatement {
         } catch (IOException e) {
             throw DbException.convertIOException(e, fileName);
         } finally {
+            session.setStatementCancelPump(oldCancelPump);
             IndexRebuilder.restoreBuildObserver(oldObserver, oldObserverOwner);
             DbException.restoreErrorSqlLimit(oldErrorLimit);
             Value.restorePgByteaMode(oldPgBytea);
@@ -251,6 +257,16 @@ public class RestorePgDump extends ManipulationStatement {
             return sql;
         }
         return firstLine(sql.substring(0, 512)) + "...";
+    }
+
+    private void pumpCancelForStatement(long row) {
+        long now = System.nanoTime();
+        if (now - lastStatementPumpNanos >= 20_000_000L) {
+            lastStatementPumpNanos = now;
+            checkCanceledAndPump();
+        } else {
+            checkCanceled();
+        }
     }
 
     private void checkCanceledAndPump() {
@@ -284,7 +300,12 @@ public class RestorePgDump extends ManipulationStatement {
         }
         if (isGrantRevoke(tokens) || isAlterDefaultPrivileges(tokens)
                 || SET_STATISTICS.matcher(trimmed).matches()
-                || SET_STORAGE_OR_COMPRESSION.matcher(trimmed).matches()) {
+                || SET_STORAGE_OR_COMPRESSION.matcher(trimmed).matches()
+                || isReplicaIdentityOrClusterOn(tokens)
+                || isCollationStatement(tokens)) {
+            if (isReplicaIdentityOrClusterOn(tokens) || isCollationStatement(tokens)) {
+                logger.warn("PostgreSQL statement ignored during import: {}", firstLine(trimmed));
+            }
             ignoredCount++;
             return;
         }
@@ -420,6 +441,33 @@ public class RestorePgDump extends ManipulationStatement {
                 && "ON".equalsIgnoreCase(tokens.get(1))
                 && "MATERIALIZED".equalsIgnoreCase(tokens.get(2))
                 && "VIEW".equalsIgnoreCase(tokens.get(3));
+    }
+
+    private static boolean isReplicaIdentityOrClusterOn(List<String> tokens) {
+        if (tokens.size() < 4 || !"ALTER".equalsIgnoreCase(tokens.get(0))
+                || !"TABLE".equalsIgnoreCase(tokens.get(1))) {
+            return false;
+        }
+        for (int i = 2; i + 1 < tokens.size(); i++) {
+            if ("REPLICA".equalsIgnoreCase(tokens.get(i))
+                    && "IDENTITY".equalsIgnoreCase(tokens.get(i + 1))) {
+                return true;
+            }
+            if ("CLUSTER".equalsIgnoreCase(tokens.get(i))
+                    && "ON".equalsIgnoreCase(tokens.get(i + 1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCollationStatement(List<String> tokens) {
+        if (tokens.size() < 2) {
+            return false;
+        }
+        return ("CREATE".equalsIgnoreCase(tokens.get(0))
+                || "ALTER".equalsIgnoreCase(tokens.get(0)))
+                && "COLLATION".equalsIgnoreCase(tokens.get(1));
     }
 
     private static boolean isCommentOnConstraint(List<String> tokens) {
@@ -607,6 +655,9 @@ public class RestorePgDump extends ManipulationStatement {
         if (startsWithWord(sql, "ALTER TABLE")) {
             sql = stripAlterColumnCollate(sql);
         }
+        if (tableDdl) {
+            sql = stripConstraintIncludeClauses(sql);
+        }
         sql = rewriteTextTypes(sql);
         sql = replaceNamedDollarQuotes(sql);
         if (startsWithWord(sql, "CREATE TABLE")) {
@@ -678,9 +729,21 @@ public class RestorePgDump extends ManipulationStatement {
                 startTok = i - 1;
             }
             SqlToken prev = startTok > 0 ? toks.get(startTok - 1) : null;
-            if (prev != null && (prev.punct == '.'
-                    || (prev.word && isDeferrableSkipPrev(prev.text, hasReferences)))) {
-                continue;
+            if (prev != null) {
+                if (prev.punct == '.') {
+                    continue;
+                }
+                if (prev.word && isDeferrableSkipPrev(prev.text, hasReferences)) {
+                    boolean qualifiedOrReferenced = false;
+                    if (startTok >= 2) {
+                        SqlToken pp = toks.get(startTok - 2);
+                        qualifiedOrReferenced = pp.punct == '.'
+                                || (pp.word && "REFERENCES".equalsIgnoreCase(pp.text));
+                    }
+                    if (!qualifiedOrReferenced) {
+                        continue;
+                    }
+                }
             }
             int endTok = i;
             int j = i + 1;
@@ -733,8 +796,18 @@ public class RestorePgDump extends ManipulationStatement {
     private static String stripAlterColumnCollate(String sql) {
         List<SqlToken> toks = lexSqlTokens(sql);
         List<int[]> removes = new ArrayList<>();
+        int depth = 0;
         for (int i = 1; i < toks.size(); i++) {
             SqlToken t = toks.get(i);
+            if (t.punct == '(') {
+                depth++;
+                continue;
+            } else if (t.punct == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+                continue;
+            }
             if (!t.word || !"COLLATE".equalsIgnoreCase(t.text)
                     || !isCollateClauseAt(toks, i)) {
                 continue;
@@ -743,12 +816,11 @@ public class RestorePgDump extends ManipulationStatement {
             if (prev.punct == '.') {
                 continue;
             }
-            if (prev.word && ("COLUMN".equalsIgnoreCase(prev.text)
+            if (depth == 0 && prev.word && ("COLUMN".equalsIgnoreCase(prev.text)
                     || "ADD".equalsIgnoreCase(prev.text) || "DROP".equalsIgnoreCase(prev.text)
                     || "RENAME".equalsIgnoreCase(prev.text) || "ALTER".equalsIgnoreCase(prev.text)
-                    || "TABLE".equalsIgnoreCase(prev.text) || "TO".equalsIgnoreCase(prev.text)
-                    || "DEFAULT".equalsIgnoreCase(prev.text) || "NOT".equalsIgnoreCase(prev.text)
-                    || "NULL".equalsIgnoreCase(prev.text) || "CHECK".equalsIgnoreCase(prev.text)
+                    || "TABLE".equalsIgnoreCase(prev.text) || "ONLY".equalsIgnoreCase(prev.text)
+                    || "TO".equalsIgnoreCase(prev.text) || "CHECK".equalsIgnoreCase(prev.text)
                     || "REFERENCES".equalsIgnoreCase(prev.text)
                     || "CONSTRAINT".equalsIgnoreCase(prev.text)
                     || "UNIQUE".equalsIgnoreCase(prev.text)
@@ -768,6 +840,66 @@ public class RestorePgDump extends ManipulationStatement {
                     j += 2;
                 }
                 logger.warn("PostgreSQL column COLLATE clause ignored during import: {}",
+                        firstLine(sql));
+                removes.add(new int[] { t.start, toks.get(endTok).end });
+                i = endTok;
+            }
+        }
+        if (removes.isEmpty()) {
+            return sql;
+        }
+        removes.sort((a, b) -> Integer.compare(b[0], a[0]));
+        StringBuilder out = new StringBuilder(sql);
+        for (int[] r : removes) {
+            out.replace(r[0], r[1], "");
+        }
+        return out.toString();
+    }
+
+    private static String stripConstraintIncludeClauses(String sql) {
+        List<SqlToken> toks = lexSqlTokens(sql);
+        boolean createTable = startsWithWord(sql, "CREATE TABLE");
+        int scanDepth = 0;
+        List<int[]> removes = new ArrayList<>();
+        for (int i = 1; i + 1 < toks.size(); i++) {
+            SqlToken t = toks.get(i);
+            if (t.punct == '(') {
+                scanDepth++;
+                continue;
+            } else if (t.punct == ')') {
+                if (scanDepth > 0) {
+                    scanDepth--;
+                }
+                continue;
+            }
+            if (!t.word || !"INCLUDE".equalsIgnoreCase(t.text)
+                    || toks.get(i + 1).punct != '(') {
+                continue;
+            }
+            if (createTable && scanDepth == 0) {
+                continue;
+            }
+            SqlToken prev = toks.get(i - 1);
+            if (prev.punct == '.' || (prev.word
+                    && ("TABLE".equalsIgnoreCase(prev.text) || "ONLY".equalsIgnoreCase(prev.text)))) {
+                continue;
+            }
+            int depth = 0;
+            int endTok = -1;
+            for (int j = i + 1; j < toks.size(); j++) {
+                SqlToken u = toks.get(j);
+                if (u.punct == '(') {
+                    depth++;
+                } else if (u.punct == ')') {
+                    depth--;
+                    if (depth == 0) {
+                        endTok = j;
+                        break;
+                    }
+                }
+            }
+            if (endTok > i) {
+                logger.warn("PostgreSQL constraint INCLUDE columns ignored during import: {}",
                         firstLine(sql));
                 removes.add(new int[] { t.start, toks.get(endTok).end });
                 i = endTok;
@@ -1057,9 +1189,7 @@ public class RestorePgDump extends ManipulationStatement {
         if (toks.size() < 3) {
             return item;
         }
-        boolean columnDef = !isTableConstraintItem(item);
         int depth = 0;
-        boolean constraintSeen = false;
         List<int[]> removes = new ArrayList<>();
         for (int i = 1; i < toks.size(); i++) {
             SqlToken t = toks.get(i);
@@ -1073,31 +1203,20 @@ public class RestorePgDump extends ManipulationStatement {
                 }
                 continue;
             }
-            if (depth == 0 && t.word && columnDef
-                    && ("DEFAULT".equalsIgnoreCase(t.text) || "CHECK".equalsIgnoreCase(t.text)
-                            || "UNIQUE".equalsIgnoreCase(t.text)
-                            || "PRIMARY".equalsIgnoreCase(t.text)
-                            || "REFERENCES".equalsIgnoreCase(t.text)
-                            || "CONSTRAINT".equalsIgnoreCase(t.text)
-                            || "GENERATED".equalsIgnoreCase(t.text)
-                            || "NOT".equalsIgnoreCase(t.text) || "NULL".equalsIgnoreCase(t.text))) {
-                constraintSeen = true;
-                continue;
-            }
             if (!t.word || !"COLLATE".equalsIgnoreCase(t.text)
                     || !isCollateClauseAt(toks, i)) {
                 continue;
             }
-            if (depth == 0 && columnDef && constraintSeen) {
+            SqlToken prev = toks.get(i - 1);
+            if (prev.punct == '.') {
                 continue;
             }
-            SqlToken prev = toks.get(i - 1);
-            if (prev.word && ("CONSTRAINT".equalsIgnoreCase(prev.text)
+            if (depth == 0 && prev.word && ("CONSTRAINT".equalsIgnoreCase(prev.text)
                     || "COLUMN".equalsIgnoreCase(prev.text) || "ADD".equalsIgnoreCase(prev.text)
                     || "DROP".equalsIgnoreCase(prev.text) || "RENAME".equalsIgnoreCase(prev.text)
                     || "ALTER".equalsIgnoreCase(prev.text) || "TABLE".equalsIgnoreCase(prev.text)
-                    || "TO".equalsIgnoreCase(prev.text) || "EXISTS".equalsIgnoreCase(prev.text)
-                    || "IF".equalsIgnoreCase(prev.text))) {
+                    || "ONLY".equalsIgnoreCase(prev.text) || "TO".equalsIgnoreCase(prev.text)
+                    || "EXISTS".equalsIgnoreCase(prev.text) || "IF".equalsIgnoreCase(prev.text))) {
                 continue;
             }
             int endTok = i;
@@ -1414,16 +1533,14 @@ public class RestorePgDump extends ManipulationStatement {
                 int start = t.start;
                 int end = t.end;
                 idx++;
-                while (idx < toks.size() && isIdentifierToken(toks.get(idx))) {
+                if (idx < toks.size() && isIdentifierToken(toks.get(idx))) {
                     end = toks.get(idx).end;
                     idx++;
-                    if (idx + 1 < toks.size() && toks.get(idx).punct == '.'
+                    while (idx + 1 < toks.size() && toks.get(idx).punct == '.'
                             && isIdentifierToken(toks.get(idx + 1))) {
                         idx++;
                         end = toks.get(idx).end;
                         idx++;
-                    } else {
-                        break;
                     }
                 }
                 remove.add(new int[] { start, end });

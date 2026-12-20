@@ -2464,6 +2464,16 @@ public class SQLParserBase implements SQLParser {
                 }
                 recompileAlways = true;
                 r = new CompareLike(database, r, b, esc, false);
+            } else if (readIf("ILIKE")) {
+                Expression b = readConcat();
+                Expression esc = null;
+                if (readIf("ESCAPE")) {
+                    esc = readConcat();
+                }
+                recompileAlways = true;
+                CompareLike like = new CompareLike(database, r, b, esc, false);
+                like.setIgnoreCase(true);
+                r = like;
             } else if (readIf("REGEXP")) {
                 Expression b = readConcat();
                 r = new CompareLike(database, r, b, null, true);
