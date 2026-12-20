@@ -44,7 +44,9 @@ pg_restore -f dump.sql backup.dump
   `NOT VALID` 也会剥离（导入时按校验约束创建）；`COMMENT ON CONSTRAINT` 跳过并告警；
   列名/约束名为 `deferrable` 的标识符不会被误删；外键 `MATCH FULL/SIMPLE/PARTIAL`
   子句会剥离并告警（按普通外键语义导入，不保留 MATCH FULL 的严格语义）；
-  `CHECK (...) NO INHERIT` 的 `NO INHERIT` 剥离；PG15+ 列级 FK action
+  约束/索引的 `INCLUDE (...)` 列剥离并告警；`ALTER TABLE ... REPLICA IDENTITY`/
+  `CLUSTER ON`、`CREATE/ALTER COLLATION` 跳过并告警；`CHECK (...) NO INHERIT`
+  的 `NO INHERIT` 剥离；PG15+ 列级 FK action
   （`ON DELETE SET NULL (col)`/`SET DEFAULT (col)`）会报受控不支持错误；
   列级 `COLLATE` 与索引列 `COLLATE`/opclass 会剥离并告警（索引唯一性保留），
   列名/约束名 `COLLATE`/`deferrable` 等标识符不受影响；
@@ -135,7 +137,8 @@ pg_restore -f dump.sql backup.dump
   标识符在两种配置下都可能冲突；
 - `numeric` 的 `NaN`/`Infinity`/`-Infinity`、`interval`、数组类型（`int[]`/`text[]`）、
   domain/enum/composite type、分区表（`PARTITION BY` / `ATTACH PARTITION`）、
-  `CREATE VIEW`/`CREATE FUNCTION`/`CREATE TRIGGER`/`CREATE RULE` 等对象语义不支持或会
+  `CREATE VIEW`/`CREATE FUNCTION`/`CREATE TRIGGER`/`CREATE RULE`、
+  行级安全（`CREATE POLICY`/`ENABLE ROW LEVEL SECURITY`）等对象语义不支持或会
   报受控/语法错误；导入前应筛选/转换；`ALTER COLUMN ... SET STORAGE/COMPRESSION`
   跳过（不迁移存储参数），`CREATE UNLOGGED TABLE` 降级为普通表；
   非部分唯一表达式/opclass 索引无法安全降级时会报不支持错误，避免静默丢失唯一约束；
