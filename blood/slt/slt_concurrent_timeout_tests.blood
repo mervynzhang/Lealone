@@ -1,0 +1,46 @@
+namespace lealone.slt.tests;
+
+test "SLT concurrent timeout cancels result handling and normal concurrent run completes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = "/tmp/opencode/blood-slt-concurrent-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "many.test".clone())
+        let script = ""
+        for _ in 0..2000u64 {
+            std.text.push(mut script, "query I\nselect 1\n----\n1\n\n")
+        }
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let stamp = std.sys.Clock.now()
+        let timed = lealone.slt.SltRunner.run_file_concurrent_timeout_ms(file.clone(), "many.test".clone(), "slt_conc_timeout_${stamp}", 0i64)
+        assert timed.timeout && timed.status == "TIMEOUT"
+        assert timed.failures.len() == 0u64 && timed.ms == 0i64
+        let full = lealone.slt.SltRunner.run_file_concurrent_timeout_ms(file.clone(), "many.test".clone(), "slt_conc_full_${stamp}", 30000i64)
+        assert !full.timeout && full.q_total == 2000i64 && full.q_pass == 2000i64
+    }
+}
+
+test "SLT concurrent timeout preemptively cancels a running long SQL query" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = "/tmp/opencode/blood-slt-preempt-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "long.test".clone())
+        let script = "query I\nselect x from system_range(1, 100000000)\n----\n1\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let stamp = std.sys.Clock.now()
+        let t0 = std.sys.Clock.now()
+        let timed = lealone.slt.SltRunner.run_file_concurrent_timeout_ms(
+            file.clone(), "long.test".clone(), "slt_preempt_${stamp}", 40i64,
+        )
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert timed.timeout && timed.status == "TIMEOUT"
+        assert elapsed_ms < 2000u64
+
+        let file2 = std.path.join(dir.clone(), "short.test".clone())
+        let script2 = "query I\nselect 1\n----\n1\n\n"
+        std.sys.Fs.write_atomic(file2.clone(), std.bytes.of_str(script2.clone()).view_of())?
+        let full = lealone.slt.SltRunner.run_file_concurrent_timeout_ms(
+            file2, "short.test".clone(), "slt_preempt_after_${stamp}", 5000i64,
+        )
+        assert !full.timeout && full.q_total == 1i64 && full.q_pass == 1i64
+    }
+}

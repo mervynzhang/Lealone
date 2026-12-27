@@ -1,0 +1,50 @@
+/// Reentrant read-write lock mirroring JdkReadWriteLockTest semantics.
+namespace lealone.db;
+
+pub struct ReadWriteLock {
+    priv writer_owner: u64,
+    priv write_holds: u64,
+    priv read_owner: u64,
+    priv read_holds: u64,
+}
+
+pub fn ReadWriteLock.new() -> ReadWriteLock {
+    ReadWriteLock { writer_owner: 0u64, write_holds: 0u64, read_owner: 0u64, read_holds: 0u64 }
+}
+
+pub fn ReadWriteLock.try_write_lock(mut l: ReadWriteLock, owner: u64) -> bool {
+    if l.write_holds > 0u64 {
+        if l.writer_owner != owner { return false }
+        l.write_holds += 1u64
+        return true
+    }
+    if l.read_holds > 0u64 && l.read_owner != owner { return false }
+    l.writer_owner = owner
+    l.write_holds = 1u64
+    true
+}
+
+pub fn ReadWriteLock.try_read_lock(mut l: ReadWriteLock, owner: u64) -> bool {
+    if l.write_holds > 0u64 && l.writer_owner != owner { return false }
+    if l.read_holds > 0u64 && l.read_owner != owner { return false }
+    if l.read_holds == 0u64 { l.read_owner = owner }
+    l.read_holds += 1u64
+    true
+}
+
+pub fn ReadWriteLock.unlock_write(mut l: ReadWriteLock, owner: u64) -> () {
+    if l.write_holds > 0u64 && l.writer_owner == owner {
+        l.write_holds -= 1u64
+        if l.write_holds == 0u64 { l.writer_owner = 0u64 }
+    }
+}
+
+pub fn ReadWriteLock.unlock_read(mut l: ReadWriteLock, owner: u64) -> () {
+    if l.read_holds > 0u64 && l.read_owner == owner {
+        l.read_holds -= 1u64
+        if l.read_holds == 0u64 { l.read_owner = 0u64 }
+    }
+}
+
+pub fn ReadWriteLock.is_write_locked(l: ReadWriteLock) -> bool { l.write_holds > 0u64 }
+pub fn ReadWriteLock.is_read_locked(l: ReadWriteLock) -> bool { l.read_holds > 0u64 }

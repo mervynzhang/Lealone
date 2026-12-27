@@ -1,0 +1,18 @@
+/// Lealone agent core: CodeAgent provider configs, LLM request/response JSON codecs,
+/// agent response protocol parsing and AgentExecutor prompt/SQL execution.
+Package {
+    name: "agent"
+    caps: [.Fs, .Net, .Clock, .Scheduler]
+    test_caps: [.Fs, .Net, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+        Dep { name: "sql", caps: [.Fs, .Clock] }
+        Dep { name: "orm", caps: [.Fs, .Clock] }
+        Dep { name: "http", caps: [.Net, .Clock, .Scheduler, .Fs] }
+    ]
+    batches: [
+        Batch { name: "agent", include: ["agent/*.blood"], exclude: ["agent/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["agent/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,290 @@
+/// Blood equivalent of Lealone TestBase/UnitTestBase JDBC URL and SQL helpers.
+namespace lealone.test;
+
+pub const TEST_BASE_DIR: str = "./target/test-data";
+pub const TEST_DIR: str = "./target/test-data/test";
+pub const DEFAULT_STORAGE_ENGINE_NAME: str = "AOSE";
+pub const LEALONE: str = "lealone";
+pub const DEFAULT_DB_NAME: str = "test";
+pub const DEFAULT_USER: str = "root";
+pub const DEFAULT_PASSWORD: str = "";
+pub const NETWORK_TIMEOUT_MILLISECONDS: i64 = 2147483647i64;
+pub const DEFAULT_HOST: str = "localhost";
+pub const DEFAULT_TCP_PORT: i64 = 9210i64;
+pub const DEFAULT_NET_FACTORY_NAME: str = "bio";
+pub const URL_PREFIX: str = "jdbc:lealone:";
+pub const URL_TCP: str = "tcp:";
+pub const URL_SSL: str = "ssl:";
+pub const URL_EMBED: str = "embed:";
+pub const URL_EDGE: str = "edge:";
+
+fn tb_has(params: Vec<(str, str)>, key: str) -> bool {
+    for i in 0..params.len() {
+        if params[i].0 == key { return true }
+    }
+    false
+}
+
+fn tb_set(mut params: Vec<(str, str)>, key: str, value: str) -> () {
+    for i in 0..params.len() {
+        if params[i].0 == key {
+            params[i] = (key.clone(), value.clone())
+            return ()
+        }
+    }
+    params.push((key.clone(), value.clone()))
+}
+
+@derive(std.Eq, std.Show)
+pub struct TestBase {
+    pub db_name: str,
+    pub user: str,
+    pub password: str,
+    pub connection_parameters: Vec<(str, str)>,
+    pub embedded: bool,
+    pub in_memory: bool,
+    pub mysql_url_style: bool,
+    pub ssl: bool,
+    pub edge: bool,
+    pub host: str,
+    pub port: i64,
+    pub net_factory_name: str,
+    pub url_override: str,
+}
+
+pub fn TestBase.new() -> TestBase {
+    TestBase {
+        db_name: DEFAULT_DB_NAME.clone(),
+        user: DEFAULT_USER.clone(),
+        password: DEFAULT_PASSWORD.clone(),
+        connection_parameters: Vec.new(),
+        embedded: false,
+        in_memory: false,
+        mysql_url_style: false,
+        ssl: false,
+        edge: false,
+        host: DEFAULT_HOST.clone(),
+        port: DEFAULT_TCP_PORT,
+        net_factory_name: DEFAULT_NET_FACTORY_NAME.clone(),
+        url_override: "".clone(),
+    }
+}
+
+pub fn TestBase.get_default_storage_engine_name() -> str {
+    DEFAULT_STORAGE_ENGINE_NAME.clone()
+}
+
+pub fn TestBase.join_dirs(dirs: Vec<str>) -> str {
+    let out = TEST_DIR.clone()
+    for i in 0..dirs.len() {
+        std.text.push(mut out, "/")
+        std.text.push(mut out, dirs[i].clone())
+    }
+    out
+}
+
+pub fn TestBase.add_connection_parameter(mut t: TestBase, key: str, value: str) -> () {
+    tb_set(mut t.connection_parameters, key, value)
+}
+
+pub fn TestBase.set_embedded(mut t: TestBase, embedded: bool) -> () {
+    t.embedded = embedded
+}
+
+pub fn TestBase.is_embedded(t: TestBase) -> bool {
+    t.embedded
+}
+
+pub fn TestBase.set_in_memory(mut t: TestBase, in_memory: bool) -> () {
+    t.in_memory = in_memory
+}
+
+pub fn TestBase.set_mysql_url_style(mut t: TestBase, v: bool) -> () {
+    t.mysql_url_style = v
+}
+
+pub fn TestBase.enable_ssl(mut t: TestBase) -> () {
+    t.ssl = true
+}
+
+pub fn TestBase.set_edge(mut t: TestBase, v: bool) -> () {
+    t.edge = v
+}
+
+pub fn TestBase.is_edge(t: TestBase) -> bool {
+    t.edge
+}
+
+pub fn TestBase.set_host(mut t: TestBase, host: str) -> () {
+    t.host = host.clone()
+}
+
+pub fn TestBase.get_host(t: TestBase) -> str {
+    t.host.clone()
+}
+
+pub fn TestBase.set_port(mut t: TestBase, port: i64) -> () {
+    t.port = port
+}
+
+pub fn TestBase.get_port(t: TestBase) -> i64 {
+    t.port
+}
+
+pub fn TestBase.get_host_and_port(t: TestBase) -> str {
+    "${t.host}:${t.port}"
+}
+
+pub fn TestBase.set_user(mut t: TestBase, user: str) -> () {
+    t.user = user.clone()
+}
+
+pub fn TestBase.set_password(mut t: TestBase, password: str) -> () {
+    t.password = password.clone()
+}
+
+pub fn TestBase.set_net_factory_name(mut t: TestBase, name: str) -> () {
+    t.net_factory_name = name.clone()
+}
+
+pub fn TestBase.enable_trace(mut t: TestBase, level: i64) -> () {
+    TestBase.add_connection_parameter(mut t, "TRACE_LEVEL_SYSTEM_OUT".clone(), "${level}")
+    TestBase.add_connection_parameter(mut t, "TRACE_LEVEL_FILE".clone(), "${level}")
+}
+
+pub fn TestBase.get_url(t: TestBase) -> str {
+    TestBase.get_url_for_db(t, t.db_name.clone())
+}
+
+pub fn TestBase.get_url_for_user(t: TestBase, user: str, password: str) -> str {
+    let t2 = t.clone()
+    tb_set(mut t2.connection_parameters, "user".clone(), user.clone())
+    tb_set(mut t2.connection_parameters, "password".clone(), password.clone())
+    TestBase.get_url(t2)
+}
+
+pub fn TestBase.get_url_for_db(t: TestBase, db_name: str) -> str {
+    if t.url_override.len() > 0u64 {
+        return t.url_override.clone()
+    }
+    let params = t.connection_parameters.clone()
+    if !tb_has(params.clone(), "user".clone()) {
+        tb_set(mut params, "user".clone(), t.user.clone())
+        tb_set(mut params, "password".clone(), t.password.clone())
+    }
+    tb_set(mut params, "NETWORK_TIMEOUT".clone(), "${NETWORK_TIMEOUT_MILLISECONDS}")
+    let out = URL_PREFIX.clone()
+    if t.in_memory {
+        tb_set(mut params, "PERSISTENT".clone(), "false".clone())
+    }
+    if t.embedded {
+        std.text.push(mut out, URL_EMBED.clone())
+        if !t.in_memory {
+            std.text.push(mut out, TEST_DIR.clone())
+            std.text.push(mut out, "/")
+        }
+    } else {
+        if t.ssl {
+            std.text.push(mut out, URL_SSL.clone())
+        } else if t.edge {
+            std.text.push(mut out, URL_EDGE.clone())
+        } else {
+            std.text.push(mut out, URL_TCP.clone())
+        }
+        std.text.push(mut out, "//")
+        std.text.push(mut out, t.host.clone())
+        std.text.push(mut out, ":")
+        std.text.push(mut out, "${t.port}")
+        std.text.push(mut out, "/")
+    }
+    let first_sep = if t.mysql_url_style { "?" } else { ";" }
+    let sep = if t.mysql_url_style { "&" } else { ";" }
+    std.text.push(mut out, db_name.clone())
+    std.text.push(mut out, first_sep.clone())
+    std.text.push(mut out, "NET_FACTORY_NAME=")
+    std.text.push(mut out, t.net_factory_name.clone())
+    for i in 0..params.len() {
+        std.text.push(mut out, sep.clone())
+        std.text.push(mut out, params[i].0.clone())
+        std.text.push(mut out, "=")
+        std.text.push(mut out, params[i].1.clone())
+    }
+    out
+}
+
+pub fn TestBase.delete_file_recursive(path: str) -> bool {
+    if !path.starts_with(TEST_BASE_DIR.clone()) {
+        return false
+    }
+    true
+}
+
+@derive(std.Eq, std.Show)
+pub struct UnitTestBase {
+    pub base: TestBase,
+}
+
+pub fn UnitTestBase.new() -> UnitTestBase {
+    UnitTestBase { base: TestBase.new() }
+}
+
+pub fn UnitTestBase.set_up_before(mut u: UnitTestBase) -> () {
+    TestBase.set_embedded(mut u.base, true)
+    TestBase.set_in_memory(mut u.base, true)
+}
+
+pub fn UnitTestBase.execute(
+    u: UnitTestBase,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    let ok = try {
+        let _ = lealone.sql.execute(mut db, mut s, sql.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    ok
+}
+
+pub fn UnitTestBase.count(
+    u: UnitTestBase,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> i64 needs { std.sys.Clock,  std.sys.Fs } {
+    let n = try {
+        let res = lealone.sql.execute(mut db, mut s, sql.clone())?
+        if res.rows.len() > 0u64 && res.rows[0].values.len() > 0u64 {
+            match lealone.common.Value.as_i64(res.rows[0].values[0].clone()) {
+                .Some(v) => v,
+                .None => -1i64,
+            }
+        } else {
+            -1i64
+        }
+    } catch {
+        _ => -1i64,
+    }
+    n
+}
+
+pub fn UnitTestBase.explain(
+    u: UnitTestBase,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let out = try {
+        let res = lealone.sql.execute(mut db, mut s, "EXPLAIN ${sql}")?
+        if res.rows.len() > 0u64 && res.rows[0].values.len() > 0u64 {
+            lealone.common.Value.to_text(res.rows[0].values[0].clone())
+        } else {
+            "".clone()
+        }
+    } catch {
+        _ => "".clone(),
+    }
+    out
+}

@@ -1,0 +1,1672 @@
+/// Database table/index catalog persistence.
+namespace lealone.db;
+
+fn db_make_dir(path: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("make db dir failed"),
+    }
+}
+
+fn db_exists(path: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("db catalog exists failed"),
+    }
+}
+
+fn db_write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("db catalog write failed"),
+    }
+}
+
+fn db_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("db catalog read failed"),
+    }
+}
+
+fn catalog_path(config: lealone.common.Config) -> str {
+    std.path.join(config.base_dir, "db-catalog.dat")
+}
+
+fn kind_tag(kind: ColumnKind) -> u8 {
+    match kind {
+        ColumnKind.Int => 0u8,
+        ColumnKind.Real => 1u8,
+        ColumnKind.Text => 2u8,
+        ColumnKind.Bool => 3u8,
+        ColumnKind.Bytes => 4u8,
+    }
+}
+
+fn tag_kind(tag: u8) -> ColumnKind fails { lealone.common.DbError } {
+    match tag {
+        0u8 => ColumnKind.Int,
+        1u8 => ColumnKind.Real,
+        2u8 => ColumnKind.Text,
+        3u8 => ColumnKind.Bool,
+        4u8 => ColumnKind.Bytes,
+        _ => fail lealone.common.corrupt("unknown column kind"),
+    }
+}
+
+pub fn Database.save_catalog(db: Database) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !db.config.persist { return }
+    db_make_dir(db.config.base_dir)?
+    let out = lealone.common.DataBuffer.new()
+    lealone.common.DataBuffer.put_str(mut out, db.name.clone())
+    lealone.common.DataBuffer.put_u64(mut out, db.next_table_id)
+    let nt = db.tables.len()
+    let active = 0u64
+    for i in 0..nt {
+        if !db.tables[i].dropped { active += 1u64 }
+    }
+    lealone.common.DataBuffer.put_u64(mut out, active)
+    for i in 0..nt {
+        let t = db.tables[i].clone()
+        if t.dropped { continue }
+        lealone.common.DataBuffer.put_u64(mut out, t.id)
+        lealone.common.DataBuffer.put_str(mut out, t.name.clone())
+        lealone.common.DataBuffer.put_u32(mut out, t.row_type.columns.len().to_u32())
+        for c in t.row_type.columns.clone() {
+            lealone.common.DataBuffer.put_str(mut out, c.name.clone())
+            lealone.common.DataBuffer.put_byte(mut out, kind_tag(c.kind))
+            lealone.common.DataBuffer.put_byte(mut out, if c.primary_key { 1u8 } else { 0u8 })
+            lealone.common.DataBuffer.put_byte(mut out, if c.nullable { 1u8 } else { 0u8 })
+            match c.default_value {
+                .Some(v) => {
+                    lealone.common.DataBuffer.put_byte(mut out, 1u8)
+                    lealone.common.encode_value(mut out, v)
+                },
+                .None => lealone.common.DataBuffer.put_byte(mut out, 0u8),
+            }
+            lealone.common.DataBuffer.put_byte(mut out, if c.auto_increment { 1u8 } else { 0u8 })
+            lealone.common.DataBuffer.put_byte(mut out, if c.unique { 1u8 } else { 0u8 })
+            match c.check_expr {
+                .Some(ce) => {
+                    lealone.common.DataBuffer.put_byte(mut out, 1u8)
+                    lealone.common.DataBuffer.put_str(mut out, ce)
+                },
+                .None => lealone.common.DataBuffer.put_byte(mut out, 0u8),
+            }
+            match c.ref_table {
+                .Some(rt) => {
+                    lealone.common.DataBuffer.put_byte(mut out, 1u8)
+                    lealone.common.DataBuffer.put_str(mut out, rt)
+                    match c.ref_column {
+                        .Some(rc) => {
+                            lealone.common.DataBuffer.put_byte(mut out, 1u8)
+                            lealone.common.DataBuffer.put_str(mut out, rc)
+                        },
+                        .None => lealone.common.DataBuffer.put_byte(mut out, 0u8),
+                    }
+                },
+                .None => lealone.common.DataBuffer.put_byte(mut out, 0u8),
+            }
+            lealone.common.DataBuffer.put_str(mut out, c.type_spec.clone())
+        }
+        lealone.common.DataBuffer.put_u32(mut out, t.indexes.len().to_u32())
+        for idx in t.indexes.clone() {
+            lealone.common.DataBuffer.put_u64(mut out, idx.id)
+            lealone.common.DataBuffer.put_str(mut out, idx.name.clone())
+            lealone.common.DataBuffer.put_u32(mut out, idx.columns.len().to_u32())
+            for col in idx.columns.clone() {
+                lealone.common.DataBuffer.put_u64(mut out, col)
+            }
+            lealone.common.DataBuffer.put_byte(mut out, if idx.unique { 1u8 } else { 0u8 })
+        }
+        lealone.common.DataBuffer.put_u32(mut out, t.checks.len().to_u32())
+        for chk in t.checks.clone() {
+            lealone.common.DataBuffer.put_str(mut out, chk)
+        }
+        lealone.common.DataBuffer.put_byte(mut out, if t.referential_integrity { 1u8 } else { 0u8 })
+        lealone.common.DataBuffer.put_byte(mut out, if t.hidden { 1u8 } else { 0u8 })
+    }
+    lealone.common.DataBuffer.put_u64(mut out, db.next_index_id)
+    lealone.common.DataBuffer.put_u32(mut out, db.views.len().to_u32())
+    for v in db.views.clone() {
+        lealone.common.DataBuffer.put_str(mut out, v.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, v.query.clone())
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.sequences.len().to_u32())
+    for sq in db.sequences.clone() {
+        lealone.common.DataBuffer.put_str(mut out, sq.name.clone())
+        lealone.common.DataBuffer.put_i64(mut out, sq.current)
+        lealone.common.DataBuffer.put_i64(mut out, sq.increment)
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.triggers.len().to_u32())
+    for tg in db.triggers.clone() {
+        lealone.common.DataBuffer.put_str(mut out, tg.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, tg.table.clone())
+        lealone.common.DataBuffer.put_str(mut out, tg.timing.clone())
+        lealone.common.DataBuffer.put_str(mut out, tg.event.clone())
+        lealone.common.DataBuffer.put_str(mut out, tg.body.clone())
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.users.len().to_u32())
+    for u in db.users.clone() {
+        lealone.common.DataBuffer.put_str(mut out, u.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, u.password.clone())
+        lealone.common.DataBuffer.put_byte(mut out, if u.admin { 1u8 } else { 0u8 })
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.grants.len().to_u32())
+    for g in db.grants.clone() {
+        lealone.common.DataBuffer.put_str(mut out, g.user.clone())
+        lealone.common.DataBuffer.put_str(mut out, g.object_type.clone())
+        lealone.common.DataBuffer.put_str(mut out, g.object_name.clone())
+        lealone.common.DataBuffer.put_str(mut out, g.privilege.clone())
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.roles.len().to_u32())
+    for rn in db.roles.clone() {
+        lealone.common.DataBuffer.put_str(mut out, rn)
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.aliases.len().to_u32())
+    for al in db.aliases.clone() {
+        lealone.common.DataBuffer.put_str(mut out, al.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, al.target.clone())
+    }
+    let nconst = 0u64
+    for c in db.constants.clone() {
+        if c.committed { nconst += 1u64 }
+    }
+    lealone.common.DataBuffer.put_u32(mut out, nconst.to_u32())
+    for c in db.constants.clone() {
+        if c.committed {
+            lealone.common.DataBuffer.put_str(mut out, c.name.clone())
+            lealone.common.encode_value(mut out, c.value.clone())
+        }
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.databases.len().to_u32())
+    for md in db.databases.clone() {
+        lealone.common.DataBuffer.put_str(mut out, md.name.clone())
+        lealone.common.DataBuffer.put_u32(mut out, md.params.len().to_u32())
+        for pp in md.params.clone() {
+            lealone.common.DataBuffer.put_str(mut out, pp.0.clone())
+            lealone.common.DataBuffer.put_str(mut out, pp.1.clone())
+        }
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.services.len().to_u32())
+    for sv in db.services.clone() {
+        lealone.common.DataBuffer.put_str(mut out, sv.name.clone())
+        lealone.common.DataBuffer.put_u32(mut out, sv.methods.len().to_u32())
+        for m in sv.methods.clone() {
+            lealone.common.DataBuffer.put_str(mut out, m.name.clone())
+            lealone.common.DataBuffer.put_str(mut out, m.return_type.clone())
+            lealone.common.DataBuffer.put_u32(mut out, m.params.len().to_u32())
+            for p in m.params.clone() {
+                lealone.common.DataBuffer.put_str(mut out, p.0.clone())
+                lealone.common.DataBuffer.put_str(mut out, p.1.clone())
+            }
+        }
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.comments.len().to_u32())
+    for cm in db.comments.clone() {
+        lealone.common.DataBuffer.put_str(mut out, cm.object_type.clone())
+        lealone.common.DataBuffer.put_str(mut out, cm.object_name.clone())
+        lealone.common.DataBuffer.put_str(mut out, cm.text.clone())
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.user_types.len().to_u32())
+    for ut in db.user_types.clone() {
+        lealone.common.DataBuffer.put_str(mut out, ut.name.clone())
+        lealone.common.DataBuffer.put_byte(mut out, kind_tag(ut.kind))
+        lealone.common.DataBuffer.put_str(mut out, ut.type_spec.clone())
+        match ut.check_expr {
+            .Some(ce) => {
+                lealone.common.DataBuffer.put_byte(mut out, 1u8)
+                lealone.common.DataBuffer.put_str(mut out, ce)
+            },
+            .None => lealone.common.DataBuffer.put_byte(mut out, 0u8),
+        }
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.aggregates.len().to_u32())
+    for ag in db.aggregates.clone() {
+        lealone.common.DataBuffer.put_str(mut out, ag.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, ag.class_name.clone())
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.plugins.len().to_u32())
+    for pl in db.plugins.clone() {
+        lealone.common.DataBuffer.put_str(mut out, pl.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, pl.class_name.clone())
+        lealone.common.DataBuffer.put_u32(mut out, pl.params.len().to_u32())
+        for pp in pl.params.clone() {
+            lealone.common.DataBuffer.put_str(mut out, pp.0.clone())
+            lealone.common.DataBuffer.put_str(mut out, pp.1.clone())
+        }
+        lealone.common.DataBuffer.put_byte(mut out, if pl.running { 1u8 } else { 0u8 })
+    }
+    lealone.common.DataBuffer.put_u32(mut out, db.schemas.len().to_u32())
+    for sc in db.schemas.clone() {
+        lealone.common.DataBuffer.put_str(mut out, sc.name.clone())
+        lealone.common.DataBuffer.put_str(mut out, sc.owner.clone())
+    }
+    let raw = lealone.common.bytes_of_buffer(move out)
+    db_write_bytes(catalog_path(db.config.clone()), raw.view_of())?
+    Database.write_portable_snapshot(db)?
+    Database.write_portable_binary_snapshot(db)?
+}
+
+pub fn Database.open_persistent(name: str, config: lealone.common.Config) -> Database needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let engine = lealone.aote.AOTransactionEngine.open(config.clone())?
+    let db = Database {
+        name: name.clone(),
+        config: config.clone(),
+        engine,
+        closed: false,
+        tables: Vec.new(),
+        table_names: std.Map.new(),
+        views: Vec.new(),
+        sequences: Vec.new(),
+        triggers: Vec.new(),
+        services: Vec.new(),
+        users: Vec.new(),
+        grants: Vec.new(),
+        roles: Vec.new(),
+        aliases: Vec.new(),
+        constants: Vec.new(),
+        databases: Vec.new(),
+        comments: Vec.new(),
+        user_types: Vec.new(),
+        aggregates: Vec.new(),
+        plugins: Vec.new(),
+        query_stats: Vec.new(),
+        schemas: Vec.new(),
+        settings: Vec.new(),
+        scheduler_index_task: false,
+        hidden_next: Vec.new(),
+        next_table_id: 0u64,
+        next_index_id: 1u64,
+        next_session_id: 1u64,
+        active_user_sessions: 0u64,
+        shutdown_databases: Vec.new(),
+    }
+    if !config.persist { return db }
+    db_make_dir(db.config.base_dir)?
+    let path = catalog_path(db.config.clone())
+    if !db_exists(path.clone())? {
+        let nroot = std.path.join(db.config.base_dir.clone(), "db_0/t_0_0/c_2_2.db".clone())
+        if db_exists(nroot.clone())? {
+            Database.load_native_dir(mut db, db.config.base_dir.clone())?
+        } else {
+            let bpath = portable_binary_path(db.config.clone())
+            if db_exists(bpath.clone())? {
+                Database.load_portable_binary_file(mut db, bpath)?
+            } else {
+                let ppath = portable_path(db.config.clone())
+                if db_exists(ppath.clone())? {
+                    Database.load_portable_file(mut db, ppath)?
+                }
+            }
+        }
+        return db
+    }
+    let raw = db_read_bytes(path)?
+    let r = lealone.common.ByteReader.new(move raw)
+    let stored_name = r.read_str()?
+    db.next_table_id = r.read_u64()?
+    let nt = r.read_u64()?
+    for _ in 0..nt {
+        let tid = r.read_u64()?
+        let tname = r.read_str()?
+        let ncols = r.read_u32()?.to_u64()
+        let cols: Vec<Column> = Vec.with_capacity(ncols)
+        for _ in 0..ncols {
+            let cname = r.read_str()?
+            let kind = tag_kind(r.read_byte()?)?
+            let pk = r.read_byte()? != 0u8
+            let nullable = r.read_byte()? != 0u8
+            let has_default = r.read_byte()? != 0u8
+            let col = Column.new(cname, kind, pk, nullable)
+            let col2 = if has_default {
+                let dv = lealone.common.decode_value(mut r)?
+                col.with_default(dv)
+            } else {
+                col
+            }
+            let auto_inc = r.read_byte()? != 0u8
+            let col3 = if auto_inc { col2.with_auto_increment() } else { col2 }
+            let is_unique = r.read_byte()? != 0u8
+            let col4 = if is_unique { col3.with_unique() } else { col3 }
+            let has_check = r.read_byte()? != 0u8
+            let col5 = if has_check {
+                let csql = r.read_str()?
+                col4.with_check(csql)
+            } else {
+                col4
+            }
+            let has_ref = r.read_byte()? != 0u8
+            let col6 = if has_ref {
+                let rtbl = r.read_str()?
+                let has_rcol = r.read_byte()? != 0u8
+                let rcol: Option<str> = if has_rcol { Option.Some(r.read_str()?) } else { Option.None }
+                col5.with_references(rtbl, rcol)
+            } else {
+                col5
+            }
+            let type_spec = r.read_str()?
+            cols.push(col6.with_type_spec(type_spec))
+        }
+        let has_pk = false
+        for ci in 0..cols.len() {
+            if cols[ci].primary_key { has_pk = true }
+        }
+        let rt = if has_pk { RowType.new(cols) } else { RowType.with_hidden_pk(cols) }
+        let tmap = db.engine.open_map("table-${tid}")
+        let nidx = r.read_u32()?.to_u64()
+        let indexes: Vec<Index> = Vec.with_capacity(nidx)
+        for _ in 0..nidx {
+            let iid = r.read_u64()?
+            let iname = r.read_str()?
+            let icols_n = r.read_u32()?.to_u64()
+            let icols: Vec<u64> = Vec.with_capacity(icols_n)
+            for _ in 0..icols_n {
+                icols.push(r.read_u64()?)
+            }
+            let unique = r.read_byte()? != 0u8
+            let imap = db.engine.open_map("index-${tid}-${iid}")
+            indexes.push(Index {
+                id: iid,
+                name: iname,
+                table_id: tid,
+                columns: icols,
+                unique,
+                map: imap,
+            })
+        }
+        let nchk = r.read_u32()?.to_u64()
+        let checks: Vec<str> = Vec.with_capacity(nchk)
+        for _ in 0..nchk {
+            checks.push(r.read_str()?)
+        }
+        let ref_integrity = r.read_byte()? != 0u8
+        let hidden_flag = r.read_byte()? != 0u8
+        while db.tables.len() < tid {
+            let pid = db.tables.len()
+            db.tables.push(Table {
+                id: pid,
+                name: "",
+                row_type: RowType.new(Vec.new()),
+                map: lealone.aote.AOTransactionMap { map_id: 0u64 },
+                indexes: Vec.new(),
+                checks: Vec.new(),
+                dropped: true,
+                referential_integrity: true,
+                hidden: false,
+            })
+        }
+        let t = Table {
+            id: tid,
+            name: tname.clone(),
+            row_type: rt,
+            map: tmap,
+            indexes,
+            checks,
+            dropped: false,
+            referential_integrity: ref_integrity,
+            hidden: hidden_flag,
+        }
+        db.tables.push(t)
+        db.table_names.insert(tname, tid)
+    }
+    db.next_index_id = r.read_u64()?
+    let nv = r.read_u32()?.to_u64()
+    for _ in 0..nv {
+        let vname = r.read_str()?
+        let vquery = r.read_str()?
+        db.views.push(ViewDef { name: vname, query: vquery, columns: Vec.new() })
+    }
+    let nsq = r.read_u32()?.to_u64()
+    for _ in 0..nsq {
+        let sname = r.read_str()?
+        let scur = r.read_i64()?
+        let sinc = r.read_i64()?
+        db.sequences.push(SequenceDef { name: sname, current: scur, increment: sinc, min_value: std.i64.MIN, max_value: std.i64.MAX, cycle: false, cache: 1i64, belongs_to_table: false })
+    }
+    let ntg = r.read_u32()?.to_u64()
+    for _ in 0..ntg {
+        let tname = r.read_str()?
+        let ttbl = r.read_str()?
+        let ttim = r.read_str()?
+        let tevt = r.read_str()?
+        let tbody = r.read_str()?
+        db.triggers.push(TriggerDef { name: tname, table: ttbl, timing: ttim, event: tevt, body: tbody })
+    }
+    let nu = r.read_u32()?.to_u64()
+    for _ in 0..nu {
+        let un = r.read_str()?
+        let up = r.read_str()?
+        let ua = r.read_byte()? != 0u8
+        db.users.push(UserDef { name: un, password: up, admin: ua })
+    }
+    let ng = r.read_u32()?.to_u64()
+    for _ in 0..ng {
+        let gu = r.read_str()?
+        let gt = r.read_str()?
+        let go = r.read_str()?
+        let gp = r.read_str()?
+        db.grants.push(GrantDef { user: gu, object_type: gt, object_name: go, privilege: gp })
+    }
+    let nr = r.read_u32()?.to_u64()
+    for _ in 0..nr {
+        let rn = r.read_str()?
+        db.roles.push(rn)
+    }
+    let nal = r.read_u32()?.to_u64()
+    for _ in 0..nal {
+        let an = r.read_str()?
+        let at = r.read_str()?
+        db.aliases.push(AliasDef { name: an, target: at })
+    }
+    let nconst = r.read_u32()?.to_u64()
+    for _ in 0..nconst {
+        let cname = r.read_str()?
+        let cval = lealone.common.decode_value(mut r)?
+        db.constants.push(ConstantDef { name: cname, value: cval, committed: true, tx_id: 0u64 })
+    }
+    let nmdb = r.read_u32()?.to_u64()
+    for _ in 0..nmdb {
+        let dname = r.read_str()?
+        let npr = r.read_u32()?.to_u64()
+        let prs: Vec<(str, str)> = Vec.with_capacity(npr)
+        for _ in 0..npr {
+            let pk = r.read_str()?
+            let pv = r.read_str()?
+            prs.push((pk, pv))
+        }
+        db.databases.push(ManagedDatabase { name: dname, params: prs })
+    }
+    let nsv = r.read_u32()?.to_u64()
+    for _ in 0..nsv {
+        let sname = r.read_str()?
+        let nm = r.read_u32()?.to_u64()
+        let methods: Vec<ServiceMethodDef> = Vec.with_capacity(nm)
+        for _ in 0..nm {
+            let mname = r.read_str()?
+            let mret = r.read_str()?
+            let np = r.read_u32()?.to_u64()
+            let params: Vec<(str, str)> = Vec.with_capacity(np)
+            for _ in 0..np {
+                let pn = r.read_str()?
+                let pt = r.read_str()?
+                params.push((pn, pt))
+            }
+            methods.push(ServiceMethodDef { name: mname, params, return_type: mret })
+        }
+        db.services.push(ServiceDef { name: sname, methods })
+    }
+    let ncm = r.read_u32()?.to_u64()
+    for _ in 0..ncm {
+        let cmt = r.read_str()?
+        let cmo = r.read_str()?
+        let cmx = r.read_str()?
+        db.comments.push(CommentDef { object_type: cmt, object_name: cmo, text: cmx })
+    }
+    let nut = r.read_u32()?.to_u64()
+    for _ in 0..nut {
+        let utn = r.read_str()?
+        let utk = tag_kind(r.read_byte()?)?
+        let uts = r.read_str()?
+        let has_chk = r.read_byte()? != 0u8
+        let utc: Option<str> = if has_chk { Option.Some(r.read_str()?) } else { Option.None }
+        db.user_types.push(UserTypeDef { name: utn, kind: utk, type_spec: uts, check_expr: utc })
+    }
+    let nag = r.read_u32()?.to_u64()
+    for _ in 0..nag {
+        let agn = r.read_str()?
+        let agc = r.read_str()?
+        db.aggregates.push(AggregateDef { name: agn, class_name: agc })
+    }
+    let npl = r.read_u32()?.to_u64()
+    for _ in 0..npl {
+        let pln = r.read_str()?
+        let plc = r.read_str()?
+        let np = r.read_u32()?.to_u64()
+        let plp: Vec<(str, str)> = Vec.with_capacity(np)
+        for _ in 0..np {
+            let pk = r.read_str()?
+            let pv = r.read_str()?
+            plp.push((pk, pv))
+        }
+        let plr = r.read_byte()? != 0u8
+        db.plugins.push(PluginDef { name: pln, class_name: plc, params: plp, running: plr })
+    }
+    let nsc = r.read_u32()?.to_u64()
+    for _ in 0..nsc {
+        let scn = r.read_str()?
+        let sco = r.read_str()?
+        db.schemas.push(SchemaDef { name: scn, owner: sco })
+    }
+    let _ = stored_name
+    db
+}
+
+pub fn Database.pending_wal_bytes(db: Database) -> u64 {
+    lealone.aote.AOTransactionEngine.pending_wal_bytes(db.engine)
+}
+
+pub fn Database.flush_pending_wal(mut db: Database) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.aote.AOTransactionEngine.flush_pending_wal(mut db.engine)?
+}
+
+pub fn Database.poll_log_sync(mut db: Database, elapsed_ms: u64) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.aote.AOTransactionEngine.poll_log_sync(mut db.engine, elapsed_ms)?
+}
+
+@derive(std.Eq, std.Show)
+pub struct RecoveryLayoutInfo {
+    pub db_catalog: bool,
+    pub wal_present: bool,
+    pub wal_bytes: u64,
+    pub wal_records: u64,
+    pub aose_catalog: bool,
+    pub aose_maps: bool,
+    pub chunks_meta: bool,
+    pub chunk_files: u64,
+    pub chunk_count: u64,
+    pub chunk_used_bytes: u64,
+    pub chunks_loadable: bool,
+}
+
+fn rec_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+fn rec_count_chunk_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return 0u64 }
+    let n = 0u64
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        if entries[i].kind is std.sys.FileKind.File && nm.starts_with("chunk-".clone()) && nm.ends_with(".bin".clone()) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn rec_collect_db_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return () }
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        let child = if rel.len() == 0u64 { nm.clone() } else { "${rel}/${nm}" }
+        match entries[i].kind {
+            std.sys.FileKind.Dir => rec_collect_db_files(root.clone(), child, mut out),
+            std.sys.FileKind.File => if nm.ends_with(".db".clone()) { out.push(child) },
+            _ => {},
+        }
+    }
+}
+
+pub fn inspect_recovery_layout(config: lealone.common.Config) -> RecoveryLayoutInfo needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let db_catalog = rec_exists(catalog_path(config.clone()))
+    let wpath = lealone.aote.wal_path(config.clone())
+    let wal_present = rec_exists(wpath.clone())
+    let wal_bytes = if wal_present {
+        let wal_raw: Vec<u8> = try { std.sys.Fs.read(wpath.clone())? } catch { _ => Vec.new() }
+        wal_raw.len()
+    } else { 0u64 }
+    let wal_records = if wal_present {
+        let recs = lealone.aote.read_wal(config.clone())?
+        recs.len()
+    } else { 0u64 }
+    let aose_dir = std.path.join(config.base_dir.clone(), "aose".clone())
+    let aose_catalog = rec_exists(std.path.join(aose_dir.clone(), "db_1/t_1_0/c_2_2.db".clone()))
+    let chunks_meta = rec_exists(std.path.join(aose_dir.clone(), "db_0/t_0_0/c_2_2.db".clone()))
+    let db_files: Vec<str> = Vec.new()
+    rec_collect_db_files(aose_dir.clone(), "".clone(), mut db_files)
+    let chunk_files = db_files.len()
+    let chunk_count = 0u64
+    let chunk_used_bytes = 0u64
+    let aose_maps = false
+    for i in 0..db_files.len() {
+        let rel = db_files[i].clone()
+        if (rel.starts_with("db_1/t_1_".clone()) || rel.starts_with("db_1/i_1_".clone()))
+            && !rel.starts_with("db_1/t_1_0/".clone()) {
+            aose_maps = true
+        }
+        let p = std.path.join(aose_dir.clone(), rel)
+        let raw = try { std.sys.Fs.read(p)? } catch { _ => Vec.new() }
+        match lealone.aose.decode_row_map_chunk(raw.clone()) {
+            Option.Some(_) => {
+                chunk_count += 1u64
+                chunk_used_bytes += raw.len()
+            },
+            Option.None => {
+                match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+                    Option.Some(f) => {
+                        if f.pages.len() > 0u64 {
+                            chunk_count += 1u64
+                            chunk_used_bytes += raw.len()
+                        }
+                    },
+                    Option.None => {},
+                }
+            },
+        }
+    }
+    let chunks_loadable = chunk_count == chunk_files
+    RecoveryLayoutInfo {
+        db_catalog,
+        wal_present,
+        wal_bytes,
+        wal_records,
+        aose_catalog,
+        aose_maps,
+        chunks_meta,
+        chunk_files,
+        chunk_count,
+        chunk_used_bytes,
+        chunks_loadable,
+    }
+}
+
+pub fn Database.checkpoint_persistent(mut db: Database) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    db.save_catalog()?
+    db.engine.checkpoint_persistent()?
+}
+
+// ---------------------------------------------------------------------------
+// Portable directory snapshot (cross-version SQL text file in database dir)
+// ---------------------------------------------------------------------------
+
+pub fn portable_path(config: lealone.common.Config) -> str {
+    std.path.join(config.base_dir, "lealone-portable.sql")
+}
+
+fn pp_kind_sql(kind: ColumnKind) -> str {
+    match kind {
+        ColumnKind.Int => "INT",
+        ColumnKind.Real => "DOUBLE",
+        ColumnKind.Text => "VARCHAR",
+        ColumnKind.Bool => "BOOL",
+        ColumnKind.Bytes => "BLOB",
+    }
+}
+
+fn pp_hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..data.len {
+        let v = data[i].to_u64()
+        let one = std.bytes.Bytes.with_capacity(2u64)
+        one.push_byte(digits.byte(v >> 4u64))
+        one.push_byte(digits.byte(v & 15u64))
+        std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+    }
+    out
+}
+
+fn pp_render_value(v: lealone.common.Value) -> str {
+    match v {
+        lealone.common.Value.Null => "NULL",
+        lealone.common.Value.Int(i) => "${i}",
+        lealone.common.Value.Real(f) => lealone.common.Value.to_text(lealone.common.Value.Real(f)),
+        lealone.common.Value.Decimal { .. } => lealone.common.decimal_to_text(v.clone()),
+        lealone.common.Value.Bool(b) => if b { "TRUE" } else { "FALSE" },
+        lealone.common.Value.Text(s) => {
+            let out = "'"
+            for i in 0..s.len() {
+                let b = s.byte(i)
+                if b == '\'' { std.text.push(mut out, "''") }
+                else {
+                    let one = std.bytes.Bytes.with_capacity(1u64)
+                    one.push_byte(b)
+                    std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+                }
+            }
+            std.text.push(mut out, "'")
+            out
+        },
+        lealone.common.Value.Bytes(bs) => "X'${pp_hex(bs.view_of())}'",
+        lealone.common.Value.Enum { ordinal, label } => "${ordinal}",
+        lealone.common.Value.Array(items) => {
+            let out = "("
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, pp_render_value(items[i].clone()))
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+    }
+}
+
+pub fn Database.write_portable_snapshot(db: Database) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !db.config.persist { return }
+    db_make_dir(db.config.base_dir)?
+    let out = "-- LEALONE_PORTABLE_V1\n"
+    let names = db.table_names_list()
+    for ti in 0..names.len() {
+        let tname = names[ti].clone()
+        let tid = match db.table_names.lookup(tname.clone()) { .Some(v) => v, .None => continue }
+        let rt = match db.table_row_type(tid)? { .Some(v) => v, .None => continue }
+        std.text.push(mut out, "CREATE TABLE ${tname} (")
+        for ci in 0..rt.columns.len() {
+            let c = rt.columns[ci].clone()
+            if ci > 0u64 { std.text.push(mut out, ", ") }
+            std.text.push(mut out, "${c.name} ${pp_kind_sql(c.kind)}")
+            if c.primary_key { std.text.push(mut out, " PRIMARY KEY") }
+            if !c.nullable && !c.primary_key { std.text.push(mut out, " NOT NULL") }
+        }
+        std.text.push(mut out, ");\n")
+        let tx = lealone.aote.AOTransaction.new(0u64, 0u64, lealone.aote.IsolationLevel.ReadCommitted, 1_000_000_000u64)
+        let rows = Database.scan(db, tx, tid)?
+        if rows.len() > 2000u64 { return () }
+        for ri in 0..rows.len() {
+            let row = rows[ri].clone()
+            std.text.push(mut out, "INSERT INTO ${tname} VALUES (")
+            for vi in 0..row.values.len() {
+                if vi > 0u64 { std.text.push(mut out, ", ") }
+                std.text.push(mut out, pp_render_value(row.values[vi].clone()))
+            }
+            std.text.push(mut out, ");\n")
+        }
+        let idxs = Database.table_indexes(db, tid)?
+        for ii in 0..idxs.len() {
+            let idx = idxs[ii].clone()
+            if idx.name.starts_with("uniq_".clone()) { continue }
+            std.text.push(mut out, if idx.unique { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " })
+            std.text.push(mut out, idx.name.clone())
+            std.text.push(mut out, " ON ${tname} (")
+            for ci in 0..idx.columns.len() {
+                if ci > 0u64 { std.text.push(mut out, ", ") }
+                let ciu = idx.columns[ci]
+                if ciu < rt.columns.len() { std.text.push(mut out, rt.columns[ciu].name.clone()) }
+            }
+            std.text.push(mut out, ");\n")
+        }
+    }
+    for i in 0..db.sequences.len() {
+        let sq = db.sequences[i].clone()
+        std.text.push(mut out, "CREATE SEQUENCE ${sq.name} START WITH ${sq.current} INCREMENT BY ${sq.increment};\n")
+    }
+    for i in 0..db.views.len() {
+        let vw = db.views[i].clone()
+        std.text.push(mut out, "CREATE VIEW ${vw.name} AS ${vw.query};\n")
+    }
+    db_write_bytes(portable_path(db.config.clone()), std.bytes.of_str(out.clone()).view_of())?
+}
+
+fn ps_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ps_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ps_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ps_contains_ci(s: str, needle: str) -> bool {
+    let n = ps_upper(needle.clone())
+    let u = ps_upper(s.clone())
+    if n.len() == 0u64 { return true }
+    if n.len() > u.len() { return false }
+    let i = 0u64
+    while i + n.len() <= u.len() {
+        let ok = true
+        for j in 0..n.len() {
+            if u.byte(i + j) != n.byte(j) { ok = false }
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn ps_strip_comments(text: str) -> str {
+    let out = ""
+    let line = std.bytes.Bytes.new()
+    let i = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            let l = std.bytes.to_str(line.view_of()) ?? ""
+            let lt = ps_trim(l)
+            if lt.len() > 0u64 && !lt.starts_with("--".clone()) {
+                std.text.push(mut out, l)
+                std.text.push(mut out, "\n")
+            }
+            // reset line buffer
+            let fresh = std.bytes.Bytes.new()
+            line = fresh
+            if i < text.len() { line.push_byte('\n') }
+        } else {
+            line.push_byte(text.byte(i))
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn ps_split_statements(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let clean = ps_strip_comments(text)
+    let start = 0u64
+    let in_str = false
+    let i = 0u64
+    while i <= clean.len() {
+        if i == clean.len() {
+            let part = ps_trim(ps_slice(clean.clone(), start, i))
+            if part.len() > 0u64 { out.push(part) }
+            break
+        }
+        let b = clean.byte(i)
+        if b == '\'' {
+            if in_str && i + 1u64 < clean.len() && clean.byte(i + 1u64) == '\'' {
+                i += 2u64
+                continue
+            }
+            in_str = !in_str
+        } else if b == ';' && !in_str {
+            let part = ps_trim(ps_slice(clean.clone(), start, i))
+            if part.len() > 0u64 { out.push(part) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn ps_find_ci(s: str, needle: str, from: u64) -> i64 {
+    let u = ps_upper(s.clone())
+    let n = ps_upper(needle.clone())
+    if n.len() == 0u64 { return from.to_i64() }
+    if from + n.len() > u.len() { return -1i64 }
+    let i = from
+    while i + n.len() <= u.len() {
+        let ok = true
+        for j in 0..n.len() {
+            if u.byte(i + j) != n.byte(j) { ok = false }
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn ps_strip_schema(name: str) -> str {
+    let dot = 0u64
+    let has = false
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i + 1u64; has = true }
+    }
+    if has { ps_slice(name.clone(), dot, name.len()) } else { name.clone() }
+}
+
+fn ps_split_top(text: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let depth = 0i64
+    let in_str = false
+    let i = 0u64
+    while i <= text.len() {
+        if i == text.len() {
+            out.push(ps_trim(ps_slice(text.clone(), start, i)))
+            break
+        }
+        let b = text.byte(i)
+        if b == '\'' {
+            if in_str && i + 1u64 < text.len() && text.byte(i + 1u64) == '\'' {
+                i += 2u64
+                continue
+            }
+            in_str = !in_str
+        } else if !in_str {
+            if b == '(' { depth += 1i64 }
+            else if b == ')' { depth -= 1i64 }
+            else if b == sep && depth == 0i64 {
+                out.push(ps_trim(ps_slice(text.clone(), start, i)))
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn ps_kind_from_type(t: str) -> ColumnKind {
+    let u = ps_upper(t.clone())
+    if u == "INT" || u == "INTEGER" || u == "BIGINT" || u == "LONG" || u == "SMALLINT" || u == "TINYINT" || u == "MEDIUMINT" || u == "SERIAL" {
+        ColumnKind.Int
+    } else if u == "DOUBLE" || u == "REAL" || u == "FLOAT" || u == "DECIMAL" || u == "NUMERIC" {
+        ColumnKind.Real
+    } else if u == "BOOL" || u == "BOOLEAN" {
+        ColumnKind.Bool
+    } else if u == "BLOB" || u == "BINARY" || u == "VARBINARY" {
+        ColumnKind.Bytes
+    } else {
+        ColumnKind.Text
+    }
+}
+
+fn ps_hex_decode(hex: str) -> Vec<u8> fails { lealone.common.DbError } {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i + 1u64 < hex.len() {
+        let hi = ps_hex_val(hex.byte(i))
+        let lo = ps_hex_val(hex.byte(i + 1u64))
+        if hi < 0i64 || lo < 0i64 { fail lealone.common.corrupt("bad portable hex") }
+        out.push(((hi.to_u64() << 4u64) | lo.to_u64()).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+fn ps_hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { (b.to_i64() - 48i64) }
+    else if b >= 'a' && b <= 'f' { (b.to_i64() - 87i64) }
+    else if b >= 'A' && b <= 'F' { (b.to_i64() - 55i64) }
+    else { -1i64 }
+}
+
+fn ps_parse_value(tok: str) -> lealone.common.Value fails { lealone.common.DbError } {
+    let t = ps_trim(tok.clone())
+    let u = ps_upper(t.clone())
+    if u == "NULL" { return lealone.common.Value.Null }
+    if u == "TRUE" { return lealone.common.Value.Bool(true) }
+    if u == "FALSE" { return lealone.common.Value.Bool(false) }
+    if t.len() >= 3u64 && (t.byte(0u64) == 'X' || t.byte(0u64) == 'x') && t.byte(1u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        let hex = ps_slice(t.clone(), 2u64, t.len() - 1u64)
+        return lealone.common.Value.Bytes(ps_hex_decode(hex)?)
+    }
+    if t.len() >= 2u64 && t.byte(0u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        let raw = ps_slice(t.clone(), 1u64, t.len() - 1u64)
+        let out = ""
+        let i = 0u64
+        while i < raw.len() {
+            if raw.byte(i) == '\'' && i + 1u64 < raw.len() && raw.byte(i + 1u64) == '\'' {
+                std.text.push(mut out, "'")
+                i += 2u64
+            } else {
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                one.push_byte(raw.byte(i))
+                std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+                i += 1u64
+            }
+        }
+        return lealone.common.Value.Text(out)
+    }
+    if t.starts_with("(") && t.ends_with(")") {
+        let inner = ps_slice(t.clone(), 1u64, t.len() - 1u64)
+        let parts = ps_split_top(inner, ',')
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        for pi in 0..parts.len() { vals.push(ps_parse_value(parts[pi].clone())?) }
+        return lealone.common.Value.Array(vals)
+    }
+    let is_float = t.contains(".") || t.contains("e") || t.contains("E")
+    if is_float {
+        let f = try { std.num.parse_f64(t.clone())? } catch { _ => fail lealone.common.corrupt("bad portable float: ${t}") }
+        lealone.common.Value.Real(f)
+    } else {
+        let n = try { std.num.parse_i64(t.clone())? } catch { _ => fail lealone.common.corrupt("bad portable int: ${t}") }
+        lealone.common.Value.Int(n)
+    }
+}
+
+fn ps_unquote_sql_text(tok: str) -> str {
+    let t = ps_trim(tok)
+    if t.len() >= 2u64 && t.byte(0u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        let raw = ps_slice(t.clone(), 1u64, t.len() - 1u64)
+        let out = ""
+        let i = 0u64
+        while i < raw.len() {
+            if raw.byte(i) == '\'' && i + 1u64 < raw.len() && raw.byte(i + 1u64) == '\'' {
+                std.text.push_byte(mut out, '\'')
+                i += 2u64
+            } else {
+                std.text.push_byte(mut out, raw.byte(i))
+                i += 1u64
+            }
+        }
+        return out
+    }
+    t
+}
+
+fn ps_enum_spec_from_column_part(part: str) -> str {
+    let p = 0u64
+    while p < part.len() && (part.byte(p) == ' ' || part.byte(p) == '\t' || part.byte(p) == '\n' || part.byte(p) == '\r') { p += 1u64 }
+    while p < part.len() && !(part.byte(p) == ' ' || part.byte(p) == '\t' || part.byte(p) == '\n' || part.byte(p) == '\r') { p += 1u64 }
+    while p < part.len() && (part.byte(p) == ' ' || part.byte(p) == '\t' || part.byte(p) == '\n' || part.byte(p) == '\r') { p += 1u64 }
+    let ts = p
+    while p < part.len() && ((part.byte(p) >= 'a' && part.byte(p) <= 'z') || (part.byte(p) >= 'A' && part.byte(p) <= 'Z')) { p += 1u64 }
+    let type_word = ps_slice(part.clone(), ts, p)
+    if ps_upper(type_word) != "ENUM" { return "".clone() }
+    while p < part.len() && (part.byte(p) == ' ' || part.byte(p) == '\t' || part.byte(p) == '\n' || part.byte(p) == '\r') { p += 1u64 }
+    if p >= part.len() || part.byte(p) != '(' { return "".clone() }
+    let close = ps_find_close_paren(part.clone(), p)
+    let inner = ps_slice(part.clone(), p + 1u64, close)
+    let labels = ps_split_top(inner, ',')
+    let out = "enum:"
+    for i in 0..labels.len() {
+        if i > 0u64 { std.text.push(mut out, ",".clone()) }
+        std.text.push(mut out, ps_unquote_sql_text(labels[i].clone()))
+    }
+    out
+}
+
+fn ps_create_table_from_ddl(mut db: Database, stmt: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let ti = ps_find_ci(stmt.clone(), "TABLE".clone(), 0u64)
+    if ti < 0i64 { return () }
+    let mut_i = ti.to_u64() + 5u64
+    while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    let tstart = mut_i
+    while mut_i < stmt.len() && stmt.byte(mut_i) != ' ' && stmt.byte(mut_i) != '(' && stmt.byte(mut_i) != '\t' && stmt.byte(mut_i) != '\n' && stmt.byte(mut_i) != '\r' { mut_i += 1u64 }
+    let raw_name = ps_slice(stmt.clone(), tstart, mut_i)
+    let tname = ps_strip_schema(raw_name)
+    let lp = ps_find_ci(stmt.clone(), "(".clone(), mut_i)
+    if lp < 0i64 { return () }
+    let open = lp.to_u64()
+    let depth = 1i64
+    let i = open + 1u64
+    let in_str = false
+    while i < stmt.len() && depth > 0i64 {
+        let b = stmt.byte(i)
+        if b == '\'' {
+            if in_str && i + 1u64 < stmt.len() && stmt.byte(i + 1u64) == '\'' {
+                i += 2u64
+                continue
+            }
+            in_str = !in_str
+        } else if !in_str {
+            if b == '(' { depth += 1i64 }
+            else if b == ')' { depth -= 1i64 }
+        }
+        i += 1u64
+    }
+    if depth != 0i64 { fail lealone.common.corrupt("unterminated CREATE TABLE in portable file") }
+    let close = i - 1u64
+    let body = ps_slice(stmt.clone(), open + 1u64, close)
+    let parts = ps_split_top(body, ',')
+    let cols: Vec<Column> = Vec.new()
+    let table_pk_cols: Vec<str> = Vec.new()
+    for pi in 0..parts.len() {
+        let part = ps_trim(parts[pi].clone())
+        let up = ps_upper(part.clone())
+        if up.starts_with("PRIMARY") {
+            let lp = ps_find_ci(part.clone(), "(".clone(), 0u64)
+            if lp >= 0i64 {
+                let close_pk = ps_find_close_paren(part.clone(), lp.to_u64())
+                let inner_pk = ps_slice(part.clone(), lp.to_u64() + 1u64, close_pk)
+                let cpk = ps_split_top(inner_pk, ',')
+                for ki in 0..cpk.len() {
+                    let nm = ps_strip_schema(ps_trim(cpk[ki].clone()))
+                    if nm.len() > 0u64 { table_pk_cols.push(nm) }
+                }
+            }
+        }
+        if up.starts_with("CONSTRAINT") || up.starts_with("PRIMARY") || up.starts_with("UNIQUE") || up.starts_with("FOREIGN") || up.starts_with("CHECK") {
+            continue
+        }
+        if part.len() == 0u64 { continue }
+        // column name = first token
+        let toks: Vec<str> = Vec.new()
+        let p = 0u64
+        while p < part.len() {
+            while p < part.len() && (part.byte(p) == ' ' || part.byte(p) == '\t' || part.byte(p) == '\n' || part.byte(p) == '\r') { p += 1u64 }
+            if p >= part.len() { break }
+            let st = p
+            while p < part.len() && part.byte(p) != ' ' && part.byte(p) != '\t' && part.byte(p) != '\n' && part.byte(p) != '\r' { p += 1u64 }
+            toks.push(ps_slice(part.clone(), st, p))
+        }
+        if toks.len() < 2u64 { continue }
+        let cname = toks[0].clone()
+        let type_tok = toks[1].clone()
+        let tparen = ps_find_ci(type_tok.clone(), "(".clone(), 0u64)
+        let base_type = if tparen > 0i64 { ps_slice(type_tok.clone(), 0u64, tparen.to_u64()) } else { type_tok.clone() }
+        let kind = ps_kind_from_type(base_type)
+        let pk = ps_contains_ci(up.clone(), "PRIMARY KEY".clone())
+        let nullable = !ps_contains_ci(up.clone(), "NOT NULL".clone())
+        let enum_spec = ps_enum_spec_from_column_part(part.clone())
+        let mut_col = Column.new(cname, kind, pk, nullable)
+        if enum_spec.len() > 0u64 { mut_col = mut_col.with_type_spec(enum_spec) }
+        cols.push(mut_col)
+    }
+    if cols.len() == 0u64 { return () }
+    for pki in 0..table_pk_cols.len() {
+        for ci in 0..cols.len() {
+            if ps_upper(cols[ci].name.clone()) == ps_upper(table_pk_cols[pki].clone()) {
+                cols[ci].primary_key = true
+            }
+        }
+    }
+    let _ = Database.create_table(mut db, tname, cols)?
+}
+
+fn ps_find_close_paren(s: str, open: u64) -> u64 {
+    let depth = 1i64
+    let i = open + 1u64
+    let in_str = false
+    while i < s.len() && depth > 0i64 {
+        let b = s.byte(i)
+        if b == '\'' {
+            if in_str && i + 1u64 < s.len() && s.byte(i + 1u64) == '\'' {
+                i += 2u64
+                continue
+            }
+            in_str = !in_str
+        } else if !in_str {
+            if b == '(' { depth += 1i64 }
+            else if b == ')' { depth -= 1i64 }
+        }
+        i += 1u64
+    }
+    if i == 0u64 { 0u64 } else { i - 1u64 }
+}
+
+fn ps_insert_from_sql(mut db: Database, mut tx: lealone.aote.AOTransaction, stmt: str) -> () needs { std.sys.Clock } fails { lealone.common.DbError } {
+    let into_i = ps_find_ci(stmt.clone(), "INTO".clone(), 0u64)
+    if into_i < 0i64 { return () }
+    let mut_i = into_i.to_u64() + 4u64
+    while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    let tstart = mut_i
+    while mut_i < stmt.len() && stmt.byte(mut_i) != ' ' && stmt.byte(mut_i) != '(' && stmt.byte(mut_i) != '\t' && stmt.byte(mut_i) != '\n' && stmt.byte(mut_i) != '\r' { mut_i += 1u64 }
+    let tname = ps_strip_schema(ps_slice(stmt.clone(), tstart, mut_i))
+    let tid = match db.table_names.lookup(tname.clone()) { .Some(v) => v, .None => return () }
+    let rt = match db.table_row_type(tid)? { .Some(v) => v, .None => return () }
+    let connames: Vec<str> = Vec.new()
+    let has_cols = mut_i < stmt.len() && stmt.byte(mut_i) == '('
+    let after_cols = mut_i
+    let mut_after = after_cols
+    if has_cols {
+        let close = ps_find_close_paren(stmt.clone(), mut_i)
+        let inner = ps_slice(stmt.clone(), mut_i + 1u64, close)
+        let cparts = ps_split_top(inner, ',')
+        for ci in 0..cparts.len() { connames.push(ps_trim(cparts[ci].clone())) }
+        mut_after = close + 1u64
+    }
+    let values_i = ps_find_ci(stmt.clone(), "VALUES".clone(), mut_after)
+    if values_i < 0i64 { return () }
+    let p = values_i.to_u64() + 6u64
+    while p < stmt.len() {
+        while p < stmt.len() && (stmt.byte(p) == ' ' || stmt.byte(p) == '\t' || stmt.byte(p) == '\n' || stmt.byte(p) == '\r' || stmt.byte(p) == ',') { p += 1u64 }
+        if p >= stmt.len() { break }
+        if stmt.byte(p) != '(' { break }
+        let close = ps_find_close_paren(stmt.clone(), p)
+        let row_inner = ps_slice(stmt.clone(), p + 1u64, close)
+        let vparts = ps_split_top(row_inner, ',')
+        let parsed: Vec<lealone.common.Value> = Vec.new()
+        for vi in 0..vparts.len() { parsed.push(ps_parse_value(vparts[vi].clone())?) }
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        if has_cols {
+            for ci in 0..rt.columns.len() {
+                let cname = rt.columns[ci].name.clone()
+                let found = false
+                let val = lealone.common.Value.Null
+                for k in 0..connames.len() {
+                    if ps_upper(connames[k].clone()) == ps_upper(cname.clone()) {
+                        if k < parsed.len() { val = parsed[k].clone() }
+                        found = true
+                    }
+                }
+                let _ = found
+                vals.push(val)
+            }
+        } else {
+            for vi in 0..rt.columns.len() {
+                if vi < parsed.len() { vals.push(parsed[vi].clone()) } else { vals.push(lealone.common.Value.Null) }
+            }
+        }
+        Database.insert(mut db, mut tx, tid, lealone.db.Row.new(vals))?
+        p = close + 1u64
+    }
+}
+
+fn ps_read_int_after(up: str, key: str) -> i64 {
+    let ki = ps_find_ci(up.clone(), key.clone(), 0u64)
+    if ki < 0i64 { return 0i64 }
+    let raw = up.clone()
+    let mut_i = ki.to_u64() + key.len()
+    while mut_i < raw.len() && (raw.byte(mut_i) == ' ' || raw.byte(mut_i) == '\t' || raw.byte(mut_i) == '\n' || raw.byte(mut_i) == '\r') { mut_i += 1u64 }
+    let neg = mut_i < raw.len() && raw.byte(mut_i) == '-'
+    if neg || (mut_i < raw.len() && raw.byte(mut_i) == '+') { mut_i += 1u64 }
+    let v = 0i64
+    while mut_i < raw.len() {
+        let b = raw.byte(mut_i)
+        if b < '0' || b > '9' { break }
+        v = v * 10i64 + (b.to_i64() - 48i64)
+        mut_i += 1u64
+    }
+    if neg { -v } else { v }
+}
+
+fn ps_create_index_from_ddl(mut db: Database, stmt: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let up = ps_upper(stmt.clone())
+    let ki = ps_find_ci(up.clone(), "INDEX".clone(), 0u64)
+    if ki < 0i64 { return () }
+    let unique = ps_find_ci(up.clone(), "UNIQUE".clone(), 0u64) >= 0i64
+    let mut_i = ki.to_u64() + 5u64
+    while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    let istart = mut_i
+    while mut_i < stmt.len() && stmt.byte(mut_i) != ' ' && stmt.byte(mut_i) != '\t' && stmt.byte(mut_i) != '\n' && stmt.byte(mut_i) != '\r' { mut_i += 1u64 }
+    let iname = ps_strip_schema(ps_slice(stmt.clone(), istart, mut_i))
+    let on_i = ps_find_ci(stmt.clone(), " ON ".clone(), mut_i)
+    if on_i < 0i64 { return () }
+    let mut_t = on_i.to_u64() + 4u64
+    while mut_t < stmt.len() && (stmt.byte(mut_t) == ' ' || stmt.byte(mut_t) == '\t' || stmt.byte(mut_t) == '\n' || stmt.byte(mut_t) == '\r') { mut_t += 1u64 }
+    let tstart = mut_t
+    while mut_t < stmt.len() && stmt.byte(mut_t) != ' ' && stmt.byte(mut_t) != '(' && stmt.byte(mut_t) != '\t' && stmt.byte(mut_t) != '\n' && stmt.byte(mut_t) != '\r' { mut_t += 1u64 }
+    let tname = ps_strip_schema(ps_slice(stmt.clone(), tstart, mut_t))
+    let tid = match db.table_names.lookup(tname.clone()) { .Some(v) => v, .None => return () }
+    let rt = match db.table_row_type(tid)? { .Some(v) => v, .None => return () }
+    let lp = ps_find_ci(stmt.clone(), "(".clone(), mut_t)
+    if lp < 0i64 { return () }
+    let close = ps_find_close_paren(stmt.clone(), lp.to_u64())
+    let inner = ps_slice(stmt.clone(), lp.to_u64() + 1u64, close)
+    let cparts = ps_split_top(inner, ',')
+    let cols: Vec<u64> = Vec.new()
+    for ci in 0..cparts.len() {
+        let cn = ps_strip_schema(ps_trim(cparts[ci].clone()))
+        match rt.column_index(cn) { .Some(ix) => cols.push(ix), .None => {} }
+    }
+    if cols.len() > 0u64 {
+        let _ = Database.create_index(mut db, tid, iname, cols, unique)?
+    }
+}
+
+fn ps_create_sequence_from_ddl(mut db: Database, stmt: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let up = ps_upper(stmt.clone())
+    let ki = ps_find_ci(up.clone(), "SEQUENCE".clone(), 0u64)
+    if ki < 0i64 { return () }
+    let mut_i = ki.to_u64() + 8u64
+    while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    let start = mut_i
+    while mut_i < stmt.len() && stmt.byte(mut_i) != ' ' && stmt.byte(mut_i) != '\t' && stmt.byte(mut_i) != '\n' && stmt.byte(mut_i) != '\r' { mut_i += 1u64 }
+    let sname = ps_strip_schema(ps_slice(stmt.clone(), start, mut_i))
+    let sv = ps_read_int_after(up.clone(), "START WITH".clone())
+    if sv == 0i64 && ps_find_ci(up.clone(), "START WITH".clone(), 0u64) < 0i64 { sv = 1i64 }
+    let inc = ps_read_int_after(up.clone(), "INCREMENT BY".clone())
+    if ps_find_ci(up.clone(), "INCREMENT BY".clone(), 0u64) < 0i64 { inc = 1i64 }
+    if inc == 0i64 { inc = 1i64 }
+    let _ = Database.create_sequence(mut db, sname, sv, inc, true)?
+}
+
+fn ps_strip_block_comments(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let in_comment = false
+    while i < s.len() {
+        if !in_comment && i + 1u64 < s.len() && s.byte(i) == '/' && s.byte(i + 1u64) == '*' {
+            in_comment = true
+            i += 2u64
+        } else if in_comment && i + 1u64 < s.len() && s.byte(i) == '*' && s.byte(i + 1u64) == '/' {
+            in_comment = false
+            i += 2u64
+        } else if !in_comment {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ps_strip_schema_refs(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let in_str = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\'' { in_str = !in_str }
+        if !in_str && i + 7u64 <= s.len() && ps_upper(ps_slice(s.clone(), i, i + 7u64)) == "PUBLIC." {
+            i += 7u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ps_create_view_from_ddl(mut db: Database, stmt: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let up = ps_upper(stmt.clone())
+    let ki = ps_find_ci(up.clone(), "VIEW".clone(), 0u64)
+    if ki < 0i64 { return () }
+    let mut_i = ki.to_u64() + 4u64
+    while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    if ps_find_ci(stmt.clone(), "FORCE".clone(), mut_i) == mut_i.to_i64() {
+        mut_i += 5u64
+        while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    }
+    if ps_find_ci(stmt.clone(), "IF NOT EXISTS".clone(), mut_i) == mut_i.to_i64() {
+        mut_i = ps_find_ci(stmt.clone(), "EXISTS".clone(), mut_i).to_u64() + 6u64
+        while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    }
+    let nstart = mut_i
+    while mut_i < stmt.len() && stmt.byte(mut_i) != ' ' && stmt.byte(mut_i) != '(' && stmt.byte(mut_i) != '\t' && stmt.byte(mut_i) != '\n' && stmt.byte(mut_i) != '\r' { mut_i += 1u64 }
+    let vname = ps_strip_schema(ps_slice(stmt.clone(), nstart, mut_i))
+    let after_name = mut_i
+    while mut_i < stmt.len() && (stmt.byte(mut_i) == ' ' || stmt.byte(mut_i) == '\t' || stmt.byte(mut_i) == '\n' || stmt.byte(mut_i) == '\r') { mut_i += 1u64 }
+    if mut_i < stmt.len() && stmt.byte(mut_i) == '(' {
+        let close = ps_find_close_paren(stmt.clone(), mut_i)
+        mut_i = close + 1u64
+    } else {
+        mut_i = after_name
+    }
+    let as_i = ps_find_ci(stmt.clone(), "AS".clone(), mut_i)
+    if as_i < 0i64 { return () }
+    let mut_q = as_i.to_u64() + 2u64
+    while mut_q < stmt.len() && (stmt.byte(mut_q) == ' ' || stmt.byte(mut_q) == '\t' || stmt.byte(mut_q) == '\n' || stmt.byte(mut_q) == '\r') { mut_q += 1u64 }
+    let raw_query = ps_trim(ps_slice(stmt.clone(), mut_q, stmt.len()))
+    let query = ps_strip_schema_refs(ps_strip_block_comments(raw_query))
+    let _ = Database.create_view(mut db, vname, query, true)?
+}
+
+pub fn Database.load_portable_file(mut db: Database, path: str) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = db_read_bytes(path)?
+    let text = match (try std.bytes.to_str(raw.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => fail lealone.common.corrupt("portable file decode failed"),
+    }
+    let stmts = ps_split_statements(text)
+    let saved_persist = db.config.persist
+    db.config.persist = false
+    // Pass 1: create tables
+    for i in 0..stmts.len() {
+        let up = ps_upper(ps_trim(stmts[i].clone()))
+        if up.starts_with("CREATE") && ps_contains_ci(up.clone(), "TABLE".clone()) {
+            ps_create_table_from_ddl(mut db, stmts[i].clone())?
+        }
+    }
+    // Pass 2: sequences, rows, indexes and views
+    for i in 0..stmts.len() {
+        let up = ps_upper(ps_trim(stmts[i].clone()))
+        if up.starts_with("CREATE") && ps_contains_ci(up.clone(), "SEQUENCE".clone()) {
+            ps_create_sequence_from_ddl(mut db, stmts[i].clone())?
+        }
+    }
+    let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+    for i in 0..stmts.len() {
+        let up = ps_upper(ps_trim(stmts[i].clone()))
+        if up.starts_with("INSERT") {
+            ps_insert_from_sql(mut db, mut tx, stmts[i].clone())?
+        }
+    }
+    db.engine.commit(mut tx)?
+    for i in 0..stmts.len() {
+        let up = ps_upper(ps_trim(stmts[i].clone()))
+        if up.starts_with("CREATE") && ps_contains_ci(up.clone(), "INDEX".clone()) && !ps_contains_ci(up.clone(), "PRIMARY KEY".clone()) {
+            ps_create_index_from_ddl(mut db, stmts[i].clone())?
+        } else if up.starts_with("CREATE") && ps_contains_ci(up.clone(), "VIEW".clone()) {
+            ps_create_view_from_ddl(mut db, stmts[i].clone())?
+        }
+    }
+    db.config.persist = saved_persist
+    if db.config.persist {
+        db.save_catalog()?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical binary portable directory snapshot (byte-identical Java/Blood)
+// ---------------------------------------------------------------------------
+
+pub fn portable_binary_path(config: lealone.common.Config) -> str {
+    std.path.join(config.base_dir, "lealone-portable.bin")
+}
+
+fn pb_magic() -> Vec<u8> {
+    let m = "LEALONEPBIN00001"
+    let out: Vec<u8> = Vec.with_capacity(m.len())
+    for i in 0..m.len() { out.push(m.byte(i)) }
+    out
+}
+
+fn pb_insert_str(out: Vec<str>, cur: str) -> Vec<str> {
+    let pos = out.len()
+    for i in 0..out.len() {
+        if pos == out.len() && out[i] > cur { pos = i }
+    }
+    let next: Vec<str> = Vec.new()
+    for i in 0..pos { next.push(out[i].clone()) }
+    next.push(cur.clone())
+    for i in pos..out.len() { next.push(out[i].clone()) }
+    next
+}
+
+fn pb_sort_strs(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..v.len() {
+        out = pb_insert_str(out, v[i].clone())
+    }
+    out
+}
+
+fn pb_bytes_cmp(a: Vec<u8>, b: Vec<u8>) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return -1i64 }
+        if a[i] > b[i] { return 1i64 }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+fn pb_merge_rows(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(a.len() + b.len())
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        if pb_bytes_cmp(a[i].clone(), b[j].clone()) <= 0i64 {
+            out.push(a[i].clone())
+            i += 1u64
+        } else {
+            out.push(b[j].clone())
+            j += 1u64
+        }
+    }
+    while i < a.len() { out.push(a[i].clone()); i += 1u64 }
+    while j < b.len() { out.push(b[j].clone()); j += 1u64 }
+    out
+}
+
+fn pb_sort_rows(rows: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if rows.len() <= 1u64 { return rows.clone() }
+    let mid = rows.len() / 2u64
+    let left: Vec<Vec<u8>> = Vec.with_capacity(mid)
+    let right: Vec<Vec<u8>> = Vec.with_capacity(rows.len() - mid)
+    for i in 0..mid { left.push(rows[i].clone()) }
+    for i in mid..rows.len() { right.push(rows[i].clone()) }
+    pb_merge_rows(pb_sort_rows(left), pb_sort_rows(right))
+}
+
+fn pb_encode_row(row: lealone.db.Row) -> Vec<u8> {
+    let b = lealone.common.DataBuffer.new()
+    for i in 0..row.values.len() {
+        lealone.common.encode_value(mut b, row.values[i].clone())
+    }
+    lealone.common.bytes_of_buffer(move b)
+}
+
+pub fn Database.write_portable_binary_snapshot(db: Database) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !db.config.persist { return }
+    db_make_dir(db.config.base_dir)?
+    let out = lealone.common.DataBuffer.new()
+    let magic = pb_magic()
+    for i in 0..magic.len() { lealone.common.DataBuffer.put_byte(mut out, magic[i]) }
+    let names = pb_sort_strs(db.table_names_list())
+    lealone.common.DataBuffer.put_u32(mut out, names.len().to_u32())
+    for ni in 0..names.len() {
+        let tname = names[ni].clone()
+        let tid = match db.table_names.lookup(tname.clone()) { .Some(v) => v, .None => continue }
+        let rt = match db.table_row_type(tid)? { .Some(v) => v, .None => continue }
+        lealone.common.DataBuffer.put_str(mut out, tname.clone())
+        lealone.common.DataBuffer.put_u32(mut out, rt.columns.len().to_u32())
+        for ci in 0..rt.columns.len() {
+            let c = rt.columns[ci].clone()
+            lealone.common.DataBuffer.put_str(mut out, c.name.clone())
+            lealone.common.DataBuffer.put_byte(mut out, kind_tag(c.kind))
+            lealone.common.DataBuffer.put_byte(mut out, if c.primary_key { 1u8 } else { 0u8 })
+            lealone.common.DataBuffer.put_byte(mut out, if c.nullable { 1u8 } else { 0u8 })
+        }
+        let tx = lealone.aote.AOTransaction.new(0u64, 0u64, lealone.aote.IsolationLevel.ReadCommitted, 1_000_000_000u64)
+        let rows = Database.scan(db, tx, tid)?
+        let encoded: Vec<Vec<u8>> = Vec.new()
+        for ri in 0..rows.len() { encoded.push(pb_encode_row(rows[ri].clone())) }
+        let sorted = pb_sort_rows(encoded)
+        lealone.common.DataBuffer.put_u32(mut out, sorted.len().to_u32())
+        for ri in 0..sorted.len() {
+            lealone.common.DataBuffer.put_u32(mut out, sorted[ri].len().to_u32())
+            lealone.common.DataBuffer.put_raw(mut out, sorted[ri].view_of())
+        }
+        // canonical secondary indexes (skip auto-primary/unique helper indexes)
+        let raw_idxs = Database.table_indexes(db, tid)?
+        let idx_names: Vec<str> = Vec.new()
+        for ii in 0..raw_idxs.len() {
+            let iname = raw_idxs[ii].name.clone()
+            if !iname.starts_with("uniq_".clone()) && !iname.starts_with("PRIMARY".clone()) {
+                idx_names.push(iname)
+            }
+        }
+        let sorted_idxs = pb_sort_strs(idx_names)
+        lealone.common.DataBuffer.put_u32(mut out, sorted_idxs.len().to_u32())
+        for si in 0..sorted_idxs.len() {
+            let iname = sorted_idxs[si].clone()
+            let mut_idx = raw_idxs[0].clone()
+            for ii in 0..raw_idxs.len() { if raw_idxs[ii].name == iname { mut_idx = raw_idxs[ii].clone() } }
+            lealone.common.DataBuffer.put_str(mut out, iname.clone())
+            lealone.common.DataBuffer.put_byte(mut out, if mut_idx.unique { 1u8 } else { 0u8 })
+            lealone.common.DataBuffer.put_u32(mut out, mut_idx.columns.len().to_u32())
+            for ci in 0..mut_idx.columns.len() {
+                let ciu = mut_idx.columns[ci]
+                if ciu < rt.columns.len() {
+                    lealone.common.DataBuffer.put_str(mut out, rt.columns[ciu].name.clone())
+                } else {
+                    lealone.common.DataBuffer.put_str(mut out, "".clone())
+                }
+            }
+        }
+    }
+    // sequences sorted
+    let seq_names: Vec<str> = Vec.new()
+    for i in 0..db.sequences.len() { seq_names.push(db.sequences[i].name.clone()) }
+    let sorted_seqs = pb_sort_strs(seq_names)
+    lealone.common.DataBuffer.put_u32(mut out, sorted_seqs.len().to_u32())
+    for si in 0..sorted_seqs.len() {
+        let sname = sorted_seqs[si].clone()
+        for i in 0..db.sequences.len() {
+            if db.sequences[i].name == sname {
+                lealone.common.DataBuffer.put_str(mut out, sname.clone())
+                lealone.common.DataBuffer.put_i64(mut out, db.sequences[i].current)
+                lealone.common.DataBuffer.put_i64(mut out, db.sequences[i].increment)
+            }
+        }
+    }
+    // views sorted
+    let view_names: Vec<str> = Vec.new()
+    for i in 0..db.views.len() { view_names.push(db.views[i].name.clone()) }
+    let sorted_views = pb_sort_strs(view_names)
+    lealone.common.DataBuffer.put_u32(mut out, sorted_views.len().to_u32())
+    for vi in 0..sorted_views.len() {
+        let vname = sorted_views[vi].clone()
+        for i in 0..db.views.len() {
+            if db.views[i].name == vname {
+                lealone.common.DataBuffer.put_str(mut out, vname.clone())
+                lealone.common.DataBuffer.put_str(mut out, db.views[i].query.clone())
+            }
+        }
+    }
+    let raw = lealone.common.bytes_of_buffer(move out)
+    db_write_bytes(portable_binary_path(db.config.clone()), raw.view_of())?
+}
+
+pub fn Database.load_portable_binary_file(mut db: Database, path: str) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = db_read_bytes(path)?
+    let r = lealone.common.ByteReader.new(move raw)
+    let magic = r.read_raw(16u64)?
+    if pb_bytes_cmp(magic, pb_magic()) != 0i64 {
+        fail lealone.common.corrupt("bad portable binary magic")
+    }
+    let saved_persist = db.config.persist
+    db.config.persist = false
+    let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+    let nt = r.read_u32()?.to_u64()
+    let idx_specs: Vec<(str, str, bool, Vec<str>)> = Vec.new()
+    for _ in 0..nt {
+        let tname = r.read_str()?
+        let nc = r.read_u32()?.to_u64()
+        let cols: Vec<Column> = Vec.new()
+        for _ in 0..nc {
+            let cname = r.read_str()?
+            let kind = tag_kind(r.read_byte()?)?
+            let pk = r.read_byte()? != 0u8
+            let nullable = r.read_byte()? != 0u8
+            cols.push(Column.new(cname, kind, pk, nullable))
+        }
+        let tid = Database.create_table(mut db, tname.clone(), cols)?
+        let nr = r.read_u32()?.to_u64()
+        for _ in 0..nr {
+            let rlen = r.read_u32()?.to_u64()
+            let row_raw = r.read_raw(rlen)?
+            let rr = lealone.common.ByteReader.new(move row_raw)
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            for _ in 0..nc {
+                vals.push(lealone.common.decode_value(mut rr)?)
+            }
+            Database.insert(mut db, mut tx, tid, lealone.db.Row.new(vals))?
+        }
+        let nidx = r.read_u32()?.to_u64()
+        for _ in 0..nidx {
+            let iname = r.read_str()?
+            let uniq = r.read_byte()? != 0u8
+            let icc = r.read_u32()?.to_u64()
+            let icnames: Vec<str> = Vec.new()
+            for _ in 0..icc { icnames.push(r.read_str()?) }
+            idx_specs.push((tname.clone(), iname, uniq, icnames))
+        }
+    }
+    let nseq = r.read_u32()?.to_u64()
+    for _ in 0..nseq {
+        let sname = r.read_str()?
+        let cur = r.read_i64()?
+        let inc = r.read_i64()?
+        let _ = Database.create_sequence(mut db, sname, cur, inc, true)?
+    }
+    let nview = r.read_u32()?.to_u64()
+    let views: Vec<(str, str)> = Vec.new()
+    for _ in 0..nview {
+        let vname = r.read_str()?
+        let query = r.read_str()?
+        views.push((vname, query))
+    }
+    db.engine.commit(mut tx)?
+    for ii in 0..idx_specs.len() {
+        let (tname, iname, uniq, icnames) = idx_specs[ii].clone()
+        let tid = match db.table_names.lookup(tname.clone()) { .Some(v) => v, .None => continue }
+        let rt = match db.table_row_type(tid)? { .Some(v) => v, .None => continue }
+        let icols: Vec<u64> = Vec.new()
+        for ci in 0..icnames.len() {
+            match rt.column_index(icnames[ci].clone()) { .Some(ix) => icols.push(ix), .None => {} }
+        }
+        let _ = Database.create_index(mut db, tid, iname, icols, uniq)?
+    }
+    for vi in 0..views.len() {
+        let (vname, query) = views[vi].clone()
+        let _ = Database.create_view(mut db, vname, query, true)?
+    }
+    db.config.persist = saved_persist
+    if db.config.persist {
+        db.save_catalog()?
+    }
+}

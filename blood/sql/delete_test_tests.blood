@@ -1,0 +1,37 @@
+namespace lealone.sql.tests;
+
+test "DeleteTest DELETE WHERE ranges TOP and LIMIT" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("delete1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE DeleteTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        let rows = Vec.new()
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('01', 'a1', 'b', 51)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('02', 'a1', 'b', 61)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('03', 'a1', 'b', 61)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('25', 'a2', 'b', 51)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('26', 'a2', 'b', 61)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('27', 'a2', 'b', 61)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('50', 'a1', 'b', 12)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('51', 'a2', 'b', 12)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('52', 'a1', 'b', 12)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('75', 'a1', 'b', 12)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('76', 'a2', 'b', 12)")
+        rows.push("INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('77', 'a1', 'b', 12)")
+        for i in 0..rows.len() { lealone.sql.execute(mut db, mut s, rows[i].clone())? }
+        assert lealone.sql.execute(mut db, mut s, "DELETE FROM DeleteTest WHERE pk = '01'")?.changes == 1u64
+        assert lealone.sql.execute(mut db, mut s, "DELETE FROM DeleteTest WHERE pk <= '25'")?.changes == 3u64
+        assert lealone.sql.execute(mut db, mut s, "DELETE FROM DeleteTest WHERE pk = '26'")?.changes == 1u64
+        assert lealone.sql.execute(mut db, mut s, "DELETE FROM DeleteTest WHERE pk > '25' AND pk < '50'")?.changes == 1u64
+        assert lealone.sql.execute(mut db, mut s, "DELETE FROM DeleteTest WHERE pk >= '50'")?.changes == 6u64
+        lealone.sql.execute(mut db, mut s, "INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('101', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('102', 'a2', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO DeleteTest(pk, f1, f2, f3) VALUES('103', 'a1', 'b', 12)")?
+        assert lealone.sql.execute(mut db, mut s, "DELETE TOP 1 FROM DeleteTest")?.changes == 1u64
+        assert lealone.sql.execute(mut db, mut s, "DELETE FROM DeleteTest LIMIT 2")?.changes == 2u64
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM DeleteTest")?
+        assert lealone.common.Value.to_text(cnt.rows[0].values[0].clone()) == "0"
+        db.close_session(mut s)
+        db.close()
+    }
+}

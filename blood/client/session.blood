@@ -1,0 +1,711 @@
+/// ConnectionInfo, ClientSession and the ClientScheduler mailbox shape.
+namespace lealone.client;
+
+@derive(std.Eq, std.Show)
+pub struct ConnectionInfo {
+    pub host: str,
+    pub port: u16,
+    pub db_name: str,
+    pub embedded: bool,
+    pub remote: bool,
+    pub persistent: bool,
+    pub servers: Option<str>,
+    pub user: str,
+}
+
+pub fn ConnectionInfo.localhost(port: u16) -> ConnectionInfo {
+    ConnectionInfo {
+        host: "127.0.0.1",
+        port,
+        db_name: "".clone(),
+        embedded: false,
+        remote: true,
+        persistent: false,
+        servers: Option.Some("127.0.0.1:${port}"),
+        user: "".clone(),
+    }
+}
+
+pub linear struct ClientSession {
+    priv conn: lealone.net.NetClient,
+    pub id: u64,
+}
+
+pub fn ClientSession.open(port: u16) -> ClientSession needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = lealone.net.NetClient.connect(port)?
+    ClientSession { conn, id: 1u64 }
+}
+
+/// Send a request frame without waiting for its response (pipelining/async send).
+pub fn ClientSession.send_request(
+    s: ClientSession,
+    req: lealone.net.Request,
+) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    s.conn.send_request(req)?
+}
+
+/// Wait for the next response frame.
+pub fn ClientSession.recv_response(
+    s: ClientSession,
+) -> lealone.net.Response needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    match s.conn.recv_response()? {
+        .Some(resp) => resp,
+        .None => fail lealone.common.DbError.Closed,
+    }
+}
+
+pub fn ClientSession.send_execute(
+    s: ClientSession,
+    sql: str,
+) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    s.send_request(lealone.net.Request.Execute { sql: sql.clone() })?
+}
+
+pub fn ClientSession.execute(
+    s: ClientSession,
+    sql: str,
+) -> lealone.net.Response needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    s.send_execute(sql)?
+    s.recv_response()?
+}
+
+pub fn ClientSession.execute_batch(
+    s: ClientSession,
+    sql: str,
+    params: Vec<Vec<lealone.common.Value>>,
+) -> lealone.net.Response needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    s.send_request(lealone.net.Request.Batch { sql: sql.clone(), params: params.clone() })?
+    s.recv_response()?
+}
+
+pub fn ClientSession.close(move s: ClientSession) needs { std.sys.Net } {
+    let ClientSession { conn, id: _ } = move s
+    conn.close()
+}
+
+@derive(std.Eq, std.Show)
+pub struct JdbcArray {
+    pub values: Vec<lealone.common.Value>,
+}
+
+pub fn JdbcArray.new(values: Vec<lealone.common.Value>) -> JdbcArray {
+    JdbcArray { values: values.clone() }
+}
+
+pub fn JdbcArray.from_value(v: lealone.common.Value) -> JdbcArray fails { lealone.common.DbError } {
+    match v.clone() {
+        lealone.common.Value.Array(items) => JdbcArray { values: items },
+        _ => fail lealone.common.constraint("value is not an array"),
+    }
+}
+
+pub fn JdbcArray.get_array(a: JdbcArray) -> Vec<lealone.common.Value> {
+    a.values.clone()
+}
+
+fn ja_escape_sql_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(b)
+        if b == '\'' { out.push_byte('\'') }
+    }
+    out.push_byte('\'')
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ja_render_value(v: lealone.common.Value) -> str {
+    match v.clone() {
+        lealone.common.Value.Null => "NULL".clone(),
+        lealone.common.Value.Text(s) => ja_escape_sql_text(s),
+        lealone.common.Value.Array(items) => {
+            let out = "("
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, ja_render_value(items[i].clone()))
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+        lealone.common.Value.Enum { label, .. } => ja_escape_sql_text(label),
+        _ => lealone.common.Value.to_text(v),
+    }
+}
+
+pub fn JdbcArray.to_sql_literal(a: JdbcArray) -> str {
+    let out = "("
+    for i in 0..a.values.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, ja_render_value(a.values[i].clone()))
+    }
+    std.text.push(mut out, ")")
+    out
+}
+
+pub struct JdbcPreparedStatement {
+    priv cs: CallableStatement,
+    priv last_rows: Vec<Vec<lealone.common.Value>>,
+    priv batch: Vec<Vec<Option<lealone.common.Value>>>,
+}
+
+pub fn JdbcPreparedStatement.new(sql: str) -> JdbcPreparedStatement {
+    JdbcPreparedStatement {
+        cs: CallableStatement.new(sql.clone()),
+        last_rows: Vec.new(),
+        batch: Vec.new(),
+    }
+}
+
+pub fn JdbcPreparedStatement.param_count(p: JdbcPreparedStatement) -> u64 {
+    CallableStatement.param_count(p.cs.clone())
+}
+
+pub fn JdbcPreparedStatement.set_value(mut p: JdbcPreparedStatement, index: u64, v: lealone.common.Value) -> bool {
+    CallableStatement.set_value(mut p.cs, index, v)
+}
+
+pub fn JdbcPreparedStatement.set_text(mut p: JdbcPreparedStatement, index: u64, v: str) -> bool {
+    CallableStatement.set_text(mut p.cs, index, v.clone())
+}
+
+pub fn JdbcPreparedStatement.set_int(mut p: JdbcPreparedStatement, index: u64, v: i64) -> bool {
+    CallableStatement.set_int(mut p.cs, index, v)
+}
+
+pub fn JdbcPreparedStatement.set_long(mut p: JdbcPreparedStatement, index: u64, v: i64) -> bool {
+    CallableStatement.set_int(mut p.cs, index, v)
+}
+
+pub fn JdbcPreparedStatement.set_double(mut p: JdbcPreparedStatement, index: u64, v: f64) -> bool {
+    CallableStatement.set_double(mut p.cs, index, v)
+}
+
+pub fn JdbcPreparedStatement.set_clob(mut p: JdbcPreparedStatement, index: u64, c: JdbcClob) -> bool {
+    CallableStatement.set_text(mut p.cs, index, JdbcClob.to_str(c))
+}
+
+pub fn JdbcPreparedStatement.set_character_stream(mut p: JdbcPreparedStatement, index: u64, text: str) -> bool {
+    CallableStatement.set_text(mut p.cs, index, text.clone())
+}
+
+pub fn JdbcPreparedStatement.set_blob(mut p: JdbcPreparedStatement, index: u64, b: JdbcBlob) -> bool {
+    CallableStatement.set_value(mut p.cs, index, lealone.common.Value.Bytes(JdbcBlob.to_bytes(b)))
+}
+
+pub fn JdbcPreparedStatement.set_binary_stream(mut p: JdbcPreparedStatement, index: u64, bytes: Vec<u8>) -> bool {
+    CallableStatement.set_value(mut p.cs, index, lealone.common.Value.Bytes(bytes.clone()))
+}
+
+pub fn JdbcPreparedStatement.set_local_date(mut p: JdbcPreparedStatement, index: u64, d: LocalDate) -> bool {
+    CallableStatement.set_text(mut p.cs, index, LocalDate.to_text(d.clone()))
+}
+
+pub fn JdbcPreparedStatement.set_local_time(mut p: JdbcPreparedStatement, index: u64, t: LocalTime) -> bool {
+    CallableStatement.set_text(mut p.cs, index, LocalTime.to_text(t.clone()))
+}
+
+pub fn JdbcPreparedStatement.set_local_date_time(mut p: JdbcPreparedStatement, index: u64, dt: LocalDateTime) -> bool {
+    CallableStatement.set_text(mut p.cs, index, LocalDateTime.to_text(dt.clone()))
+}
+
+pub fn JdbcPreparedStatement.execute(
+    mut p: JdbcPreparedStatement,
+    s: ClientSession,
+) -> lealone.net.Response needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    let resp = CallableStatement.execute(mut p.cs, s)?
+    match resp.clone() {
+        .Ok { rows, .. } => { p.last_rows = rows },
+        .Error { .. } => { p.last_rows = Vec.new() },
+    }
+    resp
+}
+
+pub fn JdbcPreparedStatement.rows(p: JdbcPreparedStatement) -> Vec<Vec<lealone.common.Value>> {
+    p.last_rows.clone()
+}
+
+pub fn JdbcPreparedStatement.add_batch(mut p: JdbcPreparedStatement) -> bool {
+    let snap = CallableStatement.params_snapshot(p.cs.clone())
+    p.batch.push(snap)
+    true
+}
+
+pub fn JdbcPreparedStatement.clear_batch(mut p: JdbcPreparedStatement) -> () {
+    p.batch.clear()
+}
+
+pub fn JdbcPreparedStatement.batch_count(p: JdbcPreparedStatement) -> u64 {
+    p.batch.len()
+}
+
+/// JDBC executeBatch over the TCP wire protocol: sends one Request.Batch frame
+/// containing the SQL template plus all buffered parameter rows.
+pub fn JdbcPreparedStatement.execute_batch(
+    mut p: JdbcPreparedStatement,
+    s: ClientSession,
+) -> Vec<u64> needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    let params: Vec<Vec<lealone.common.Value>> = Vec.with_capacity(p.batch.len())
+    for bi in 0..p.batch.len() {
+        let snap = p.batch[bi].clone()
+        let vals: Vec<lealone.common.Value> = Vec.with_capacity(snap.len())
+        for i in 0..snap.len() {
+            match snap[i].clone() {
+                Option.Some(v) => vals.push(v),
+                Option.None => fail lealone.common.constraint("parameter not set: ${i + 1u64}"),
+            }
+        }
+        params.push(vals)
+    }
+    let sql = CallableStatement.sql_text(p.cs.clone())
+    let resp = ClientSession.execute_batch(s, sql, params)?
+    p.batch = Vec.new()
+    match resp {
+        .Ok { rows, .. } => {
+            let counts: Vec<u64> = Vec.with_capacity(rows.len())
+            for ri in 0..rows.len() {
+                let row = rows[ri].clone()
+                if row.len() == 0u64 { fail lealone.common.corrupt("empty batch count row") }
+                match row[0u64].as_i64() {
+                    Option.Some(v) => counts.push(if v < 0i64 { 0u64 } else { v.to_u64() }),
+                    Option.None => fail lealone.common.corrupt("batch count is not integer"),
+                }
+            }
+            counts
+        },
+        .Error { msg } => fail lealone.common.general(msg),
+    }
+}
+
+pub struct CallableStatement {
+    priv sql: str,
+    priv params: Vec<Option<lealone.common.Value>>,
+    priv out_params: Vec<u64>,
+    priv last_rows: Vec<Vec<lealone.common.Value>>,
+}
+
+fn cs_count_params(sql: str) -> u64 {
+    let n = sql.len()
+    let i = 0u64
+    let cnt = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if b == '\'' {
+            i += 1u64
+            let closed = false
+            while i < n && !closed {
+                let c = sql.byte(i)
+                i += 1u64
+                if c == '\'' {
+                    if i < n && sql.byte(i) == '\'' { i += 1u64 } else { closed = true }
+                }
+            }
+        } else if b == '?' {
+            cnt += 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    cnt
+}
+
+fn cs_is_out(cs: CallableStatement, index: u64) -> bool {
+    for i in 0..cs.out_params.len() {
+        if cs.out_params[i] == index { return true }
+    }
+    false
+}
+
+pub fn CallableStatement.new(sql: str) -> CallableStatement {
+    let n = cs_count_params(sql.clone())
+    let ps: Vec<Option<lealone.common.Value>> = Vec.new()
+    for _ in 0..n { ps.push(Option.None) }
+    CallableStatement { sql: sql.clone(), params: ps, out_params: Vec.new(), last_rows: Vec.new() }
+}
+
+pub fn CallableStatement.param_count(cs: CallableStatement) -> u64 {
+    cs.params.len()
+}
+
+pub fn CallableStatement.sql_text(cs: CallableStatement) -> str {
+    cs.sql.clone()
+}
+
+pub fn CallableStatement.params_snapshot(cs: CallableStatement) -> Vec<Option<lealone.common.Value>> {
+    cs.params.clone()
+}
+
+pub fn CallableStatement.register_out_parameter(mut cs: CallableStatement, index: u64) -> bool {
+    if index == 0u64 || index > cs.params.len() { return false }
+    if !cs_is_out(cs.clone(), index) { cs.out_params.push(index) }
+    true
+}
+
+pub fn CallableStatement.set_value(mut cs: CallableStatement, index: u64, v: lealone.common.Value) -> bool {
+    if index == 0u64 || index > cs.params.len() { return false }
+    cs.params[index - 1u64] = Option.Some(v.clone())
+    true
+}
+
+pub fn CallableStatement.set_double(mut cs: CallableStatement, index: u64, v: f64) -> bool {
+    CallableStatement.set_value(mut cs, index, lealone.common.Value.Real(v))
+}
+
+pub fn CallableStatement.set_int(mut cs: CallableStatement, index: u64, v: i64) -> bool {
+    CallableStatement.set_value(mut cs, index, lealone.common.Value.Int(v))
+}
+
+pub fn CallableStatement.set_text(mut cs: CallableStatement, index: u64, v: str) -> bool {
+    CallableStatement.set_value(mut cs, index, lealone.common.Value.Text(v.clone()))
+}
+
+fn cs_bind(cs: CallableStatement) -> str fails { lealone.common.DbError } {
+    let buf = std.bytes.Bytes.new()
+    let sql = cs.sql.clone()
+    let n = sql.len()
+    let i = 0u64
+    let pi = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if b == '\'' {
+            buf.push_byte(b)
+            i += 1u64
+            let closed = false
+            while i < n && !closed {
+                let c = sql.byte(i)
+                buf.push_byte(c)
+                i += 1u64
+                if c == '\'' {
+                    if i < n && sql.byte(i) == '\'' {
+                        buf.push_byte('\'')
+                        i += 1u64
+                    } else {
+                        closed = true
+                    }
+                }
+            }
+        } else if b == '?' {
+            pi += 1u64
+            if cs_is_out(cs.clone(), pi) {
+                let j = i + 1u64
+                while j < n && (sql.byte(j) == ' ' || sql.byte(j) == '\t' || sql.byte(j) == '\n' || sql.byte(j) == '\r') { j += 1u64 }
+                if j < n && sql.byte(j) == '=' {
+                    j += 1u64
+                    while j < n && (sql.byte(j) == ' ' || sql.byte(j) == '\t' || sql.byte(j) == '\n' || sql.byte(j) == '\r') { j += 1u64 }
+                    i = j
+                } else {
+                    for k in 0..4u64 { buf.push_byte("NULL".byte(k)) }
+                    i += 1u64
+                }
+            } else {
+                match cs.params[pi - 1u64].clone() {
+                    .Some(v) => {
+                        let rendered = ja_render_value(v)
+                        for k in 0..rendered.len() { buf.push_byte(rendered.byte(k)) }
+                    },
+                    .None => fail lealone.common.constraint("parameter not set: ${pi}"),
+                }
+                i += 1u64
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+pub fn CallableStatement.execute(
+    mut cs: CallableStatement,
+    s: ClientSession,
+) -> lealone.net.Response needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    let bound = cs_bind(cs.clone())?
+    let resp = s.execute(bound)?
+    match resp.clone() {
+        .Ok { rows, .. } => { cs.last_rows = rows },
+        .Error { .. } => { cs.last_rows = Vec.new() },
+    }
+    resp
+}
+
+pub fn CallableStatement.get_double(cs: CallableStatement, index: u64) -> f64 fails { lealone.common.DbError } {
+    if cs.last_rows.len() == 0u64 || index == 0u64 || index > cs.last_rows[0].len() {
+        fail lealone.common.constraint("out parameter not available")
+    }
+    match cs.last_rows[0][index - 1u64].as_f64() {
+        .Some(v) => v,
+        .None => fail lealone.common.constraint("out parameter is not numeric"),
+    }
+}
+
+pub fn CallableStatement.get_int(cs: CallableStatement, index: u64) -> i64 fails { lealone.common.DbError } {
+    if cs.last_rows.len() == 0u64 || index == 0u64 || index > cs.last_rows[0].len() {
+        fail lealone.common.constraint("out parameter not available")
+    }
+    match cs.last_rows[0][index - 1u64].as_i64() {
+        .Some(v) => v,
+        .None => fail lealone.common.constraint("out parameter is not integer"),
+    }
+}
+
+pub fn CallableStatement.get_text(cs: CallableStatement, index: u64) -> str fails { lealone.common.DbError } {
+    if cs.last_rows.len() == 0u64 || index == 0u64 || index > cs.last_rows[0].len() {
+        fail lealone.common.constraint("out parameter not available")
+    }
+    match cs.last_rows[0][index - 1u64].as_str() {
+        .Some(v) => v,
+        .None => fail lealone.common.constraint("out parameter is not text"),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct ClientScheduler {
+    pub id: u64,
+    pub handled: u64,
+}
+
+pub enum ClientJob {
+    Execute {
+        sql: str,
+        reply: std.sync.Sink<lealone.net.Response>,
+    },
+    Stats {
+        reply: std.sync.Sink<ClientScheduler>,
+    },
+    Shutdown,
+}
+
+pub fn release_client_job(move job: ClientJob) {
+    match job {
+        ClientJob.Execute { sql: _, reply } => {
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+        },
+        ClientJob.Stats { reply } => {
+            std.sync.Sink.release<ClientScheduler>(move reply)
+        },
+        ClientJob.Shutdown => {},
+    }
+}
+
+fn send_client_job(inbox: std.sync.Channel<ClientJob>, move job: ClientJob) -> bool {
+    match inbox.send(move job) {
+        .Ok(_) => true,
+        .Err(err) => {
+            match err {
+                std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => {
+                    release_client_job(move item)
+                },
+            }
+            false
+        },
+    }
+}
+
+fn execute_checked(s: ClientSession, sql: str) -> lealone.net.Response needs { std.sys.Net } {
+    let resp = try {
+        ClientSession.execute(s, sql)?
+    } catch {
+        std.sys.IoError { .. } => lealone.net.Response.Error { msg: "client io error" },
+        err => lealone.net.Response.Error { msg: lealone.common.DbError.message(err) },
+    }
+    resp
+}
+
+/// Client-side scheduler loop: owns a linear ClientSession and serializes jobs on it.
+pub fn client_scheduler_loop(
+    id: u64,
+    move session: ClientSession,
+    inbox: std.sync.Channel<ClientJob>,
+) -> u64 needs { std.sys.Net } {
+    let handled = 0u64
+    let running = true
+    while running {
+        let next_job: Option<ClientJob> = try {
+            .Some(inbox.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        }
+        match next_job {
+            .None => running = false,
+            .Some(job) => match job {
+                ClientJob.Shutdown => running = false,
+                ClientJob.Stats { reply } => {
+                    let st = ClientScheduler { id, handled }
+                    let _ = reply.send(st)
+                    std.sync.Sink.release<ClientScheduler>(move reply)
+                },
+                ClientJob.Execute { sql, reply } => {
+                    let resp = execute_checked(session, sql)
+                    let _ = reply.send(resp)
+                    std.sync.Sink.release<lealone.net.Response>(move reply)
+                    handled += 1u64
+                },
+            },
+        }
+    }
+    session.close()
+    handled
+}
+
+/// Submit a request to a ClientScheduler mailbox; returns the reply channel immediately.
+pub fn submit_execute_async(
+    inbox: std.sync.Channel<ClientJob>,
+    sql: str,
+) -> std.sync.Channel<lealone.net.Response> fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<lealone.net.Response>(1u64)
+    let sink = reply.sink()
+    if !send_client_job(inbox, ClientJob.Execute { sql: sql.clone(), reply: sink }) {
+        let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+        fail lealone.common.io("client scheduler mailbox closed")
+    }
+    reply
+}
+
+pub fn recv_execute_reply(
+    move reply: std.sync.Channel<lealone.net.Response>,
+) -> lealone.net.Response fails { lealone.common.DbError } {
+    let resp: lealone.net.Response = try {
+        reply.recv()?
+    } catch {
+        std.sync.ChannelClosed { .. } => {
+            let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+            fail lealone.common.io("client scheduler reply closed")
+        },
+    }
+    let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+    resp
+}
+
+pub fn submit_execute(
+    inbox: std.sync.Channel<ClientJob>,
+    sql: str,
+) -> lealone.net.Response fails { lealone.common.DbError } {
+    let reply = submit_execute_async(inbox, sql)?
+    recv_execute_reply(move reply)?
+}
+
+pub fn query_client_stats(
+    inbox: std.sync.Channel<ClientJob>,
+) -> ClientScheduler fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<ClientScheduler>(1u64)
+    let sink = reply.sink()
+    if !send_client_job(inbox, ClientJob.Stats { reply: sink }) {
+        let _ = std.sync.Channel.into_vec<ClientScheduler>(move reply)
+        fail lealone.common.io("client scheduler mailbox closed")
+    }
+    let st: ClientScheduler = try {
+        reply.recv()?
+    } catch {
+        std.sync.ChannelClosed { .. } => {
+            let _ = std.sync.Channel.into_vec<ClientScheduler>(move reply)
+            fail lealone.common.io("client scheduler stats reply closed")
+        },
+    }
+    let _ = std.sync.Channel.into_vec<ClientScheduler>(move reply)
+    st
+}
+
+/// Small connection pool shape: round-robin slot selection over equivalent client sessions.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct ConnectionPool {
+    pub size: u64,
+    pub next: u64,
+}
+
+pub fn ConnectionPool.new(size: u64) -> ConnectionPool {
+    ConnectionPool { size, next: 0u64 }
+}
+
+pub fn ConnectionPool.next_slot(mut p: ConnectionPool) -> u64 {
+    if p.size == 0u64 { return 0u64 }
+    let slot = p.next % p.size
+    p.next += 1u64
+    slot
+}
+
+@derive(std.Eq, std.Show)
+pub struct JdbcBlob {
+    priv data: Vec<u8>,
+}
+
+pub fn JdbcBlob.new() -> JdbcBlob {
+    JdbcBlob { data: Vec.new() }
+}
+
+pub fn JdbcBlob.set_bytes(mut b: JdbcBlob, pos1: u64, bytes: Vec<u8>) -> bool {
+    let start = if pos1 <= 1u64 { 0u64 } else { pos1 - 1u64 }
+    let need = start + bytes.len()
+    while b.data.len() < need { b.data.push(0u8) }
+    for i in 0..bytes.len() {
+        b.data[start + i] = bytes[i]
+    }
+    true
+}
+
+pub fn JdbcBlob.length(b: JdbcBlob) -> u64 {
+    b.data.len()
+}
+
+pub fn JdbcBlob.get_bytes(b: JdbcBlob, pos1: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let start = if pos1 <= 1u64 { 0u64 } else { pos1 - 1u64 }
+    let end = start + len
+    let i = start
+    while i < end && i < b.data.len() {
+        out.push(b.data[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn JdbcBlob.to_bytes(b: JdbcBlob) -> Vec<u8> {
+    b.data.clone()
+}
+
+@derive(std.Eq, std.Show)
+pub struct JdbcClob {
+    priv text_data: str,
+}
+
+fn jc_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn JdbcClob.new() -> JdbcClob {
+    JdbcClob { text_data: "".clone() }
+}
+
+pub fn JdbcClob.set_string(mut c: JdbcClob, pos1: u64, s: str) -> bool {
+    let start = if pos1 <= 1u64 { 0u64 } else { pos1 - 1u64 }
+    let old = c.text_data.clone()
+    let out = ""
+    let prefix_end = if start < old.len() { start } else { old.len() }
+    std.text.push(mut out, jc_slice(old.clone(), 0u64, prefix_end))
+    let pad = if start > old.len() { start - old.len() } else { 0u64 }
+    for _ in 0..pad { std.text.push(mut out, " ") }
+    std.text.push(mut out, s.clone())
+    let suffix_start = start + s.len()
+    if suffix_start < old.len() {
+        std.text.push(mut out, jc_slice(old, suffix_start, old.len()))
+    }
+    c.text_data = out
+    true
+}
+
+pub fn JdbcClob.length(c: JdbcClob) -> u64 {
+    c.text_data.len()
+}
+
+pub fn JdbcClob.get_sub_string(c: JdbcClob, pos1: u64, len: u64) -> str {
+    let start = if pos1 <= 1u64 { 0u64 } else { pos1 - 1u64 }
+    let end = if start + len > c.text_data.len() { c.text_data.len() } else { start + len }
+    if start >= c.text_data.len() { return "".clone() }
+    jc_slice(c.text_data.clone(), start, end)
+}
+
+pub fn JdbcClob.to_str(c: JdbcClob) -> str {
+    c.text_data.clone()
+}

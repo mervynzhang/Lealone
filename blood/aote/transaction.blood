@@ -1,0 +1,169 @@
+/// AOTransaction and per-scheduler TransactionManager.
+namespace lealone.aote;
+
+pub struct AOTransaction {
+    pub id: u64,
+    pub scheduler_id: u64,
+    pub isolation: IsolationLevel,
+    pub status: TxStatus,
+    pub read_ts: u64,
+    pub commit_ts: u64,
+    pub is_update_command: bool,
+    pub lock_timeout: u64,
+    pub lock_wait_retry: bool,
+    priv ops: Vec<TxOp>,
+    // Read-your-own-writes overlay keyed by Array([Int(map_id), key]).
+    priv overlay: std.BTreeMap<lealone.common.Value, Option<lealone.common.Value>>,
+}
+
+fn overlay_key(map_id: u64, key: lealone.common.Value) -> lealone.common.Value {
+    let parts: Vec<lealone.common.Value> = Vec.new()
+    parts.push(lealone.common.Value.Int(map_id.to_i64()))
+    parts.push(key.clone())
+    lealone.common.Value.Array(parts)
+}
+
+pub fn AOTransaction.new(id: u64, scheduler_id: u64, isolation: IsolationLevel, read_ts: u64) -> AOTransaction {
+    AOTransaction {
+        id,
+        scheduler_id,
+        isolation,
+        status: TxStatus.Open,
+        read_ts,
+        commit_ts: 0u64,
+        is_update_command: false,
+        lock_timeout: 2000u64,
+        lock_wait_retry: false,
+        ops: Vec.new(),
+        overlay: std.BTreeMap.new<lealone.common.Value, Option<lealone.common.Value>>(),
+    }
+}
+
+pub fn AOTransaction.op_count(tx: AOTransaction) -> u64 {
+    tx.ops.len()
+}
+
+pub fn AOTransaction.is_open(tx: AOTransaction) -> bool {
+    tx.status is TxStatus.Open
+}
+
+pub fn AOTransaction.is_committed(tx: AOTransaction) -> bool {
+    tx.status is TxStatus.Committed
+}
+
+pub fn AOTransaction.is_closed(tx: AOTransaction) -> bool {
+    tx.status is TxStatus.Closed || tx.status is TxStatus.Committed || tx.status is TxStatus.RolledBack
+}
+
+pub fn AOTransaction.put(
+    mut tx: AOTransaction,
+    map: AOTransactionMap,
+    move key: lealone.common.Value,
+    move value: lealone.common.Value,
+) fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    let okey = overlay_key(map.map_id, key.clone())
+    std.BTreeMap.insert(mut tx.overlay, okey, Option.Some(value.clone()))
+    tx.ops.push(TxOp.Put { map_id: map.map_id, key, value })
+}
+
+pub fn AOTransaction.delete(
+    mut tx: AOTransaction,
+    map: AOTransactionMap,
+    move key: lealone.common.Value,
+) fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    let okey = overlay_key(map.map_id, key.clone())
+    std.BTreeMap.insert(mut tx.overlay, okey, Option.None)
+    tx.ops.push(TxOp.Delete { map_id: map.map_id, key })
+}
+
+/// Read-your-own-writes overlay: `Some(Some(v))` put, `Some(None)` delete, `None` not touched.
+pub fn AOTransaction.own_write(tx: AOTransaction, map_id: u64, key: lealone.common.Value) -> Option<Option<lealone.common.Value>> {
+    std.BTreeMap.get_cloned(tx.overlay, overlay_key(map_id, key))
+}
+
+pub fn AOTransaction.touch_count(tx: AOTransaction) -> u64 {
+    tx.ops.len()
+}
+
+pub fn AOTransaction.clear_ops(mut tx: AOTransaction) {
+    tx.ops.clear()
+    std.BTreeMap.clear(mut tx.overlay)
+}
+
+pub fn AOTransaction.rollback_ops(mut tx: AOTransaction, target: u64) {
+    let keep = if target > tx.ops.len() { tx.ops.len() } else { target }
+    while tx.ops.len() > keep {
+        let _ = tx.ops.try_remove(tx.ops.len() - 1u64)
+    }
+    std.BTreeMap.clear(mut tx.overlay)
+    for i in 0..keep {
+        match tx.ops[i].clone() {
+            TxOp.Put { map_id, key, value } => {
+                let okey = overlay_key(map_id, key.clone())
+                std.BTreeMap.insert(mut tx.overlay, okey, Option.Some(value))
+            },
+            TxOp.Delete { map_id, key } => {
+                let okey = overlay_key(map_id, key)
+                std.BTreeMap.insert(mut tx.overlay, okey, Option.None)
+            },
+        }
+    }
+}
+
+pub fn AOTransaction.ops(tx: AOTransaction) -> Vec<TxOp> {
+    let out: Vec<TxOp> = Vec.new()
+    let n = tx.ops.len()
+    for i in 0..n {
+        out.push(tx.ops[i].clone())
+    }
+    out
+}
+
+pub fn AOTransaction.take_ops(mut tx: AOTransaction) -> Vec<TxOp> {
+    tx.ops.reverse()
+    let out: Vec<TxOp> = Vec.with_capacity(tx.ops.len())
+    while tx.ops.len() > 0u64 {
+        match tx.ops.try_pop() {
+            .Some(op) => out.push(op),
+            .None => {},
+        }
+    }
+    out
+}
+
+// ------------------------- per-scheduler transaction managers -------------------------
+
+pub struct TransactionManager {
+    pub scheduler_id: u64,
+    pub concurrent: bool,
+    priv active: std.Map<u64, bool>,
+}
+
+pub fn TransactionManager.new(scheduler_id: u64, concurrent: bool) -> TransactionManager {
+    TransactionManager {
+        scheduler_id,
+        concurrent,
+        active: std.Map.new(),
+    }
+}
+
+pub fn TransactionManager.add(mut tm: TransactionManager, tx_id: u64) {
+    tm.active.insert(tx_id, true)
+}
+
+pub fn TransactionManager.remove(mut tm: TransactionManager, tx_id: u64) -> bool {
+    match tm.active.remove(tx_id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn TransactionManager.contains(tm: TransactionManager, tx_id: u64) -> bool {
+    tm.active.contains(tx_id)
+}
+
+pub fn TransactionManager.count(tm: TransactionManager) -> u64 {
+    tm.active.len()
+}

@@ -1,0 +1,149 @@
+namespace lealone.db.tests;
+
+priv fn pi_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "portable SQL snapshot writes and reloads directory" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-portable-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base.clone())
+        let db = lealone.db.Database.open_persistent("portable1", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, score DOUBLE, active BOOL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'a', 1.5, true)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'b''c', 2.5, false)")?
+        db.close_session(mut s)
+        db.close()
+        let pfile = std.path.join(base.clone(), "lealone-portable.sql".clone())
+        assert std.sys.Fs.exists(pfile.clone())?
+        let raw = std.sys.Fs.read(pfile.clone())?
+        let script = std.bytes.to_str(raw.view_of()) ?? ""
+        assert script.contains("LEALONE_PORTABLE_V1") && script.contains("CREATE TABLE t")
+        assert script.contains("INSERT INTO t VALUES") && script.contains("'b''c'")
+        // Load into a fresh directory containing only the portable file.
+        let base2 = "/tmp/opencode/blood-portable2-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base2.clone())?
+        std.sys.Fs.write_atomic(std.path.join(base2.clone(), "lealone-portable.sql".clone()), raw.view_of())?
+        let cfg2 = lealone.common.default_config().with_persistence(true).with_base_dir(base2.clone())
+        let db2 = lealone.db.Database.open_persistent("portable1", cfg2)?
+        let s2 = db2.create_session()
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT id, name, score, active FROM t ORDER BY id")?
+        assert r.rows.len() == 2u64
+        assert pi_text(r.clone(), 0u64, 0u64) == "1" && pi_text(r.clone(), 0u64, 1u64) == "a"
+        assert pi_text(r.clone(), 0u64, 2u64) == "1.5" && pi_text(r.clone(), 0u64, 3u64) == "true"
+        assert pi_text(r.clone(), 1u64, 0u64) == "2" && pi_text(r.clone(), 1u64, 1u64) == "b'c"
+        assert pi_text(r, 1u64, 2u64) == "2.5" && pi_text(r.clone(), 1u64, 3u64) == "false"
+        db2.close_session(mut s2)
+        db2.close()
+    }
+}
+
+test "load Java SCRIPT TO portable directory SQL" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-portable-java-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let script = ";              \nCREATE USER IF NOT EXISTS ROOT SALT 'd56ce5fd68a37b6d' HASH '54fc905693adcfabe1ddf79a80eb61357eac199328fc538f415890997f91a7d2' ADMIN;          \nCREATE CACHED TABLE PUBLIC.T(\n    ID INT NOT NULL,\n    NAME VARCHAR,\n    V DOUBLE,\n    B BOOLEAN\n) PARAMETERS(RUN_MODE='CLIENT_SERVER');       \nALTER TABLE PUBLIC.T ADD CONSTRAINT PUBLIC.CONSTRAINT_5 PRIMARY KEY(ID);       \n-- 2 +/- SELECT COUNT(*) FROM PUBLIC.T;        \nINSERT INTO PUBLIC.T(ID, NAME, V, B) VALUES\n(1, 'a', 1.5, TRUE),\n(2, 'b', 2.5, FALSE);         \n"
+        std.sys.Fs.write_atomic(std.path.join(base.clone(), "lealone-portable.sql".clone()), std.bytes.of_str(script.clone()).view_of())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base.clone())
+        let db = lealone.db.Database.open_persistent("java_source", cfg)?
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT ID, NAME, V, B FROM T ORDER BY ID")?
+        assert r.rows.len() == 2u64
+        assert pi_text(r.clone(), 0u64, 0u64) == "1" && pi_text(r.clone(), 0u64, 1u64) == "a"
+        assert pi_text(r.clone(), 0u64, 2u64) == "1.5" && pi_text(r.clone(), 0u64, 3u64) == "true"
+        assert pi_text(r.clone(), 1u64, 0u64) == "2" && pi_text(r.clone(), 1u64, 1u64) == "b"
+        assert pi_text(r, 1u64, 2u64) == "2.5" && pi_text(r.clone(), 1u64, 3u64) == "false"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "portable snapshot covers indexes sequences views and Java SCRIPT output" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-portable-meta-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base.clone())
+        let db = lealone.db.Database.open_persistent("portable_meta", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX idx_t ON t(name)")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE seq1 START WITH 7 INCREMENT BY 2")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v AS SELECT id, name FROM t WHERE id > 1")?
+        db.close_session(mut s)
+        db.close()
+        let pfile = std.path.join(base.clone(), "lealone-portable.sql".clone())
+        let raw = std.sys.Fs.read(pfile.clone())?
+        let script = std.bytes.to_str(raw.view_of()) ?? ""
+        assert script.contains("CREATE INDEX idx_t ON t (name)")
+        assert script.contains("CREATE SEQUENCE seq1 START WITH 7 INCREMENT BY 2")
+        assert script.contains("CREATE VIEW v AS")
+        let base2 = "/tmp/opencode/blood-portable-meta2-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base2.clone())?
+        std.sys.Fs.write_atomic(std.path.join(base2.clone(), "lealone-portable.sql".clone()), raw.view_of())?
+        let cfg2 = lealone.common.default_config().with_persistence(true).with_base_dir(base2.clone())
+        let db2 = lealone.db.Database.open_persistent("portable_meta", cfg2)?
+        let s2 = db2.create_session()
+        assert lealone.db.Database.find_index(db2, "idx_t".clone()) is .Some(_)
+        let sq = lealone.sql.execute(mut db2, mut s2, "SELECT NEXT VALUE FOR seq1")?
+        assert pi_text(sq, 0u64, 0u64) == "7"
+        let sq2 = lealone.sql.execute(mut db2, mut s2, "SELECT NEXT VALUE FOR seq1")?
+        assert pi_text(sq2, 0u64, 0u64) == "9"
+        let vr = lealone.sql.execute(mut db2, mut s2, "SELECT id, name FROM v ORDER BY id")?
+        assert vr.rows.len() == 1u64 && pi_text(vr.clone(), 0u64, 0u64) == "2" && pi_text(vr, 0u64, 1u64) == "b"
+        db2.close_session(mut s2)
+        db2.close()
+
+        // Load realistic Java SCRIPT TO output including sequence/index/view.
+        let base3 = "/tmp/opencode/blood-portable-javameta-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base3.clone())?
+        let jscript = ";              \nCREATE USER IF NOT EXISTS ROOT SALT 'abc' HASH 'def' ADMIN;          \nCREATE SEQUENCE PUBLIC.SEQ1 START WITH 7 INCREMENT BY 2 NOT_TRANSACTIONAL;     \nCREATE CACHED TABLE PUBLIC.T(\n    ID INT NOT NULL,\n    NAME VARCHAR\n) PARAMETERS(RUN_MODE='EMBEDDED');         \nALTER TABLE PUBLIC.T ADD CONSTRAINT PUBLIC.CONSTRAINT_5 PRIMARY KEY(ID);       \n-- 2 +/- SELECT COUNT(*) FROM PUBLIC.T;        \nINSERT INTO PUBLIC.T(ID, NAME) VALUES\n(1, 'a'),\n(2, 'b');      \nCREATE INDEX PUBLIC.IDX_T ON PUBLIC.T(NAME);   \nCREATE FORCE VIEW PUBLIC.V(ID, NAME) AS\nSELECT\n    ID,\n    NAME\nFROM PUBLIC.T\n    /* PUBLIC.PRIMARY_KEY_5: ID > 1 */\nWHERE ID > 1;             \n"
+        std.sys.Fs.write_atomic(std.path.join(base3.clone(), "lealone-portable.sql".clone()), std.bytes.of_str(jscript.clone()).view_of())?
+        let cfg3 = lealone.common.default_config().with_persistence(true).with_base_dir(base3.clone())
+        let db3 = lealone.db.Database.open_persistent("java_meta", cfg3)?
+        let s3 = db3.create_session()
+        assert lealone.db.Database.find_index(db3, "IDX_T".clone()) is .Some(_)
+        let jv = lealone.sql.execute(mut db3, mut s3, "SELECT NEXT VALUE FOR SEQ1")?
+        assert pi_text(jv, 0u64, 0u64) == "7"
+        let jvr = lealone.sql.execute(mut db3, mut s3, "SELECT ID, NAME FROM V ORDER BY ID")?
+        assert jvr.rows.len() == 1u64 && pi_text(jvr.clone(), 0u64, 0u64) == "2" && pi_text(jvr, 0u64, 1u64) == "b"
+        db3.close_session(mut s3)
+        db3.close()
+    }
+}
+
+test "portable binary snapshot roundtrip and deterministic bytes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-pbin-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base.clone())
+        let db = lealone.db.Database.open_persistent("PBINDB", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE T (ID INT PRIMARY KEY, NAME VARCHAR)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO T VALUES (1, 'a'), (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IDX_T ON T(NAME)")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE SEQ1 START WITH 7 INCREMENT BY 2")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW V AS SELECT ID, NAME FROM T WHERE ID > 1")?
+        db.close_session(mut s)
+        db.close()
+        let bin = std.path.join(base.clone(), "lealone-portable.bin".clone())
+        assert std.sys.Fs.exists(bin.clone())?
+        let raw = std.sys.Fs.read(bin.clone())?
+        assert raw.len() > 16u64
+        // fresh directory with only binary file
+        let base2 = "/tmp/opencode/blood-pbin2-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base2.clone())?
+        std.sys.Fs.write_atomic(std.path.join(base2.clone(), "lealone-portable.bin".clone()), raw.view_of())?
+        let cfg2 = lealone.common.default_config().with_persistence(true).with_base_dir(base2.clone())
+        let db2 = lealone.db.Database.open_persistent("PBINDB", cfg2)?
+        let s2 = db2.create_session()
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT ID, NAME FROM T ORDER BY ID")?
+        assert r.rows.len() == 2u64 && pi_text(r.clone(), 0u64, 1u64) == "a" && pi_text(r.clone(), 1u64, 1u64) == "b"
+        assert lealone.db.Database.find_index(db2, "IDX_T".clone()) is .Some(_)
+        let sq = lealone.sql.execute(mut db2, mut s2, "SELECT NEXT VALUE FOR SEQ1")?
+        assert pi_text(sq, 0u64, 0u64) == "7"
+        let vr = lealone.sql.execute(mut db2, mut s2, "SELECT ID, NAME FROM V")?
+        assert vr.rows.len() == 1u64 && pi_text(vr, 0u64, 0u64) == "2"
+        db2.close_session(mut s2)
+        db2.close()
+    }
+}

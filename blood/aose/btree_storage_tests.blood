@@ -1,0 +1,34 @@
+namespace lealone.aose.tests;
+
+priv fn bst_put(mut s: lealone.aose.AOStorage, map_id: u64, start: u64, end: u64) fails { lealone.common.DbError } {
+    for i in start..=end {
+        lealone.aose.AOStorage.put(
+            mut s, map_id, lealone.common.Value.Int(i.to_i64()),
+            lealone.common.Value.Text("value-${i}".clone()))?
+    }
+}
+
+test "BTreeStorageTest chunk put get and clear reopen" {
+    let s = lealone.aose.AOStorage.new(lealone.common.default_config())
+    let map_id = lealone.aose.AOStorage.open_map(mut s, "BTreeStorageTest_chunk".clone())
+    let count = 500u64
+    bst_put(mut s, map_id, 1u64, 100u64)?
+    bst_put(mut s, map_id, 101u64, 200u64)?
+    bst_put(mut s, map_id, 201u64, count)?
+    bst_put(mut s, map_id, count / 2u64, count)?
+    for i in 1..=count {
+        assert lealone.aose.AOStorage.get(s, map_id, lealone.common.Value.Int(i.to_i64()))? is .Some(_)
+    }
+    lealone.aose.AOStorage.remove_map(mut s, map_id)
+
+    // clear + close/reopen retains cleared state
+    let cmap = lealone.aose.AOStorage.open_map(mut s, "BTreeStorageTest_clear".clone())
+    lealone.aose.AOStorage.clear_map(mut s, cmap)
+    lealone.aose.AOStorage.put(mut s, cmap, lealone.common.Value.Int(10i64), lealone.common.text("a".clone()))?
+    lealone.aose.AOStorage.close_map(mut s, "BTreeStorageTest_clear".clone())
+    let cmap = lealone.aose.AOStorage.open_map(mut s, "BTreeStorageTest_clear".clone())
+    lealone.aose.AOStorage.clear_map(mut s, cmap)
+    lealone.aose.AOStorage.close_map(mut s, "BTreeStorageTest_clear".clone())
+    let cmap = lealone.aose.AOStorage.open_map(mut s, "BTreeStorageTest_clear".clone())
+    assert lealone.aose.AOStorage.get(s, cmap, lealone.common.Value.Int(10i64))? is .None
+}

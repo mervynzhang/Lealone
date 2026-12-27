@@ -1,0 +1,148 @@
+/// Java CompressLZF compatible expand/compress (Lealone AOSE fast page compression).
+namespace lealone.aose;
+
+pub fn lzf_expand(input: Vec<u8>, out_len: u64) -> Vec<u8> fails { lealone.common.DbError } {
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    let in_pos = 0u64
+    let in_len = input.len()
+    while out.len() < out_len {
+        if in_pos >= in_len { fail lealone.common.corrupt("lzf truncated control byte") }
+        let ctrl = input[in_pos].to_u64()
+        in_pos += 1u64
+        if ctrl < 32u64 {
+            let n = ctrl + 1u64
+            if in_pos + n > in_len { fail lealone.common.corrupt("lzf truncated literal run") }
+            for _ in 0..n {
+                out.push(input[in_pos])
+                in_pos += 1u64
+            }
+        } else {
+            let mut_len = ctrl >> 5u64
+            if mut_len == 7u64 {
+                if in_pos >= in_len { fail lealone.common.corrupt("lzf truncated long match") }
+                mut_len += input[in_pos].to_u64()
+                in_pos += 1u64
+            }
+            let len = mut_len + 2u64
+            if in_pos >= in_len { fail lealone.common.corrupt("lzf truncated offset") }
+            let off = ((ctrl & 0x1fu64) << 8u64) + input[in_pos].to_u64() + 1u64
+            in_pos += 1u64
+            if off > out.len() { fail lealone.common.corrupt("lzf invalid back reference") }
+            let start = out.len() - off
+            for i in 0..len {
+                let b = out[start + i]
+                out.push(b)
+            }
+        }
+    }
+    if out.len() != out_len { fail lealone.common.corrupt("lzf output length mismatch") }
+    out
+}
+
+fn lzf_hash(future: u32) -> u64 {
+    let prod = (future.to_u64() * 2777u64) & 0xffff_ffffu64
+    (prod >> 9u64) & 0x3fffu64
+}
+
+fn lzf_first(input: Vec<u8>, at: u64) -> u32 {
+    let b0 = input[at].to_u32()
+    let b1 = input[at + 1u64].to_u32()
+    ((b0 << 8u32) | b1)
+}
+
+fn lzf_next(v: u32, input: Vec<u8>, at: u64) -> u32 {
+    (v << 8u32) | input[at + 2u64].to_u32()
+}
+
+fn lzf_set(mut out: Vec<u8>, at: u64, v: u8) {
+    out[at] = v
+}
+
+pub fn lzf_compress(input: Vec<u8>) -> Vec<u8> {
+    let in_len = input.len()
+    if in_len == 0u64 { return Vec.new() }
+    let cap = in_len * 2u64 + 64u64
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0..cap { out.push(0u8) }
+    let hash: Vec<u64> = Vec.with_capacity(16384u64)
+    for _ in 0..16384u64 { hash.push(0u64) }
+    let in_pos = 0u64
+    let out_pos = 1u64
+    let literals = 0u64
+    let future = lzf_first(input.clone(), 0u64)
+    let fut = future
+    while in_pos < in_len - 4u64 {
+        let p2 = input[in_pos + 2u64]
+        fut = lzf_next(fut, input.clone(), in_pos)
+        let hidx = lzf_hash(fut)
+        let ref = hash[hidx]
+        hash[hidx] = in_pos
+        let matches = ref < in_pos && ref > 0u64
+            && (in_pos - ref - 1u64) < 8192u64
+            && input[ref + 2u64] == p2
+            && input[ref + 1u64] == ((fut >> 8u32) & 0xffu32).to_u8()
+            && input[ref] == ((fut >> 16u32) & 0xffu32).to_u8()
+        if matches {
+            let off = in_pos - ref - 1u64
+            let max_len_raw = in_len - in_pos - 2u64
+            let max_len = if max_len_raw > 264u64 { 264u64 } else { max_len_raw }
+            if literals == 0u64 {
+                out_pos -= 1u64
+            } else {
+                lzf_set(mut out, out_pos - literals - 1u64, (literals - 1u64).to_u8())
+                literals = 0u64
+            }
+            let mlen = 3u64
+            while mlen < max_len && input[ref + mlen] == input[in_pos + mlen] {
+                mlen += 1u64
+            }
+            let slen = mlen - 2u64
+            if slen < 7u64 {
+                lzf_set(mut out, out_pos, ((off >> 8u64) + (slen << 5u64)).to_u8())
+                out_pos += 1u64
+            } else {
+                lzf_set(mut out, out_pos, ((off >> 8u64) + (7u64 << 5u64)).to_u8())
+                out_pos += 1u64
+                lzf_set(mut out, out_pos, (slen - 7u64).to_u8())
+                out_pos += 1u64
+            }
+            lzf_set(mut out, out_pos, (off & 0xffu64).to_u8())
+            out_pos += 1u64
+            out_pos += 1u64
+            in_pos += slen
+            fut = lzf_first(input.clone(), in_pos)
+            fut = lzf_next(fut, input.clone(), in_pos)
+            hash[lzf_hash(fut)] = in_pos
+            in_pos += 1u64
+            fut = lzf_next(fut, input.clone(), in_pos)
+            hash[lzf_hash(fut)] = in_pos
+            in_pos += 1u64
+        } else {
+            lzf_set(mut out, out_pos, input[in_pos])
+            out_pos += 1u64
+            in_pos += 1u64
+            literals += 1u64
+            if literals == 32u64 {
+                lzf_set(mut out, out_pos - literals - 1u64, (literals - 1u64).to_u8())
+                literals = 0u64
+                out_pos += 1u64
+            }
+        }
+    }
+    while in_pos < in_len {
+        lzf_set(mut out, out_pos, input[in_pos])
+        out_pos += 1u64
+        in_pos += 1u64
+        literals += 1u64
+        if literals == 32u64 {
+            lzf_set(mut out, out_pos - literals - 1u64, (literals - 1u64).to_u8())
+            literals = 0u64
+            out_pos += 1u64
+        }
+    }
+    lzf_set(mut out, out_pos - literals - 1u64, (literals - 1u64).to_u8())
+    if literals == 0u64 { out_pos -= 1u64 }
+    let result: Vec<u8> = Vec.with_capacity(out_pos)
+    for i in 0..out_pos { result.push(out[i]) }
+    result
+}

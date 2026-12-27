@@ -1,0 +1,336 @@
+namespace lealone.orm.tests;
+
+priv fn otj_user_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, true, false))
+    props.push(lealone.orm.Property.new("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+    lealone.orm.ModelTable.new("user".clone(), props)
+}
+
+priv fn otj_product_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("product_id".clone(), lealone.orm.ColumnKind.Int, true, false))
+    props.push(lealone.orm.Property.new("product_name".clone(), lealone.orm.ColumnKind.Text, false, true))
+    lealone.orm.ModelTable.new("product".clone(), props)
+}
+
+priv fn otj_ins_user(
+    t: lealone.orm.ModelTable,
+    name: str,
+    phone: i64,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "name".clone(), lealone.common.Value.Text(name.clone()))
+    let m = lealone.orm.OrmModel.set(m, "phone".clone(), lealone.common.Value.Int(phone))
+    let _ = lealone.orm.OrmModel.insert(m, mut db, mut s)?
+}
+
+priv fn otj_ins_product(
+    t: lealone.orm.ModelTable,
+    id: i64,
+    name: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "product_id".clone(), lealone.common.Value.Int(id))
+    let m = lealone.orm.OrmModel.set(m, "product_name".clone(), lealone.common.Value.Text(name.clone()))
+    let _ = lealone.orm.OrmModel.insert(m, mut db, mut s)?
+}
+
+priv fn otj_count(
+    t: lealone.orm.ModelTable,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.orm.OrmModel.count(lealone.orm.OrmModel.new(t), mut db, mut s)?
+}
+
+test "OrmTransactionTest commit rollback multi-table thread-transaction-token and interleaved transactions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_tx_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS user")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS product")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE user(name char(10) primary key, phone int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE product(product_id int primary key, product_name varchar(100))")?
+        let ut = otj_user_table()
+        let pt = otj_product_table()
+        db.close_session(mut s)
+
+        // same-session multi-table transaction commit
+        let s1 = db.create_session()
+        let tid_a = lealone.orm.OrmTransaction.begin(mut s1)?
+        assert tid_a > 0i64 && lealone.orm.OrmTransaction.current_id(s1.clone()) == tid_a
+        otj_ins_user(ut.clone(), "u1".clone(), 8001i64, mut db, mut s1)?
+        otj_ins_user(ut.clone(), "u2".clone(), 8002i64, mut db, mut s1)?
+        otj_ins_product(pt.clone(), 1001i64, "p1".clone(), mut db, mut s1)?
+        otj_ins_product(pt.clone(), 1002i64, "p2".clone(), mut db, mut s1)?
+        lealone.orm.OrmTransaction.commit(mut db, mut s1)?
+        assert otj_count(ut.clone(), mut db, mut s1)? == 2u64
+        assert otj_count(pt.clone(), mut db, mut s1)? == 2u64
+
+        // "different thread" transaction token equivalent: second session joins same logical transaction window
+        let s_worker = db.create_session()
+        let tid_b = lealone.orm.OrmTransaction.begin(mut s1)?
+        let tid_c = lealone.orm.OrmTransaction.begin(mut s_worker)?
+        assert tid_b > 0i64 && tid_c > 0i64
+        otj_ins_user(ut.clone(), "u3".clone(), 8003i64, mut db, mut s1)?
+        otj_ins_user(ut.clone(), "u4".clone(), 8004i64, mut db, mut s1)?
+        otj_ins_product(pt.clone(), 1003i64, "p3".clone(), mut db, mut s_worker)?
+        otj_ins_product(pt.clone(), 1004i64, "p4".clone(), mut db, mut s_worker)?
+        lealone.orm.OrmTransaction.commit(mut db, mut s_worker)?
+        lealone.orm.OrmTransaction.commit(mut db, mut s1)?
+        db.close_session(mut s_worker)
+        assert otj_count(ut.clone(), mut db, mut s1)? == 4u64
+        assert otj_count(pt.clone(), mut db, mut s1)? == 4u64
+
+        // rollback transaction leaves both tables unchanged
+        let s_rb = db.create_session()
+        let _ = lealone.orm.OrmTransaction.begin(mut s_rb)?
+        otj_ins_user(ut.clone(), "u5".clone(), 8005i64, mut db, mut s_rb)?
+        otj_ins_product(pt.clone(), 1005i64, "p5".clone(), mut db, mut s_rb)?
+        lealone.orm.OrmTransaction.rollback(mut db, mut s_rb)
+        assert otj_count(ut.clone(), mut db, mut s_rb)? == 4u64
+        assert otj_count(pt.clone(), mut db, mut s_rb)? == 4u64
+        db.close_session(mut s_rb)
+
+        // clear all records
+        let _ = lealone.orm.ModelTable.delete_all_rows(ut.clone(), mut db, mut s1)?
+        let _ = lealone.orm.ModelTable.delete_all_rows(pt.clone(), mut db, mut s1)?
+        assert otj_count(ut.clone(), mut db, mut s1)? == 0u64
+        assert otj_count(pt.clone(), mut db, mut s1)? == 0u64
+
+        // interleaved transactions tid1 commit, tid2 rollback
+        let ti1 = db.create_session()
+        let ti2 = db.create_session()
+        let _ = lealone.orm.OrmTransaction.begin(mut ti1)?
+        let _ = lealone.orm.OrmTransaction.begin(mut ti2)?
+        otj_ins_user(ut.clone(), "u1".clone(), 8001i64, mut db, mut ti1)?
+        otj_ins_user(ut.clone(), "u2".clone(), 8002i64, mut db, mut ti2)?
+        otj_ins_product(pt.clone(), 1001i64, "p1".clone(), mut db, mut ti1)?
+        otj_ins_product(pt.clone(), 1002i64, "p2".clone(), mut db, mut ti2)?
+        lealone.orm.OrmTransaction.commit(mut db, mut ti1)?
+        lealone.orm.OrmTransaction.rollback(mut db, mut ti2)
+        assert otj_count(ut.clone(), mut db, mut ti1)? == 1u64
+        assert otj_count(pt.clone(), mut db, mut ti1)? == 1u64
+        db.close_session(mut ti1)
+        db.close_session(mut ti2)
+        db.close_session(mut s1)
+        db.close()
+    }
+}
+
+priv fn ort_user_model(t: lealone.orm.ModelTable, name: str, phone: i64) -> lealone.orm.OrmModel {
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t), "name".clone(), lealone.common.Value.Text(name.clone()))
+    lealone.orm.OrmModel.set(m, "phone".clone(), lealone.common.Value.Int(phone))
+}
+
+priv fn ort_product_model(t: lealone.orm.ModelTable, id: i64, name: str) -> lealone.orm.OrmModel {
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t), "product_id".clone(), lealone.common.Value.Int(id))
+    lealone.orm.OrmModel.set(m, "product_name".clone(), lealone.common.Value.Text(name.clone()))
+}
+
+priv fn ort_shared_insert_user(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.orm.OrmRuntime>>,
+    t: lealone.orm.ModelTable,
+    name: str,
+    phone: i64,
+    tid: Option<i64>,
+) -> str needs { std.sys.Clock, std.sys.Fs } {
+    shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> str {
+        let m = ort_user_model(t.clone(), name.clone(), phone)
+        try {
+            match tid {
+                Option.Some(x) => { let _ = lealone.orm.OrmRuntime.insert_with_tid(mut rt, x, m)? },
+                Option.None => { let _ = lealone.orm.OrmRuntime.insert_current(mut rt, m)? },
+            }
+            "ok".clone()
+        } catch { e => lealone.common.DbError.message(e) }
+    })
+}
+
+priv fn ort_worker_flow(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.orm.OrmRuntime>>,
+    tid_main: i64,
+    pt: lealone.orm.ModelTable,
+) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.orm.OrmRuntime>(move h)
+    let tid_w = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> i64 {
+        lealone.orm.OrmRuntime.begin(mut rt)
+    })
+    let cur_w = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> Option<i64> {
+        lealone.orm.OrmRuntime.current_tid(rt)
+    })
+    let stack_w = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> u64 {
+        lealone.orm.OrmRuntime.thread_stack_len(rt, std.perf.thread_id())
+    })
+    if tid_w <= 0i64 || tid_w == tid_main || cur_w != Option.Some(tid_w) || stack_w != 1u64 {
+        return "begin-mismatch:${tid_w}:${tid_main}:${stack_w}".clone()
+    }
+    let r1 = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> str {
+        let m = ort_product_model(pt.clone(), 1003i64, "p3".clone())
+        try {
+            let _ = lealone.orm.OrmRuntime.insert_current(mut rt, m)?
+            "ok".clone()
+        } catch { e => lealone.common.DbError.message(e) }
+    })
+    if r1 != "ok" { return "p3:${r1}".clone() }
+    let c1 = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> bool {
+        try { lealone.orm.OrmRuntime.commit_current(mut rt)? } catch { _ => false }
+    })
+    let stack0 = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> u64 {
+        lealone.orm.OrmRuntime.thread_stack_len(rt, std.perf.thread_id())
+    })
+    let cur0 = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> Option<i64> {
+        lealone.orm.OrmRuntime.current_tid(rt)
+    })
+    if !c1 || stack0 != 0u64 || cur0 is Option.Some(_) { return "commit-mismatch".clone() }
+    let r2 = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> str {
+        let m = ort_product_model(pt.clone(), 1004i64, "p4".clone())
+        try {
+            let _ = lealone.orm.OrmRuntime.insert_with_tid(mut rt, tid_main, m)?
+            "ok".clone()
+        } catch { e => lealone.common.DbError.message(e) }
+    })
+    if r2 != "ok" { return "p4:${r2}".clone() }
+    let cur2 = h.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> Option<i64> {
+        lealone.orm.OrmRuntime.current_tid(rt)
+    })
+    if cur2 is Option.Some(_) { return "worker-current-leaked".clone() }
+    "ok".clone()
+}
+
+priv fn ort_shared_count(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.orm.OrmRuntime>>,
+    t: lealone.orm.ModelTable,
+) -> str needs { std.sys.Clock, std.sys.Fs } {
+    shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> str {
+        let _ = lealone.orm.OrmRuntime.begin(mut rt)
+        let out = try {
+            let n = lealone.orm.OrmRuntime.count_current(mut rt, t)?
+            let c = lealone.orm.OrmRuntime.commit_current(mut rt)?
+            (c, n)
+        } catch { e => { let _ = lealone.orm.OrmRuntime.rollback_current(mut rt); (false, lealone.common.DbError.error_code(e).to_u64()) } }
+        if out.0 { "ok:${out.1}".clone() } else { "err".clone() }
+    })
+}
+
+priv fn ort_worker_task(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.orm.OrmRuntime>>,
+    claim: std.sync.Shared<std.sync.Atomic<u64>>,
+    main_thread: u64,
+    tid_main: i64,
+    pt: lealone.orm.ModelTable,
+) -> str needs { std.sys.Clock, std.sys.Fs } {
+    std.time.sleep(std.time.millis(10))
+    if std.perf.thread_id() == main_thread { return "skip".clone() }
+    let hc = claim.share()
+    defer std.sync.Shared.release_atomic<u64>(move hc)
+    let claimed = hc.with(|a: std.sync.Atomic<u64>| -> bool {
+        let (_, ok) = a.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        ok
+    })
+    if !claimed { return "skip".clone() }
+    ort_worker_flow(shared, tid_main, pt)
+}
+
+test "OrmTransactionTest thread-local session map and cross-thread tid sharing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("orm_tx_threadlocal", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS user")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS product")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE user(name char(10) primary key, phone int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE product(product_id int primary key, product_name varchar(100))")?
+        let ut = otj_user_table()
+        let pt = otj_product_table()
+        db.close_session(mut s)
+        let shared = std.sync.Shared.new_mutex<lealone.orm.OrmRuntime>(
+            move lealone.orm.OrmRuntime.new(move db))
+        let main_thread = std.perf.thread_id()
+        // Thread-local begin/insert without an explicit session or tid.
+        let tid_main = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> i64 {
+            lealone.orm.OrmRuntime.begin(mut rt)
+        })
+        assert tid_main > 0i64
+        let main_cur = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> Option<i64> {
+            lealone.orm.OrmRuntime.current_tid(rt)
+        })
+        assert main_cur == Option.Some(tid_main)
+        let main_stack = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> u64 {
+            lealone.orm.OrmRuntime.thread_stack_len(rt, main_thread)
+        })
+        assert main_stack == 1u64
+        assert ort_shared_insert_user(shared, ut.clone(), "u3".clone(), 8003i64, Option.None) == "ok"
+        assert ort_shared_insert_user(shared, ut.clone(), "u4".clone(), 8004i64, Option.None) == "ok"
+        // Real second OS thread: its own thread-local tid plus explicit tid_main
+        // sharing the same session/transaction map. One forked task runs on a
+        // distinct PoolTasks worker thread and claims the work; any task that
+        // runs on the parent OS thread skips so thread-local state is isolated.
+        let claim = std.sync.Shared.new_atomic<u64>(0u64)
+        let worker_res = scope {
+            let w1 = fork { ort_worker_task(shared, claim, main_thread, tid_main, pt.clone()) }
+            let w2 = fork { ort_worker_task(shared, claim, main_thread, tid_main, pt.clone()) }
+            let r1 = w1.join_ok()
+            let r2 = w2.join_ok()
+            "${r1}|${r2}".clone()
+        }
+        std.sync.Shared.release_atomic<u64>(move claim)
+        assert worker_res == "ok|skip" || worker_res == "skip|ok"
+        let main_cur2 = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> Option<i64> {
+            lealone.orm.OrmRuntime.current_tid(rt)
+        })
+        assert main_cur2 == Option.Some(tid_main)
+        let main_stack2 = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> u64 {
+            lealone.orm.OrmRuntime.thread_stack_len(rt, main_thread)
+        })
+        assert main_stack2 == 1u64
+        let sessions_open = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> u64 {
+            lealone.orm.OrmRuntime.session_count(rt)
+        })
+        assert sessions_open == 1u64
+        let committed = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> bool {
+            try { lealone.orm.OrmRuntime.commit_current(mut rt)? } catch { _ => false }
+        })
+        assert committed
+        let sessions_closed = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> u64 {
+            lealone.orm.OrmRuntime.session_count(rt)
+        })
+        assert sessions_closed == 0u64
+        assert ort_shared_count(shared, ut.clone()) == "ok:2"
+        assert ort_shared_count(shared, pt.clone()) == "ok:2"
+        // rollbackTransaction() resolves the current thread's last tid.
+        let rb_ok = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> bool {
+            let _ = lealone.orm.OrmRuntime.begin(mut rt)
+            let m = ort_user_model(ut.clone(), "u5".clone(), 8005i64)
+            let ins = try { let _ = lealone.orm.OrmRuntime.insert_current(mut rt, m)?; true } catch { _ => false }
+            let rb = lealone.orm.OrmRuntime.rollback_current(mut rt)
+            ins && rb
+        })
+        assert rb_ok
+        assert ort_shared_count(shared, ut.clone()) == "ok:2"
+        // Nested begins keep a per-thread stack: commitTransaction() resolves
+        // the last tid (t2), then rollbackTransaction() resolves t1.
+        let nested_ok = shared.with_mutex(|mut rt: lealone.orm.OrmRuntime| -> bool {
+            let t1 = lealone.orm.OrmRuntime.begin(mut rt)
+            let t2 = lealone.orm.OrmRuntime.begin(mut rt)
+            let last_is_t2 = lealone.orm.OrmRuntime.current_tid(rt) == Option.Some(t2)
+            let m1 = ort_user_model(ut.clone(), "u1".clone(), 8001i64)
+            let m2 = ort_user_model(ut.clone(), "u2".clone(), 8002i64)
+            let i1 = try { let _ = lealone.orm.OrmRuntime.insert_with_tid(mut rt, t1, m1)?; true } catch { _ => false }
+            let i2 = try { let _ = lealone.orm.OrmRuntime.insert_with_tid(mut rt, t2, m2)?; true } catch { _ => false }
+            let c2 = try { lealone.orm.OrmRuntime.commit_current(mut rt)? } catch { _ => false }
+            let now_t1 = lealone.orm.OrmRuntime.current_tid(rt) == Option.Some(t1)
+            let r1 = lealone.orm.OrmRuntime.rollback_current(mut rt)
+            let empty = lealone.orm.OrmRuntime.current_tid(rt) is Option.None
+            last_is_t2 && i1 && i2 && c2 && now_t1 && r1 && empty
+        })
+        assert nested_ok
+        // t2 committed u2 (one of t1/t2 survives); t1 rolled back u1.
+        assert ort_shared_count(shared, ut.clone()) == "ok:3"
+        assert ort_shared_count(shared, pt.clone()) == "ok:2"
+        std.sync.Shared.release_mutex<lealone.orm.OrmRuntime>(move shared)
+    }
+}

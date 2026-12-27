@@ -1,0 +1,2292 @@
+/// HTTP/1.1 request parser, response encoder, router, templates and server engine.
+namespace lealone.http;
+
+fn http_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn http_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if http_lower_byte(a.byte(i)) != http_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn http_slice(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn http_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    http_slice(s, a, b)
+}
+
+fn http_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { Option.Some(b - 48u8) }
+    else if b >= 'a' && b <= 'f' { Option.Some(b - 87u8) }
+    else if b >= 'A' && b <= 'F' { Option.Some(b - 55u8) }
+    else { Option.None }
+}
+
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < s.len() {
+            let h1 = http_hex_val(s.byte(i + 1u64))
+            let h2 = http_hex_val(s.byte(i + 2u64))
+            match (h1, h2) {
+                (Option.Some(a), Option.Some(c)) => {
+                    out.push_byte(a * 16u8 + c)
+                    i += 3u64
+                },
+                _ => {
+                    out.push_byte(b)
+                    i += 1u64
+                },
+            }
+        } else if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn parse_pairs(s: str, sep: u8) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    let push_pair = true
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == sep {
+            let part = http_slice(s, start, i)
+            if part.len() > 0u64 {
+                let eqpos = http_find_byte(part, '=')
+                match eqpos {
+                    .Some(p) => out.push((url_decode(http_slice(part, 0u64, p)), url_decode(http_slice(part, p + 1u64, part.len())))),
+                    .None => out.push((url_decode(part.clone()), "".clone())),
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let _ = push_pair
+    out
+}
+
+fn http_find_byte(s: str, ch: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == ch { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn http_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            let mut_end = i
+            if mut_end > start && s.byte(mut_end - 1u64) == '\r' { mut_end -= 1u64 }
+            out.push(http_slice(s, start, mut_end))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= s.len() {
+        let mut_end = s.len()
+        if mut_end > start && s.byte(mut_end - 1u64) == '\r' { mut_end -= 1u64 }
+        if mut_end > start || out.len() == 0u64 { out.push(http_slice(s, start, mut_end)) }
+    }
+    out
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub version: str,
+    pub query: Vec<(str, str)>,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn HttpRequest.new(method: str, path: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(), path: path.clone(), version: "HTTP/1.1".clone(),
+        query: Vec.new(), headers: Vec.new(), body: "".clone(),
+    }
+}
+
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    for i in 0..r.headers.len() {
+        if http_eq_ci(r.headers[i].0.clone(), name.clone()) {
+            return Option.Some(r.headers[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn HttpRequest.query_param(r: HttpRequest, name: str) -> Option<str> {
+    for i in 0..r.query.len() {
+        if r.query[i].0 == name { return Option.Some(r.query[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn HttpRequest.cookie(r: HttpRequest, name: str) -> Option<str> {
+    match HttpRequest.header(r.clone(), "Cookie".clone()) {
+        .Some(c) => {
+            let pairs = parse_pairs(c.replace(";", ","), ',')
+            for i in 0..pairs.len() {
+                if http_trim(pairs[i].0.clone()) == name {
+                    return Option.Some(http_trim(pairs[i].1.clone()))
+                }
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn HttpRequest.parse(raw: str) -> HttpRequest fails { lealone.common.DbError } {
+    let head_end = match http_find_sub(raw.clone(), "\r\n\r\n") {
+        .Some(p) => p,
+        .None => raw.len(),
+    }
+    let head = http_slice(raw.clone(), 0u64, head_end)
+    let body = if head_end < raw.len() { http_slice(raw.clone(), head_end + 4u64, raw.len()) } else { "" }
+    let lines = http_split_lines(head)
+    if lines.len() == 0u64 { fail lealone.common.syntax("empty http request") }
+    let rl = lines[0].clone()
+    let sp1 = match http_find_byte(rl.clone(), ' ') { .Some(p) => p, .None => fail lealone.common.syntax("bad request line") }
+    let method = http_slice(rl.clone(), 0u64, sp1)
+    let rest = http_slice(rl.clone(), sp1 + 1u64, rl.len())
+    let sp2 = match http_find_byte(rest.clone(), ' ') { .Some(p) => p, .None => rest.len() }
+    let target = http_slice(rest.clone(), 0u64, sp2)
+    let version = if sp2 < rest.len() { http_slice(rest, sp2 + 1u64, rest.len()) } else { "HTTP/1.1".clone() }
+    let path = ""
+    let query: Vec<(str, str)> = Vec.new()
+    match http_find_byte(target.clone(), '?') {
+        .Some(q) => {
+            path = http_slice(target.clone(), 0u64, q)
+            query = parse_pairs(http_slice(target, q + 1u64, target.len()), '&')
+        },
+        .None => path = target,
+    }
+    let headers: Vec<(str, str)> = Vec.new()
+    for i in 1..lines.len() {
+        let ln = lines[i].clone()
+        if ln.len() == 0u64 { continue }
+        match http_find_byte(ln.clone(), ':') {
+            .Some(c) => headers.push((http_slice(ln.clone(), 0u64, c), http_trim(http_slice(ln, c + 1u64, ln.len())))),
+            .None => {},
+        }
+    }
+    HttpRequest {
+        method, path, version, query, headers, body,
+    }
+}
+
+fn http_find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.Some(0u64) }
+    if needle.len() > hay.len() { return Option.None }
+    for i in 0..=(hay.len() - needle.len()) {
+        let mut_same = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { mut_same = false }
+        }
+        if mut_same { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn HttpRequest.to_raw(r: HttpRequest) -> str {
+    let out = "${r.method} ${r.path}"
+    if r.query.len() > 0u64 {
+        std.text.push(mut out, "?")
+        for i in 0..r.query.len() {
+            if i > 0u64 { std.text.push(mut out, "&") }
+            std.text.push(mut out, "${r.query[i].0}=${r.query[i].1}")
+        }
+    }
+    std.text.push(mut out, " ${r.version}\r\n")
+    for i in 0..r.headers.len() {
+        std.text.push(mut out, "${r.headers[i].0}: ${r.headers[i].1}\r\n")
+    }
+    if r.body.len() > 0u64 {
+        std.text.push(mut out, "Content-Length: ${r.body.len()}\r\n")
+    }
+    std.text.push(mut out, "\r\n")
+    std.text.push(mut out, r.body.clone())
+    out
+}
+
+pub fn http_status_text(code: u16) -> str {
+    match code {
+        200u16 => "OK",
+        201u16 => "Created",
+        204u16 => "No Content",
+        301u16 => "Moved Permanently",
+        302u16 => "Found",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        500u16 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+    pub body_bytes: Vec<u8>,
+}
+
+pub fn HttpResponse.new(status: u16) -> HttpResponse {
+    HttpResponse { status, headers: Vec.new(), body: "".clone(), body_bytes: Vec.new() }
+}
+
+pub fn HttpResponse.set_header(r: HttpResponse, name: str, value: str) -> HttpResponse {
+    let hs = r.headers.clone()
+    let found = false
+    for i in 0..hs.len() {
+        if http_eq_ci(hs[i].0.clone(), name.clone()) {
+            hs[i] = (name.clone(), value.clone())
+            found = true
+        }
+    }
+    if !found { hs.push((name.clone(), value.clone())) }
+    HttpResponse { status: r.status, headers: hs, body: r.body.clone(), body_bytes: r.body_bytes.clone() }
+}
+
+pub fn HttpResponse.set_body(r: HttpResponse, body: str) -> HttpResponse {
+    HttpResponse { status: r.status, headers: r.headers.clone(), body: body.clone(), body_bytes: Vec.new() }
+}
+
+pub fn HttpResponse.set_body_bytes(r: HttpResponse, bytes: Vec<u8>) -> HttpResponse {
+    HttpResponse { status: r.status, headers: r.headers.clone(), body: "".clone(), body_bytes: bytes.clone() }
+}
+
+fn http_response_set_body_data(r: HttpResponse, text: str, bytes: Vec<u8>) -> HttpResponse {
+    HttpResponse { status: r.status, headers: r.headers.clone(), body: text.clone(), body_bytes: bytes.clone() }
+}
+
+pub fn HttpResponse.set_json(r: HttpResponse, json: str) -> HttpResponse {
+    HttpResponse.set_body(HttpResponse.set_header(r, "Content-Type".clone(), "application/json".clone()), json)
+}
+
+pub fn HttpResponse.set_cookie(r: HttpResponse, name: str, value: str, path: str, http_only: bool) -> HttpResponse {
+    let cookie = "${name}=${value}; Path=${path}"
+    let cookie = if http_only { "${cookie}; HttpOnly" } else { cookie }
+    HttpResponse.set_header(r, "Set-Cookie".clone(), cookie)
+}
+
+pub fn HttpResponse.redirect(location: str) -> HttpResponse {
+    let r = HttpResponse.new(302u16)
+    HttpResponse.set_header(r, "Location".clone(), location)
+}
+
+pub fn HttpResponse.encode(r: HttpResponse) -> str {
+    let out = "HTTP/1.1 ${r.status} ${http_status_text(r.status)}\r\n"
+    let has_len = false
+    let chunked = false
+    for i in 0..r.headers.len() {
+        if http_eq_ci(r.headers[i].0.clone(), "Content-Length".clone()) { has_len = true }
+        if http_eq_ci(r.headers[i].0.clone(), "Transfer-Encoding".clone()) { chunked = true }
+        std.text.push(mut out, "${r.headers[i].0}: ${r.headers[i].1}\r\n")
+    }
+    let has_len = has_len || chunked
+    let effective_len = if r.body_bytes.len() > 0u64 { r.body_bytes.len() } else { r.body.len() }
+    if !has_len {
+        std.text.push(mut out, "Content-Length: ${effective_len}\r\n")
+    }
+    std.text.push(mut out, "\r\n")
+    std.text.push(mut out, r.body.clone())
+    out
+}
+
+pub fn HttpResponse.encode_bytes(r: HttpResponse) -> Vec<u8> {
+    let head = HttpResponse.encode(r)
+    let out = std.bytes.Bytes.with_capacity(head.len() + r.body_bytes.len())
+    let head_bytes = std.bytes.of_str(head)
+    for i in 0..head_bytes.len() { out.push_byte(head_bytes[i]) }
+    if r.body_bytes.len() > 0u64 {
+        for i in 0..r.body_bytes.len() { out.push_byte(r.body_bytes[i]) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub enum RouteAction {
+    Text { body: str },
+    Json { body: str },
+    Redirect { location: str },
+    Template { template: str },
+    Bytes { body: Vec<u8>, content_type: str },
+    Forward { target: str },
+}
+
+pub struct Route {
+    pub method: str,
+    pub pattern: str,
+    pub action: RouteAction,
+}
+
+pub struct HttpRouter {
+    priv routes: Vec<Route>,
+}
+
+pub fn HttpRouter.new() -> HttpRouter {
+    HttpRouter { routes: Vec.new() }
+}
+
+pub fn HttpRouter.add_route(r: HttpRouter, method: str, pattern: str, action: RouteAction) -> HttpRouter {
+    let rs = r.routes.clone()
+    rs.push(Route { method: method.clone(), pattern: pattern.clone(), action: action.clone() })
+    HttpRouter { routes: rs }
+}
+
+pub struct RouteMatch {
+    pub found: bool,
+    pub method_allowed: bool,
+    pub action: RouteAction,
+    pub params: Vec<(str, str)>,
+}
+
+fn segment_split(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if i > start { out.push(http_slice(path.clone(), start, i)) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    let ps = segment_split(pattern)
+    let xs = segment_split(path)
+    let params: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < ps.len() {
+        let p = ps[i].clone()
+        if p == "*" {
+            return Option.Some(params)
+        }
+        if i >= xs.len() { return Option.None }
+        if p.len() > 0u64 && p.byte(0u64) == ':' {
+            params.push((http_slice(p, 1u64, p.len()), xs[i].clone()))
+        } else if p != xs[i] {
+            return Option.None
+        }
+        i += 1u64
+    }
+    if i == xs.len() { Option.Some(params) } else { Option.None }
+}
+
+pub fn HttpRouter.match(r: HttpRouter, method: str, path: str) -> RouteMatch {
+    let path_matched = false
+    for i in 0..r.routes.len() {
+        let rt = r.routes[i].clone()
+        match match_pattern(rt.pattern.clone(), path.clone()) {
+            .Some(ps) => {
+                path_matched = true
+                if http_eq_ci(rt.method.clone(), method.clone()) {
+                    return RouteMatch { found: true, method_allowed: true, action: rt.action.clone(), params: ps }
+                }
+            },
+            .None => {},
+        }
+    }
+    RouteMatch { found: false, method_allowed: path_matched, action: RouteAction.Text { body: "".clone() }, params: Vec.new() }
+}
+
+pub fn render_template(tpl: str, params: Vec<(str, str)>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < tpl.len() {
+        if i + 1u64 < tpl.len() && tpl.byte(i) == '{' && tpl.byte(i + 1u64) == '{' {
+            match http_find_sub(http_slice(tpl.clone(), i + 2u64, tpl.len()), "}}".clone()) {
+                .Some(rel) => {
+                    let key = http_trim(http_slice(tpl.clone(), i + 2u64, i + 2u64 + rel))
+                    let val = ""
+                    for k in 0..params.len() {
+                        if params[k].0 == key { val = params[k].1.clone() }
+                    }
+                    std.text.push(mut out, val)
+                    i = i + 2u64 + rel + 2u64
+                },
+                .None => {
+                    let one = std.bytes.Bytes.with_capacity(1u64)
+                    one.push_byte(tpl.byte(i))
+                    std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+                    i += 1u64
+                },
+            }
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(tpl.byte(i))
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub struct HttpServerEngine {
+    pub router: HttpRouter,
+}
+
+pub fn HttpServerEngine.new(router: HttpRouter) -> HttpServerEngine {
+    HttpServerEngine { router: router.clone() }
+}
+
+pub fn HttpServerEngine.handle_request(engine: HttpServerEngine, req: HttpRequest) -> HttpResponse {
+    let m = HttpRouter.match(engine.router.clone(), req.method.clone(), req.path.clone())
+    if !m.found {
+        if m.method_allowed {
+            return HttpResponse.set_body(HttpResponse.new(405u16), "Method Not Allowed".clone())
+        }
+        return HttpResponse.set_body(HttpResponse.new(404u16), "Not Found".clone())
+    }
+    match m.action.clone() {
+        RouteAction.Text { body } => HttpResponse.set_body(HttpResponse.new(200u16), body),
+        RouteAction.Json { body } => HttpResponse.set_json(HttpResponse.new(200u16), body),
+        RouteAction.Redirect { location } => HttpResponse.redirect(location),
+        RouteAction.Template { template } => {
+            let ps = m.params.clone()
+            for i in 0..req.query.len() { ps.push(req.query[i].clone()) }
+            let rendered = render_template(template, ps)
+            HttpResponse.set_body(HttpResponse.new(200u16), rendered)
+        },
+        RouteAction.Bytes { body, content_type } => {
+            let resp = HttpResponse.set_body_bytes(HttpResponse.new(200u16), body)
+            if content_type.len() > 0u64 {
+                HttpResponse.set_header(resp, "Content-Type".clone(), content_type)
+            } else {
+                resp
+            }
+        },
+        RouteAction.Forward { target } => {
+            if target == req.path {
+                HttpResponse.set_body(HttpResponse.new(500u16), "Forward Loop".clone())
+            } else {
+                let req2 = HttpRequest {
+                    method: req.method.clone(),
+                    path: target.clone(),
+                    version: req.version.clone(),
+                    query: req.query.clone(),
+                    headers: req.headers.clone(),
+                    body: req.body.clone(),
+                }
+                HttpServerEngine.handle_request(engine.clone(), req2)
+            }
+        },
+    }
+}
+
+pub fn HttpServerEngine.handle_raw(engine: HttpServerEngine, raw: str) -> str {
+    let req = try {
+        HttpRequest.parse(raw)?
+    } catch {
+        err => {
+            let _ = err
+            return HttpResponse.encode(HttpResponse.set_body(HttpResponse.new(400u16), "Bad Request".clone()))
+        },
+    }
+    HttpResponse.encode(HttpServerEngine.handle_request(engine, req))
+}
+
+
+/// Serve HTTP messages over Blood's framed NetServer/NetClient transport
+/// (each frame carries one raw HTTP request/response).
+pub fn serve_http_connection(
+    engine: HttpServerEngine,
+    move conn: lealone.net.NetClient,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    defer conn.close()
+    let served = 0u64
+    while served < max_requests {
+        match conn.recv()? {
+            .Some(payload) => {
+                let raw = std.bytes.to_str(payload.view_of()) ?? ""
+                let req = try {
+                    HttpRequest.parse(raw)?
+                } catch {
+                    err => {
+                        let _ = err
+                        HttpRequest.new("GET".clone(), "/".clone())
+                    },
+                }
+                let resp = HttpServerEngine.handle_request(engine.clone(), req)
+                let rb = HttpResponse.encode_bytes(resp)
+                conn.send(rb.view_of())?
+                served += 1u64
+            },
+            .None => break,
+        }
+    }
+    served
+}
+
+pub fn serve_http_once(
+    engine: HttpServerEngine,
+    move srv: lealone.net.NetServer,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    defer srv.close()
+    let conn = srv.accept()?
+    serve_http_connection(engine, move conn, 1u64)?
+}
+
+/// Simple servlet container with cookie-based HTTP sessions over HttpServerEngine.
+pub struct HttpSession {
+    pub id: str,
+    pub attrs: Vec<(str, str)>,
+}
+
+pub enum FilterKind {
+    AddHeader { name: str, value: str },
+    RequireHeader { name: str, value: str, status: u16 },
+    RewritePrefix { from: str, to: str },
+    Cors { allow_origin: str, allow_methods: str, allow_headers: str },
+}
+
+pub struct HttpFilter {
+    pub name: str,
+    pub kind: FilterKind,
+}
+
+pub struct ServletContainer {
+    pub engine: HttpServerEngine,
+    priv sessions: Vec<HttpSession>,
+    priv next_id: u64,
+    priv filters: Vec<HttpFilter>,
+}
+
+pub fn ServletContainer.new(engine: HttpServerEngine) -> ServletContainer {
+    ServletContainer { engine: engine.clone(), sessions: Vec.new(), next_id: 1u64, filters: Vec.new() }
+}
+
+pub fn ServletContainer.add_filter(c: ServletContainer, filter: HttpFilter) -> ServletContainer {
+    let fs = c.filters.clone()
+    fs.push(filter.clone())
+    ServletContainer { engine: c.engine.clone(), sessions: c.sessions.clone(), next_id: c.next_id, filters: fs }
+}
+
+pub fn ServletContainer.session_count(c: ServletContainer) -> u64 {
+    c.sessions.len()
+}
+
+pub fn ServletContainer.session_get(c: ServletContainer, sid: str, name: str) -> Option<str> {
+    for i in 0..c.sessions.len() {
+        if c.sessions[i].id == sid {
+            for j in 0..c.sessions[i].attrs.len() {
+                if c.sessions[i].attrs[j].0 == name { return Option.Some(c.sessions[i].attrs[j].1.clone()) }
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn ServletContainer.session_set(c: ServletContainer, sid: str, name: str, value: str) -> ServletContainer {
+    let sess = c.sessions.clone()
+    for i in 0..sess.len() {
+        if sess[i].id == sid {
+            let attrs = sess[i].attrs.clone()
+            let found = false
+            for j in 0..attrs.len() {
+                if attrs[j].0 == name {
+                    attrs[j] = (name.clone(), value.clone())
+                    found = true
+                }
+            }
+            if !found { attrs.push((name.clone(), value.clone())) }
+            sess[i] = HttpSession { id: sid.clone(), attrs }
+        }
+    }
+    ServletContainer { engine: c.engine.clone(), sessions: sess, next_id: c.next_id, filters: c.filters.clone() }
+}
+
+pub fn ServletContainer.session_invalidate(c: ServletContainer, sid: str) -> ServletContainer {
+    let kept: Vec<HttpSession> = Vec.new()
+    for i in 0..c.sessions.len() {
+        if c.sessions[i].id != sid { kept.push(c.sessions[i].clone()) }
+    }
+    ServletContainer { engine: c.engine.clone(), sessions: kept, next_id: c.next_id, filters: c.filters.clone() }
+}
+
+pub fn ServletContainer.handle(c: ServletContainer, req_in: HttpRequest) -> (HttpResponse, ServletContainer) {
+    let req = req_in.clone()
+    for i in 0..c.filters.len() {
+        let f = c.filters[i].clone()
+        match f.kind {
+            FilterKind.RewritePrefix { from, to } => {
+                if req.path.len() >= from.len() && http_eq_ci(http_slice(req.path.clone(), 0u64, from.len()), from.clone()) {
+                    let rest = http_slice(req.path.clone(), from.len(), req.path.len())
+                    req = HttpRequest { method: req.method.clone(), path: "${to}${rest}", version: req.version.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
+                }
+            },
+            FilterKind.RequireHeader { name, value, status } => {
+                let ok = match HttpRequest.header(req.clone(), name.clone()) {
+                    .Some(v) => v == value,
+                    .None => false,
+                }
+                if !ok {
+                    let resp = HttpResponse.set_body(HttpResponse.new(status), http_status_text(status).clone())
+                    return (resp, c.clone())
+                }
+            },
+            FilterKind.AddHeader { .. } => {},
+            FilterKind.Cors { .. } => {},
+        }
+    }
+    // CORS preflight
+    let cors_origin = ""
+    let cors_methods = ""
+    let cors_headers = ""
+    let has_cors = false
+    for i in 0..c.filters.len() {
+        match c.filters[i].clone().kind {
+            FilterKind.Cors { allow_origin, allow_methods, allow_headers } => {
+                has_cors = true
+                cors_origin = allow_origin.clone()
+                cors_methods = allow_methods.clone()
+                cors_headers = allow_headers.clone()
+            },
+            _ => {},
+        }
+    }
+    if has_cors && http_eq_ci(req.method.clone(), "OPTIONS".clone()) {
+        let r204 = HttpResponse.new(204u16)
+        let r204 = HttpResponse.set_header(r204, "Access-Control-Allow-Origin".clone(), cors_origin)
+        let r204 = HttpResponse.set_header(r204, "Access-Control-Allow-Methods".clone(), cors_methods)
+        let r204 = HttpResponse.set_header(r204, "Access-Control-Allow-Headers".clone(), cors_headers)
+        return (r204, c.clone())
+    }
+    let sess = c.sessions.clone()
+    let mut_id = c.next_id
+    let sid = ""
+    let found = false
+    match HttpRequest.cookie(req.clone(), "JSESSIONID".clone()) {
+        .Some(existing) => {
+            for i in 0..sess.len() {
+                if sess[i].id == existing {
+                    found = true
+                    sid = existing.clone()
+                }
+            }
+        },
+        .None => {},
+    }
+    if !found {
+        sid = "s${mut_id}"
+        mut_id += 1u64
+        sess.push(HttpSession { id: sid.clone(), attrs: Vec.new() })
+    }
+    let resp0 = HttpServerEngine.handle_request(c.engine.clone(), req)
+    let resp1 = HttpResponse.set_header(resp0, "Set-Cookie".clone(), "JSESSIONID=${sid}; Path=/".clone())
+    let resp = resp1
+    for i in 0..c.filters.len() {
+        let f = c.filters[i].clone()
+        match f.kind {
+            FilterKind.AddHeader { name, value } => {
+                resp = HttpResponse.set_header(resp, name, value)
+            },
+            FilterKind.Cors { allow_origin, allow_methods, allow_headers } => {
+                resp = HttpResponse.set_header(resp, "Access-Control-Allow-Origin".clone(), allow_origin)
+                resp = HttpResponse.set_header(resp, "Access-Control-Allow-Methods".clone(), allow_methods)
+                resp = HttpResponse.set_header(resp, "Access-Control-Allow-Headers".clone(), allow_headers)
+            },
+            _ => {},
+        }
+    }
+    let nc = ServletContainer { engine: c.engine.clone(), sessions: sess, next_id: mut_id, filters: c.filters.clone() }
+    (resp, nc)
+}
+
+pub fn ServletContainer.handle_raw(c: ServletContainer, raw: str) -> (str, ServletContainer) {
+    let req = try {
+        HttpRequest.parse(raw)?
+    } catch {
+        err => {
+            let _ = err
+            let resp = HttpResponse.encode(HttpResponse.set_body(HttpResponse.new(400u16), "Bad Request".clone()))
+            return (resp, c.clone())
+        },
+    }
+    let (resp, nc) = ServletContainer.handle(c.clone(), req)
+    (HttpResponse.encode(resp), nc)
+}
+
+/// Raw TCP HTTP client for local loopback providers/tests.
+pub fn parse_http_response(raw: str) -> HttpResponse fails { lealone.common.DbError } {
+    let head_end = match http_find_sub(raw.clone(), "\r\n\r\n".clone()) {
+        .Some(p) => p,
+        .None => fail lealone.common.syntax("invalid http response"),
+    }
+    let head = http_slice(raw.clone(), 0u64, head_end)
+    let body = http_slice(raw.clone(), head_end + 4u64, raw.len())
+    let lines = http_split_lines(head)
+    if lines.len() == 0u64 { fail lealone.common.syntax("empty http response") }
+    let sl = lines[0].clone()
+    let sp1 = match http_find_byte(sl.clone(), ' ') { .Some(p) => p, .None => fail lealone.common.syntax("bad status line") }
+    let rest = http_slice(sl.clone(), sp1 + 1u64, sl.len())
+    let sp2 = match http_find_byte(rest.clone(), ' ') { .Some(p) => p, .None => rest.len() }
+    let code_str = http_slice(rest, 0u64, sp2)
+    let code_i: i64 = try {
+        std.num.parse_i64(code_str)?
+    } catch {
+        std.Malformed { .. } => fail lealone.common.syntax("bad status code"),
+        std.Overflow {} => fail lealone.common.syntax("bad status code"),
+    }
+    let code = code_i.to_u16()
+    let headers: Vec<(str, str)> = Vec.new()
+    for i in 1..lines.len() {
+        let ln = lines[i].clone()
+        if ln.len() == 0u64 { continue }
+        match http_find_byte(ln.clone(), ':') {
+            .Some(c) => headers.push((http_slice(ln.clone(), 0u64, c), http_trim(http_slice(ln, c + 1u64, ln.len())))),
+            .None => {},
+        }
+    }
+    HttpResponse { status: code, headers, body, body_bytes: Vec.new() }
+}
+
+pub fn http_post_local(
+    port: u16,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> HttpResponse needs { std.sys.Net } fails { lealone.common.DbError } {
+    let req = "POST ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ${body.len}\r\n"
+    for i in 0..headers.len() {
+        std.text.push(mut req, "${headers[i].0}: ${headers[i].1}\r\n")
+    }
+    std.text.push(mut req, "\r\n")
+    std.text.push(mut req, body)
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = try {
+        std.sys.Net.connect(addr, Option.None)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("http connect failed"),
+    }
+    let rb = std.bytes.of_str(req)
+    let _sent = try {
+        std.sys.Net.send(fd, rb.view_of())?
+    } catch {
+        err => {
+            let _ = err
+            std.sys.Net.close_quiet(move fd)
+            fail lealone.common.io("http send failed")
+        },
+    }
+    let buf = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 { done = true }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let raw = std.bytes.to_str(buf.view_of()) ?? ""
+    parse_http_response(raw)?
+}
+
+
+pub enum TemplatePart {
+    Literal { text: str },
+    Var { name: str, raw: bool },
+}
+
+pub struct CompiledTemplate {
+    pub parts: Vec<TemplatePart>,
+}
+
+fn html_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' { std.text.push(mut out, "&amp;") }
+        else if b == '<' { std.text.push(mut out, "&lt;") }
+        else if b == '>' { std.text.push(mut out, "&gt;") }
+        else if b == '"' { std.text.push(mut out, "&quot;") }
+        else if b == '\'' { std.text.push(mut out, "&#39;") }
+        else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        }
+    }
+    out
+}
+
+pub fn compile_template(tpl: str) -> CompiledTemplate {
+    let parts: Vec<TemplatePart> = Vec.new()
+    let literal = ""
+    let i = 0u64
+    while i < tpl.len() {
+        if i + 1u64 < tpl.len() && tpl.byte(i) == '{' && tpl.byte(i + 1u64) == '{' {
+            if literal.len() > 0u64 {
+                parts.push(TemplatePart.Literal { text: literal.clone() })
+                literal = ""
+            }
+            let raw = i + 2u64 < tpl.len() && tpl.byte(i + 2u64) == '{'
+            let content_start = if raw { i + 3u64 } else { i + 2u64 }
+            let close_seq = if raw { "}}}" } else { "}}" }
+            match http_find_sub(http_slice(tpl.clone(), content_start, tpl.len()), close_seq.clone()) {
+                .Some(rel) => {
+                    let name = http_trim(http_slice(tpl.clone(), content_start, content_start + rel))
+                    parts.push(TemplatePart.Var { name, raw })
+                    i = content_start + rel + close_seq.len()
+                },
+                .None => {
+                    let one = std.bytes.Bytes.with_capacity(1u64)
+                    one.push_byte(tpl.byte(i))
+                    std.text.push(mut literal, std.bytes.to_str(one.view_of()) ?? "")
+                    i += 1u64
+                },
+            }
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(tpl.byte(i))
+            std.text.push(mut literal, std.bytes.to_str(one.view_of()) ?? "")
+            i += 1u64
+        }
+    }
+    if literal.len() > 0u64 { parts.push(TemplatePart.Literal { text: literal }) }
+    CompiledTemplate { parts }
+}
+
+pub fn CompiledTemplate.render(c: CompiledTemplate, params: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..c.parts.len() {
+        match c.parts[i].clone() {
+            TemplatePart.Literal { text } => std.text.push(mut out, text.clone()),
+            TemplatePart.Var { name, raw } => {
+                let val = ""
+                for k in 0..params.len() {
+                    if params[k].0 == name { val = params[k].1.clone() }
+                }
+                if raw { std.text.push(mut out, val) } else { std.text.push(mut out, html_escape(val)) }
+            },
+        }
+    }
+    out
+}
+
+pub fn mime_type(path: str) -> str {
+    let dot = http_find_byte_last(path.clone(), '.')
+    match dot {
+        .Some(p) => {
+            let ext = http_slice(path, p + 1u64, path.len())
+            if http_eq_ci(ext.clone(), "html".clone()) || http_eq_ci(ext.clone(), "htm".clone()) { "text/html" }
+            else if http_eq_ci(ext.clone(), "css".clone()) { "text/css" }
+            else if http_eq_ci(ext.clone(), "js".clone()) { "application/javascript" }
+            else if http_eq_ci(ext.clone(), "json".clone()) { "application/json" }
+            else if http_eq_ci(ext.clone(), "txt".clone()) || http_eq_ci(ext.clone(), "md".clone()) { "text/plain" }
+            else if http_eq_ci(ext.clone(), "csv".clone()) { "text/csv" }
+            else if http_eq_ci(ext.clone(), "xml".clone()) { "application/xml" }
+            else if http_eq_ci(ext.clone(), "svg".clone()) { "image/svg+xml" }
+            else if http_eq_ci(ext.clone(), "png".clone()) { "image/png" }
+            else if http_eq_ci(ext.clone(), "jpg".clone()) || http_eq_ci(ext.clone(), "jpeg".clone()) { "image/jpeg" }
+            else if http_eq_ci(ext.clone(), "gif".clone()) { "image/gif" }
+            else if http_eq_ci(ext.clone(), "ico".clone()) { "image/x-icon" }
+            else if http_eq_ci(ext.clone(), "pdf".clone()) { "application/pdf" }
+            else if http_eq_ci(ext.clone(), "woff".clone()) { "font/woff" }
+            else if http_eq_ci(ext.clone(), "woff2".clone()) { "font/woff2" }
+            else if http_eq_ci(ext.clone(), "zip".clone()) { "application/zip" }
+            else { "application/octet-stream".clone() }
+        },
+        .None => "application/octet-stream".clone(),
+    }
+}
+
+fn http_find_byte_last(s: str, ch: u8) -> Option<u64> {
+    let found = Option.None
+    for i in 0..s.len() {
+        if s.byte(i) == ch { found = Option.Some(i) }
+    }
+    found
+}
+
+fn path_has_traversal(p: str) -> bool {
+    for i in 0..p.len() {
+        if i + 1u64 < p.len() && p.byte(i) == '.' && p.byte(i + 1u64) == '.' { return true }
+    }
+    false
+}
+
+/// Serve a static file under root_dir for the request path (sanitized against traversal).
+pub fn serve_static_file(root_dir: str, req_path: str) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if path_has_traversal(req_path.clone()) { return Option.None }
+    let rel = if req_path.len() > 0u64 && req_path.byte(0u64) == '/' { http_slice(req_path, 1u64, req_path.len()) } else { req_path.clone() }
+    let file_rel = if rel.len() == 0u64 { "index.html".clone() } else { rel }
+    let full = std.path.join(root_dir, file_rel.clone())
+    let exists = try {
+        std.sys.Fs.exists(full.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return Option.None }
+    let raw = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let body = std.bytes.to_str(raw.view_of()) ?? ""
+    let resp = HttpResponse.new(200u16)
+    let resp = HttpResponse.set_header(resp, "Content-Type".clone(), mime_type(file_rel))
+    Option.Some(http_response_set_body_data(resp, body, raw))
+}
+
+pub fn ServletContainer.handle_with_static(
+    c: ServletContainer,
+    req: HttpRequest,
+    root_dir: str,
+) -> (HttpResponse, ServletContainer) needs { std.sys.Fs } {
+    let (resp, nc) = ServletContainer.handle(c, req.clone())
+    if resp.status == 404u16 && req.method == "GET" {
+        match serve_static_file(root_dir, req.path) {
+            .Some(sr) => return (sr, nc),
+            .None => {},
+        }
+    }
+    (resp, nc)
+}
+
+
+pub struct MultipartPart {
+    pub name: str,
+    pub filename: str,
+    pub content_type: str,
+    pub data: str,
+}
+
+fn http_find_sub_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    if from > hay.len() { return Option.None }
+    match http_find_sub(http_slice(hay.clone(), from, hay.len()), needle) {
+        .Some(p) => Option.Some(from + p),
+        .None => Option.None,
+    }
+}
+
+fn multipart_extract_param(header: str, key: str) -> str {
+    match http_find_sub(header.clone(), "${key}=\"".clone()) {
+        .Some(p) => {
+            let start = p + key.len() + 2u64
+            match http_find_sub_from(header.clone(), "\"".clone(), start) {
+                .Some(e) => http_slice(header, start, e),
+                .None => http_slice(header, start, header.len()),
+            }
+        },
+        .None => "".clone(),
+    }
+}
+
+pub fn parse_multipart(content_type: str, body: str) -> Vec<MultipartPart> fails { lealone.common.DbError } {
+    let out: Vec<MultipartPart> = Vec.new()
+    let idx = match http_find_sub(content_type.clone(), "boundary=".clone()) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let rest = http_slice(content_type.clone(), idx + 9u64, content_type.len())
+    let b_end = match http_find_byte(rest.clone(), ';') {
+        .Some(p) => p,
+        .None => rest.len(),
+    }
+    let boundary = http_trim(http_slice(rest, 0u64, b_end))
+    if boundary.len() == 0u64 { return out }
+    let delim = "--${boundary}"
+    let start0 = match http_find_sub(body.clone(), delim.clone()) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let mut_pos = start0
+    while mut_pos < body.len() {
+        let after = mut_pos + delim.len()
+        if after + 1u64 < body.len() && body.byte(after) == '-' && body.byte(after + 1u64) == '-' {
+            break
+        }
+        let part_start = after
+        let part_end = match http_find_sub_from(body.clone(), delim.clone(), part_start) {
+            .Some(p) => p,
+            .None => break,
+        }
+        let raw0 = http_slice(body.clone(), part_start, part_end)
+        // strip leading CRLF and trailing CRLF
+        let raw_a = if raw0.len() >= 2u64 && raw0.byte(0u64) == '\r' && raw0.byte(1u64) == '\n' { http_slice(raw0.clone(), 2u64, raw0.len()) } else { raw0.clone() }
+        let raw = if raw_a.len() >= 2u64 && raw_a.byte(raw_a.len() - 2u64) == '\r' && raw_a.byte(raw_a.len() - 1u64) == '\n' { http_slice(raw_a.clone(), 0u64, raw_a.len() - 2u64) } else { raw_a.clone() }
+        match http_find_sub(raw.clone(), "\r\n\r\n".clone()) {
+            .Some(hp) => {
+                let hdr_text = http_slice(raw.clone(), 0u64, hp)
+                let data = http_slice(raw.clone(), hp + 4u64, raw.len())
+                let lines = http_split_lines(hdr_text)
+                let name = ""
+                let filename = ""
+                let ctype = ""
+                let mut_name = name
+                let mut_filename = filename
+                let mut_ctype = ctype
+                for i in 0..lines.len() {
+                    let ln = lines[i].clone()
+                    match http_find_byte(ln.clone(), ':') {
+                        .Some(c) => {
+                            let hn = http_slice(ln.clone(), 0u64, c)
+                            let hv = http_trim(http_slice(ln, c + 1u64, ln.len()))
+                            if http_eq_ci(hn.clone(), "Content-Disposition".clone()) {
+                                mut_name = multipart_extract_param(hv.clone(), "name".clone())
+                                mut_filename = multipart_extract_param(hv, "filename".clone())
+                            } else if http_eq_ci(hn, "Content-Type".clone()) {
+                                mut_ctype = hv
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                out.push(MultipartPart { name: mut_name, filename: mut_filename, content_type: mut_ctype, data })
+            },
+            .None => {},
+        }
+        mut_pos = part_end
+    }
+    out
+}
+
+pub fn HttpRequest.form_parts(r: HttpRequest) -> Option<Vec<MultipartPart>> fails { lealone.common.DbError } {
+    match HttpRequest.header(r.clone(), "Content-Type".clone()) {
+        .Some(ct) => {
+            if ct.len() >= 19u64 && http_eq_ci(http_slice(ct.clone(), 0u64, 19u64), "multipart/form-data".clone()) {
+                Option.Some(parse_multipart(ct, r.body)?)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn HttpRequest.form_params(r: HttpRequest) -> Vec<(str, str)> {
+    match HttpRequest.header(r.clone(), "Content-Type".clone()) {
+        .Some(ct) => {
+            match http_find_sub(ct, "application/x-www-form-urlencoded".clone()) {
+                .Some(_) => parse_pairs(r.body, '&'),
+                .None => Vec.new(),
+            }
+        },
+        .None => Vec.new(),
+    }
+}
+
+pub fn http_etag(body: str) -> str {
+    let h = 5381u64
+    for i in 0..body.len() {
+        h = (h * 33u64 + body.byte(i).to_u64()) % 1000000007u64
+    }
+    let out = "\""
+    let hexchars = "0123456789abcdef"
+    let shift = 28i64
+    while shift >= 0i64 {
+        let nib = (h >> shift.to_u64()) & 15u64
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        one.push_byte(hexchars.byte(nib))
+        std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        shift -= 4i64
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+pub fn serve_static_request(root_dir: str, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } {
+    match serve_static_file(root_dir, req.path) {
+        .Some(r) => {
+            let etag = http_etag(r.body.clone())
+            let r2 = HttpResponse.set_header(r, "ETag".clone(), etag.clone())
+            let r3 = HttpResponse.set_header(r2, "Cache-Control".clone(), "max-age=3600".clone())
+            match HttpRequest.header(req, "If-None-Match".clone()) {
+                .Some(v) => if v == etag {
+                    let n = HttpResponse.set_header(HttpResponse.new(304u16), "ETag".clone(), etag)
+                    Option.Some(HttpResponse.set_header(n, "Cache-Control".clone(), "max-age=3600".clone()))
+                } else {
+                    Option.Some(r3)
+                },
+                .None => Option.Some(r3),
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub struct StaticCacheEntry {
+    pub path: str,
+    pub body: str,
+    pub content_type: str,
+    pub etag: str,
+}
+
+pub struct StaticCache {
+    pub entries: Vec<StaticCacheEntry>,
+}
+
+pub fn StaticCache.new() -> StaticCache {
+    StaticCache { entries: Vec.new() }
+}
+
+pub fn StaticCache.size(c: StaticCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn StaticCache.serve(c: StaticCache, root_dir: str, req: HttpRequest) -> (Option<HttpResponse>, StaticCache) needs { std.sys.Fs } {
+    let entries = c.entries.clone()
+    let hit: Option<StaticCacheEntry> = Option.None
+    for i in 0..entries.len() {
+        if entries[i].path == req.path { hit = Option.Some(entries[i].clone()) }
+    }
+    let body = ""
+    let ctype = ""
+    let etag = ""
+    match hit {
+        .Some(e) => {
+            body = e.body.clone()
+            ctype = e.content_type.clone()
+            etag = e.etag.clone()
+        },
+        .None => match serve_static_file(root_dir, req.path.clone()) {
+            .Some(r) => {
+                body = r.body.clone()
+                etag = http_etag(body.clone())
+                for i in 0..r.headers.len() {
+                    if r.headers[i].0 == "Content-Type" { ctype = r.headers[i].1.clone() }
+                }
+                entries.push(StaticCacheEntry { path: req.path.clone(), body: body.clone(), content_type: ctype.clone(), etag: etag.clone() })
+            },
+            .None => return (Option.None, c.clone()),
+        },
+    }
+    match HttpRequest.header(req, "If-None-Match".clone()) {
+        .Some(v) => if v == etag {
+            let n = HttpResponse.set_header(HttpResponse.new(304u16), "ETag".clone(), etag)
+            return (Option.Some(HttpResponse.set_header(n, "Cache-Control".clone(), "max-age=3600".clone())), StaticCache { entries })
+        },
+        .None => {},
+    }
+    let resp = HttpResponse.set_header(HttpResponse.new(200u16), "Content-Type".clone(), ctype)
+    let resp = HttpResponse.set_header(resp, "ETag".clone(), etag)
+    let resp = HttpResponse.set_header(resp, "Cache-Control".clone(), "max-age=3600".clone())
+    (Option.Some(HttpResponse.set_body(resp, body)), StaticCache { entries })
+}
+
+
+pub struct MultipartFile {
+    pub name: str,
+    pub filename: str,
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+fn bytes_find_sub(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0u64 { return Option.Some(from) }
+    if from + needle.len > hay.len { return Option.None }
+    for i in from..=(hay.len - needle.len) {
+        let mut_same = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { mut_same = false }
+        }
+        if mut_same { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn bytes_slice_str(b: [u8], a: u64, e: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(e - a)
+    for i in a..e { out.push_byte(b[i]) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn parse_multipart_bytes(content_type: str, body: [u8]) -> Vec<MultipartFile> fails { lealone.common.DbError } {
+    let out: Vec<MultipartFile> = Vec.new()
+    let idx = match http_find_sub(content_type.clone(), "boundary=".clone()) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let rest = http_slice(content_type.clone(), idx + 9u64, content_type.len())
+    let b_end = match http_find_byte(rest.clone(), ';') { .Some(p) => p, .None => rest.len() }
+    let boundary = http_trim(http_slice(rest, 0u64, b_end))
+    if boundary.len() == 0u64 { return out }
+    let delim = std.bytes.of_str("--${boundary}")
+    let start0 = match bytes_find_sub(body, delim.view_of(), 0u64) { .Some(p) => p, .None => return out }
+    let after0 = start0 + delim.len()
+    if after0 + 1u64 < body.len && body[after0] == '-' && body[after0 + 1u64] == '-' { return out }
+    let crlf2 = std.bytes.of_str("\r\n\r\n")
+    let mut_pos = start0
+    while mut_pos < body.len {
+        let after = mut_pos + delim.len()
+        if after + 1u64 < body.len && body[after] == '-' && body[after + 1u64] == '-' { break }
+        let part_start = after
+        let part_end = match bytes_find_sub(body, delim.view_of(), part_start) { .Some(p) => p, .None => break }
+        let mut_s = part_start
+        let mut_e = part_end
+        if mut_e >= mut_s + 2u64 && body[mut_e - 2u64] == '\r' && body[mut_e - 1u64] == '\n' { mut_e -= 2u64 }
+        if mut_s + 2u64 <= mut_e && body[mut_s] == '\r' && body[mut_s + 1u64] == '\n' { mut_s += 2u64 }
+        match bytes_find_sub(body, crlf2.view_of(), mut_s) {
+            .Some(hp) => {
+                if hp < mut_e {
+                    let htxt = bytes_slice_str(body, mut_s, hp)
+                    let lines = http_split_lines(htxt)
+                    let name = ""
+                    let filename = ""
+                    let ctype = ""
+                    let mut_name = name
+                    let mut_filename = filename
+                    let mut_ctype = ctype
+                    for i in 0..lines.len() {
+                        let ln = lines[i].clone()
+                        match http_find_byte(ln.clone(), ':') {
+                            .Some(c) => {
+                                let hn = http_slice(ln.clone(), 0u64, c)
+                                let hv = http_trim(http_slice(ln, c + 1u64, ln.len()))
+                                if http_eq_ci(hn.clone(), "Content-Disposition".clone()) {
+                                    mut_name = multipart_extract_param(hv.clone(), "name".clone())
+                                    mut_filename = multipart_extract_param(hv, "filename".clone())
+                                } else if http_eq_ci(hn, "Content-Type".clone()) {
+                                    mut_ctype = hv
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    let data_start = hp + 4u64
+                    let data_end = if mut_e >= data_start { mut_e } else { data_start }
+                    let data: Vec<u8> = Vec.with_capacity(data_end - data_start)
+                    for i in data_start..data_end { data.push(body[i]) }
+                    out.push(MultipartFile { name: mut_name, filename: mut_filename, content_type: mut_ctype, data })
+                }
+            },
+            .None => {},
+        }
+        mut_pos = part_end
+    }
+    out
+}
+
+pub fn HttpRequest.form_file_bytes(r: HttpRequest, raw_body: [u8]) -> Option<Vec<MultipartFile>> fails { lealone.common.DbError } {
+    match HttpRequest.header(r, "Content-Type".clone()) {
+        .Some(ct) => {
+            if ct.len() >= 19u64 && http_eq_ci(http_slice(ct.clone(), 0u64, 19u64), "multipart/form-data".clone()) {
+                Option.Some(parse_multipart_bytes(ct, raw_body)?)
+            } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn serve_war_file(root_dir: str, req_path: str) -> Option<HttpResponse> needs { std.sys.Fs } {
+    let lower = ""
+    for i in 0..req_path.len() {
+        let b = req_path.byte(i)
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        one.push_byte(http_lower_byte(b))
+        std.text.push(mut lower, std.bytes.to_str(one.view_of()) ?? "")
+    }
+    if http_find_sub(lower.clone(), "/web-inf".clone()) is .Some(_) || http_find_sub(lower, "/meta-inf".clone()) is .Some(_) {
+        return Option.Some(HttpResponse.set_body(HttpResponse.new(403u16), "Forbidden".clone()))
+    }
+    if req_path == "/" || req_path == "" {
+        match load_war_descriptor(root_dir.clone()) {
+            .Some(d) => {
+                for i in 0..d.welcome_files.len() {
+                    let wf = d.welcome_files[i].clone()
+                    if serve_static_file(root_dir.clone(), "/${wf}".clone()) is .Some(r) { return Option.Some(r) }
+                }
+            },
+            .None => {},
+        }
+    }
+    serve_static_file(root_dir, req_path)
+}
+
+pub fn ServletContainer.handle_war(
+    c: ServletContainer,
+    req: HttpRequest,
+    root_dir: str,
+) -> (HttpResponse, ServletContainer) needs { std.sys.Fs } {
+    let (resp, nc) = ServletContainer.handle(c, req.clone())
+    if resp.status == 404u16 && req.method == "GET" {
+        match serve_war_file(root_dir, req.path) {
+            .Some(sr) => return (sr, nc),
+            .None => {},
+        }
+    }
+    (resp, nc)
+}
+
+
+fn http_u64_hex(v: u64) -> str {
+    if v == 0u64 { return "0".clone() }
+    let hexchars = "0123456789abcdef"
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    let x = v
+    let started = false
+    let shift = 60i64
+    while shift >= 0i64 {
+        let nib = (x >> shift.to_u64()) & 15u64
+        if nib != 0u64 || started {
+            buf.push_byte(hexchars.byte(nib))
+            started = true
+        }
+        shift -= 4i64
+    }
+    std.bytes.to_str(buf.view_of()) ?? "0"
+}
+
+/// Encode an HTTP/1.1 chunked transfer-coding body.
+pub fn chunked_encode(chunks: Vec<str>) -> str {
+    let out = ""
+    for i in 0..chunks.len() {
+        let c = chunks[i].clone()
+        if c.len() == 0u64 { continue }
+        std.text.push(mut out, http_u64_hex(c.len()))
+        std.text.push(mut out, "\r\n")
+        std.text.push(mut out, c)
+        std.text.push(mut out, "\r\n")
+    }
+    std.text.push(mut out, "0\r\n\r\n")
+    out
+}
+
+pub fn HttpResponse.streaming(r: HttpResponse, chunks: Vec<str>) -> HttpResponse {
+    let r2 = HttpResponse.set_header(r, "Transfer-Encoding".clone(), "chunked".clone())
+    HttpResponse.set_body(r2, chunked_encode(chunks))
+}
+
+fn parse_range_num(s: str) -> Option<u64> {
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(s.clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    match parsed {
+        .Some(v) => if v < 0i64 { Option.None } else { Option.Some(v.to_u64()) },
+        .None => Option.None,
+    }
+}
+
+fn parse_range_bytes(header: str, total: u64) -> (bool, u64, u64) {
+    let h = http_trim(header.clone())
+    if !(h.len() > 6u64 && http_eq_ci(http_slice(h.clone(), 0u64, 6u64), "bytes=".clone())) {
+        return (true, 0u64, total)
+    }
+    let spec = http_slice(h.clone(), 6u64, h.len())
+    let dash = match http_find_byte(spec.clone(), '-') {
+        .Some(p) => p,
+        .None => return (false, 0u64, 0u64),
+    }
+    let s_part = http_trim(http_slice(spec.clone(), 0u64, dash))
+    let e_part = http_trim(http_slice(spec, dash + 1u64, spec.len()))
+    if s_part.len() == 0u64 {
+        // suffix range bytes=-N
+        let n: u64 = match parse_range_num(e_part.clone()) { .Some(v) => v, .None => 0u64 }
+        if n == 0u64 || total == 0u64 { return (false, 0u64, 0u64) }
+        let start = if n >= total { 0u64 } else { total - n }
+        return (true, start, total - 1u64)
+    }
+    let start: u64 = match parse_range_num(s_part) { .Some(v) => v, .None => return (false, 0u64, 0u64) }
+    if e_part.len() == 0u64 {
+        if start >= total { return (false, 0u64, 0u64) }
+        return (true, start, total - 1u64)
+    }
+    let end_req: u64 = match parse_range_num(e_part) { .Some(v) => v, .None => return (false, 0u64, 0u64) }
+    if start >= total || start > end_req { return (false, 0u64, 0u64) }
+    let end = if end_req >= total { total - 1u64 } else { end_req }
+    (true, start, end)
+}
+
+/// Serve static file with single-range HTTP Range support (206/416) and Accept-Ranges.
+pub fn serve_static_range(root_dir: str, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } {
+    let base = serve_static_file(root_dir, req.path.clone())?
+    let bytes: Vec<u8> = if base.body_bytes.len() > 0u64 {
+        base.body_bytes.clone()
+    } else {
+        let rb: Vec<u8> = Vec.with_capacity(base.body.len())
+        for i in 0..base.body.len() { rb.push(base.body.byte(i)) }
+        rb
+    }
+    let total = bytes.len()
+    let base2 = HttpResponse.set_header(base, "Accept-Ranges".clone(), "bytes".clone())
+    let orig_ct = ""
+    for i in 0..base2.headers.len() {
+        if base2.headers[i].0 == "Content-Type" { orig_ct = base2.headers[i].1.clone() }
+    }
+    match HttpRequest.header(req.clone(), "Range".clone()) {
+        .Some(range_hdr) => {
+            if match http_find_byte(range_hdr.clone(), ',') { .Some(_) => true, .None => false } {
+                let boundary = "RANGEBOUND"
+                let buf = std.bytes.Bytes.new()
+                let any_valid = false
+                let start = 0u64
+                for ri in 0..=range_hdr.len() {
+                    if ri == range_hdr.len() || range_hdr.byte(ri) == ',' {
+                        let spec = http_trim(http_slice(range_hdr.clone(), start, ri))
+                        start = ri + 1u64
+                        if spec.len() > 0u64 {
+                            let full_spec = if http_find_sub(spec.clone(), "bytes=".clone()) is .Some(_) { spec.clone() } else { "bytes=${spec}" }
+                            let parsed = parse_range_bytes(full_spec, total)
+                            if parsed.0 {
+                                any_valid = true
+                                let s0 = parsed.1
+                                let e0 = parsed.2
+                                let hdr = "--${boundary}\r\nContent-Type: ${orig_ct}\r\nContent-Range: bytes ${s0}-${e0}/${total}\r\n\r\n"
+                                let hb = std.bytes.of_str(hdr)
+                                for k in 0..hb.len() { buf.push_byte(hb.view_of()[k]) }
+                                for k in s0..=(e0) { buf.push_byte(bytes[k]) }
+                                buf.push_byte('\r')
+                                buf.push_byte('\n')
+                            }
+                        }
+                    }
+                }
+                if !any_valid {
+                    let r416 = HttpResponse.new(416u16)
+                    let r416 = HttpResponse.set_header(r416, "Content-Range".clone(), "bytes */${total}".clone())
+                    return Option.Some(HttpResponse.set_body(r416, "Range Not Satisfiable".clone()))
+                }
+                let tail = "--${boundary}--\r\n"
+                let tb = std.bytes.of_str(tail)
+                for k in 0..tb.len() { buf.push_byte(tb.view_of()[k]) }
+                let raw = std.bytes.Bytes.into_vec(move buf)
+                let text = std.bytes.to_str(raw.view_of()) ?? ""
+                let r206 = HttpResponse.new(206u16)
+                let r206 = HttpResponse.set_header(r206, "Content-Type".clone(), "multipart/byteranges; boundary=${boundary}".clone())
+                return Option.Some(http_response_set_body_data(r206, text, raw))
+            }
+            let parsed = parse_range_bytes(range_hdr, total)
+            if !parsed.0 {
+                let r416 = HttpResponse.new(416u16)
+                let r416 = HttpResponse.set_header(r416, "Content-Range".clone(), "bytes */${total}".clone())
+                return Option.Some(HttpResponse.set_body(r416, "Range Not Satisfiable".clone()))
+            }
+            let start = parsed.1
+            let end = parsed.2
+            let slice: Vec<u8> = Vec.with_capacity(end - start + 1u64)
+            for i in start..=(end) { slice.push(bytes[i]) }
+            let text = std.bytes.to_str(slice.view_of()) ?? ""
+            let r206 = HttpResponse.new(206u16)
+            let r206 = HttpResponse.set_header(r206, "Content-Type".clone(), "application/octet-stream".clone())
+            // preserve original Content-Type from base2
+            let ct = ""
+            for i in 0..base2.headers.len() {
+                if base2.headers[i].0 == "Content-Type" { ct = base2.headers[i].1.clone() }
+            }
+            let r206 = HttpResponse.set_header(r206, "Content-Type".clone(), ct)
+            let r206 = HttpResponse.set_header(r206, "Content-Range".clone(), "bytes ${start}-${end}/${total}".clone())
+            let r206 = HttpResponse.set_header(r206, "Accept-Ranges".clone(), "bytes".clone())
+            Option.Some(http_response_set_body_data(r206, text, slice))
+        },
+        .None => Option.Some(base2),
+    }
+}
+
+
+@derive(std.Eq, std.Show)
+pub struct WarDescriptor {
+    pub display_name: str,
+    pub welcome_file: str,
+    pub welcome_files: Vec<str>,
+    pub context_params: Vec<(str, str)>,
+    pub session_timeout: u64,
+    pub servlets: Vec<(str, str)>,
+    pub servlet_mappings: Vec<(str, str)>,
+    pub error_pages: Vec<(u16, str)>,
+    pub servlet_params: Vec<(str, str, str)>,
+    pub load_on_startup: Vec<(str, i64)>,
+    pub filters: Vec<(str, str)>,
+    pub filter_params: Vec<(str, str, str)>,
+    pub filter_mappings: Vec<(str, str)>,
+    pub listeners: Vec<str>,
+}
+
+fn war_extract_tag(xml: str, tag: str) -> str {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    match http_find_sub(xml.clone(), open.clone()) {
+        .Some(p) => {
+            let start = p + open.len()
+            match http_find_sub_from(xml.clone(), close.clone(), start) {
+                .Some(e) => http_trim(http_slice(xml, start, e)),
+                .None => "".clone(),
+            }
+        },
+        .None => "".clone(),
+    }
+}
+
+fn war_extract_all(xml: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let pos = 0u64
+    while pos < xml.len() {
+        match http_find_sub_from(xml.clone(), open.clone(), pos) {
+            .Some(p) => {
+                let start = p + open.len()
+                match http_find_sub_from(xml.clone(), close.clone(), start) {
+                    .Some(e) => {
+                        out.push(http_trim(http_slice(xml.clone(), start, e)))
+                        pos = e + close.len()
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+fn war_extract_blocks(xml: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let pos = 0u64
+    while pos < xml.len() {
+        match http_find_sub_from(xml.clone(), open.clone(), pos) {
+            .Some(p) => {
+                let start = p + open.len()
+                match http_find_sub_from(xml.clone(), close.clone(), start) {
+                    .Some(e) => {
+                        out.push(http_trim(http_slice(xml.clone(), start, e)))
+                        pos = e + close.len()
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+fn war_parse_u16(s: str) -> u16 {
+    let t = http_trim(s)
+    let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    match parsed {
+        .Some(v) => if v >= 0i64 && v <= 65535i64 { v.to_u16() } else { 0u16 },
+        .None => 0u16,
+    }
+}
+
+pub fn parse_war_descriptor(xml: str) -> WarDescriptor {
+    let dname = war_extract_tag(xml.clone(), "display-name".clone())
+    let wfiles = war_extract_all(xml.clone(), "welcome-file".clone())
+    if wfiles.len() == 0u64 { wfiles.push("index.html".clone()) }
+    let cps: Vec<(str, str)> = Vec.new()
+    for blk in war_extract_blocks(xml.clone(), "context-param".clone()) {
+        let pn = war_extract_tag(blk.clone(), "param-name".clone())
+        let pv = war_extract_tag(blk, "param-value".clone())
+        if pn.len() > 0u64 { cps.push((pn, pv)) }
+    }
+    let timeout = 0u64
+    for blk in war_extract_blocks(xml.clone(), "session-config".clone()) {
+        let t = war_extract_tag(blk, "session-timeout".clone())
+        let parsed_timeout: Option<i64> = try { Option.Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+        match parsed_timeout {
+            .Some(v) => if v > 0i64 { timeout = v.to_u64() },
+            .None => {},
+        }
+    }
+    let servlets: Vec<(str, str)> = Vec.new()
+    let servlet_params: Vec<(str, str, str)> = Vec.new()
+    let load_on_startup: Vec<(str, i64)> = Vec.new()
+    for blk in war_extract_blocks(xml.clone(), "servlet".clone()) {
+        let sn = war_extract_tag(blk.clone(), "servlet-name".clone())
+        let sc = war_extract_tag(blk.clone(), "servlet-class".clone())
+        if sn.len() > 0u64 {
+            servlets.push((sn.clone(), sc))
+            for ip in war_extract_blocks(blk.clone(), "init-param".clone()) {
+                let pn = war_extract_tag(ip.clone(), "param-name".clone())
+                let pv = war_extract_tag(ip, "param-value".clone())
+                if pn.len() > 0u64 { servlet_params.push((sn.clone(), pn, pv)) }
+            }
+            let los = war_extract_tag(blk, "load-on-startup".clone())
+            if los.len() > 0u64 {
+                let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(http_trim(los))?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+                match parsed {
+                    .Some(v) => load_on_startup.push((sn.clone(), v)),
+                    .None => {},
+                }
+            }
+        }
+    }
+    let filters: Vec<(str, str)> = Vec.new()
+    let filter_params: Vec<(str, str, str)> = Vec.new()
+    for blk in war_extract_blocks(xml.clone(), "filter".clone()) {
+        let fnm = war_extract_tag(blk.clone(), "filter-name".clone())
+        let fc = war_extract_tag(blk.clone(), "filter-class".clone())
+        if fnm.len() > 0u64 {
+            filters.push((fnm.clone(), fc))
+            for ip in war_extract_blocks(blk.clone(), "init-param".clone()) {
+                let pn = war_extract_tag(ip.clone(), "param-name".clone())
+                let pv = war_extract_tag(ip, "param-value".clone())
+                if pn.len() > 0u64 { filter_params.push((fnm.clone(), pn, pv)) }
+            }
+        }
+    }
+    let filter_mappings: Vec<(str, str)> = Vec.new()
+    for blk in war_extract_blocks(xml.clone(), "filter-mapping".clone()) {
+        let fm = war_extract_tag(blk.clone(), "filter-name".clone())
+        let up = war_extract_tag(blk, "url-pattern".clone())
+        if fm.len() > 0u64 && up.len() > 0u64 { filter_mappings.push((fm, up)) }
+    }
+    let listeners: Vec<str> = Vec.new()
+    for blk in war_extract_blocks(xml.clone(), "listener".clone()) {
+        let lc = war_extract_tag(blk, "listener-class".clone())
+        if lc.len() > 0u64 { listeners.push(lc) }
+    }
+    let mappings: Vec<(str, str)> = Vec.new()
+    for blk in war_extract_blocks(xml.clone(), "servlet-mapping".clone()) {
+        let sn = war_extract_tag(blk.clone(), "servlet-name".clone())
+        let up = war_extract_tag(blk, "url-pattern".clone())
+        if sn.len() > 0u64 && up.len() > 0u64 { mappings.push((sn, up)) }
+    }
+    let errors: Vec<(u16, str)> = Vec.new()
+    for blk in war_extract_blocks(xml, "error-page".clone()) {
+        let ec = war_parse_u16(war_extract_tag(blk.clone(), "error-code".clone()))
+        let loc = war_extract_tag(blk, "location".clone())
+        if ec > 0u16 && loc.len() > 0u64 { errors.push((ec, loc)) }
+    }
+    WarDescriptor {
+        display_name: dname,
+        welcome_file: wfiles[0].clone(),
+        welcome_files: wfiles,
+        context_params: cps,
+        session_timeout: timeout,
+        servlets,
+        servlet_mappings: mappings,
+        error_pages: errors,
+        servlet_params,
+        load_on_startup,
+        filters,
+        filter_params,
+        filter_mappings,
+        listeners,
+    }
+}
+
+pub fn WarDescriptor.context_param(d: WarDescriptor, name: str) -> Option<str> {
+    for i in 0..d.context_params.len() {
+        if d.context_params[i].0 == name { return Option.Some(d.context_params[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn WarDescriptor.error_page(d: WarDescriptor, code: u16) -> Option<str> {
+    for i in 0..d.error_pages.len() {
+        if d.error_pages[i].0 == code { return Option.Some(d.error_pages[i].1.clone()) }
+    }
+    Option.None
+}
+
+fn war_pattern_matches(pattern: str, path: str) -> bool {
+    if pattern == path { return true }
+    if pattern == "/" { return true }
+    if pattern.len() >= 2u64 && http_slice(pattern.clone(), pattern.len() - 2u64, pattern.len()) == "/*" {
+        let prefix = http_slice(pattern.clone(), 0u64, pattern.len() - 2u64)
+        if prefix.len() == 0u64 { return true }
+        if path == prefix { return true }
+        if path.len() > prefix.len() && http_slice(path.clone(), 0u64, prefix.len()) == prefix {
+            return path.byte(prefix.len()) == '/'
+        }
+        return false
+    }
+    if pattern.len() >= 2u64 && pattern.byte(0u64) == '*' && pattern.byte(1u64) == '.' {
+        let suffix = http_slice(pattern.clone(), 1u64, pattern.len())
+        if path.len() >= suffix.len() && http_slice(path.clone(), path.len() - suffix.len(), path.len()) == suffix {
+            return true
+        }
+        return false
+    }
+    false
+}
+
+pub fn WarDescriptor.servlet_class_for_path(d: WarDescriptor, path: str) -> Option<str> {
+    for i in 0..d.servlet_mappings.len() {
+        let name = d.servlet_mappings[i].0.clone()
+        let pat = d.servlet_mappings[i].1.clone()
+        if war_pattern_matches(pat, path) {
+            for j in 0..d.servlets.len() {
+                if d.servlets[j].0 == name { return Option.Some(d.servlets[j].1.clone()) }
+            }
+            return Option.Some(name)
+        }
+    }
+    Option.None
+}
+
+pub fn WarDescriptor.servlet_name_for_path(d: WarDescriptor, path: str) -> Option<str> {
+    for i in 0..d.servlet_mappings.len() {
+        let name = d.servlet_mappings[i].0.clone()
+        let pat = d.servlet_mappings[i].1.clone()
+        if war_pattern_matches(pat, path) { return Option.Some(name) }
+    }
+    Option.None
+}
+
+pub fn WarDescriptor.servlet_init_param(d: WarDescriptor, sname: str, pname: str) -> Option<str> {
+    for i in 0..d.servlet_params.len() {
+        if d.servlet_params[i].0 == sname && d.servlet_params[i].1 == pname {
+            return Option.Some(d.servlet_params[i].2.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn WarDescriptor.filter_class(d: WarDescriptor, name: str) -> Option<str> {
+    for i in 0..d.filters.len() {
+        if d.filters[i].0 == name { return Option.Some(d.filters[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn WarDescriptor.filter_init_param(d: WarDescriptor, fname: str, pname: str) -> Option<str> {
+    for i in 0..d.filter_params.len() {
+        if d.filter_params[i].0 == fname && d.filter_params[i].1 == pname {
+            return Option.Some(d.filter_params[i].2.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn WarDescriptor.filters_for_path(d: WarDescriptor, path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..d.filter_mappings.len() {
+        if war_pattern_matches(d.filter_mappings[i].1.clone(), path) {
+            let nm = d.filter_mappings[i].0.clone()
+            let dup = false
+            for j in 0..out.len() { if out[j] == nm { dup = true } }
+            if !dup { out.push(nm) }
+        }
+    }
+    out
+}
+
+pub fn WarDescriptor.load_on_startup_order(d: WarDescriptor) -> Vec<str> {
+    let pairs: Vec<(str, i64)> = Vec.new()
+    for i in 0..d.load_on_startup.len() {
+        if d.load_on_startup[i].1 >= 0i64 {
+            pairs.push((d.load_on_startup[i].0.clone(), d.load_on_startup[i].1))
+        }
+    }
+    for i in 1..pairs.len() {
+        let key = pairs[i].clone()
+        let j = i
+        while j > 0u64 && pairs[j - 1u64].1 > key.1 {
+            pairs[j] = pairs[j - 1u64].clone()
+            j -= 1u64
+        }
+        pairs[j] = key
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..pairs.len() { out.push(pairs[i].0.clone()) }
+    out
+}
+
+fn http_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(http_lower_byte(s.byte(i))) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn war_filter_param_or(d: WarDescriptor, fname: str, key: str, def: str) -> str {
+    match WarDescriptor.filter_init_param(d, fname, key) {
+        .Some(v) => v,
+        .None => def.clone(),
+    }
+}
+
+fn war_parse_status_or(d: WarDescriptor, fname: str, key: str, def: u16) -> u16 {
+    match WarDescriptor.filter_init_param(d, fname, key) {
+        .Some(v) => {
+            let c = war_parse_u16(v)
+            if c > 0u16 { c } else { def }
+        },
+        .None => def,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct WarDeployment {
+    pub root_dir: str,
+    pub context_path: str,
+    pub descriptor: WarDescriptor,
+    pub initialized: bool,
+    pub started_servlets: Vec<str>,
+    pub initialized_filters: Vec<str>,
+    pub initialized_listeners: Vec<str>,
+    pub lifecycle_log: Vec<str>,
+    pub context_attrs: Vec<(str, str)>,
+    pub version: u64,
+}
+
+pub fn WarDeployment.load(root_dir: str, context_path: str) -> WarDeployment needs { std.sys.Fs } {
+    let desc = match load_war_descriptor(root_dir.clone()) {
+        .Some(d) => d,
+        .None => parse_war_descriptor("".clone()),
+    }
+    WarDeployment {
+        root_dir: root_dir.clone(),
+        context_path: context_path.clone(),
+        descriptor: desc,
+        initialized: false,
+        started_servlets: Vec.new(),
+        initialized_filters: Vec.new(),
+        initialized_listeners: Vec.new(),
+        lifecycle_log: Vec.new(),
+        context_attrs: Vec.new(),
+        version: 1u64,
+    }
+}
+
+pub fn WarDeployment.initialize(d: WarDeployment) -> WarDeployment {
+    if d.initialized { return d.clone() }
+    let listeners = d.descriptor.listeners.clone()
+    let fnames: Vec<str> = Vec.new()
+    for i in 0..d.descriptor.filters.len() { fnames.push(d.descriptor.filters[i].0.clone()) }
+    let started = WarDescriptor.load_on_startup_order(d.descriptor.clone())
+    let log = d.lifecycle_log.clone()
+    for i in 0..listeners.len() { log.push("listener-init:${listeners[i]}".clone()) }
+    for i in 0..fnames.len() { log.push("filter-init:${fnames[i]}".clone()) }
+    for i in 0..started.len() { log.push("servlet-init:${started[i]}".clone()) }
+    WarDeployment {
+        root_dir: d.root_dir.clone(), context_path: d.context_path.clone(), descriptor: d.descriptor.clone(),
+        initialized: true, started_servlets: started, initialized_filters: fnames, initialized_listeners: listeners,
+        lifecycle_log: log, context_attrs: d.descriptor.context_params.clone(), version: d.version,
+    }
+}
+
+pub fn WarDeployment.dispose(d: WarDeployment) -> WarDeployment {
+    let log = d.lifecycle_log.clone()
+    let si = d.started_servlets.len()
+    let a = si
+    while a > 0u64 {
+        a -= 1u64
+        log.push("servlet-destroy:${d.started_servlets[a]}".clone())
+    }
+    let fi = d.initialized_filters.len()
+    let b = fi
+    while b > 0u64 {
+        b -= 1u64
+        log.push("filter-destroy:${d.initialized_filters[b]}".clone())
+    }
+    let li = d.initialized_listeners.len()
+    let c = li
+    while c > 0u64 {
+        c -= 1u64
+        log.push("listener-destroy:${d.initialized_listeners[c]}".clone())
+    }
+    WarDeployment {
+        root_dir: d.root_dir.clone(), context_path: d.context_path.clone(), descriptor: d.descriptor.clone(),
+        initialized: false, started_servlets: Vec.new(), initialized_filters: Vec.new(), initialized_listeners: Vec.new(),
+        lifecycle_log: log, context_attrs: Vec.new(), version: d.version,
+    }
+}
+
+pub fn WarDeployment.reload(d: WarDeployment) -> WarDeployment needs { std.sys.Fs } {
+    let nd = WarDeployment.load(d.root_dir.clone(), d.context_path.clone())
+    WarDeployment {
+        root_dir: nd.root_dir.clone(), context_path: nd.context_path.clone(), descriptor: nd.descriptor.clone(),
+        initialized: false, started_servlets: Vec.new(), initialized_filters: Vec.new(), initialized_listeners: Vec.new(),
+        lifecycle_log: Vec.new(), context_attrs: Vec.new(), version: d.version,
+    }
+}
+
+pub fn WarDeployment.context_attr(d: WarDeployment, name: str) -> Option<str> {
+    for i in 0..d.context_attrs.len() {
+        if d.context_attrs[i].0 == name { return Option.Some(d.context_attrs[i].1.clone()) }
+    }
+    Option.None
+}
+
+/// Hot redeploy: dispose old lifecycle, reload descriptor/resources, initialize new version.
+pub fn WarDeployment.hot_redeploy(d: WarDeployment) -> WarDeployment needs { std.sys.Fs } {
+    let disposed = WarDeployment.dispose(d.clone())
+    let fresh = WarDeployment.load(d.root_dir.clone(), d.context_path.clone())
+    let inited = WarDeployment.initialize(fresh)
+    let log = disposed.lifecycle_log.clone()
+    for i in 0..inited.lifecycle_log.len() { log.push(inited.lifecycle_log[i].clone()) }
+    WarDeployment {
+        root_dir: inited.root_dir.clone(), context_path: inited.context_path.clone(), descriptor: inited.descriptor.clone(),
+        initialized: inited.initialized, started_servlets: inited.started_servlets.clone(),
+        initialized_filters: inited.initialized_filters.clone(), initialized_listeners: inited.initialized_listeners.clone(),
+        lifecycle_log: log, context_attrs: inited.context_attrs.clone(), version: d.version + 1u64,
+    }
+}
+
+pub fn WarDeployment.handle_with_state(
+    d: WarDeployment,
+    c: ServletContainer,
+    req: HttpRequest,
+) -> (HttpResponse, ServletContainer, WarDeployment) needs { std.sys.Fs } {
+    let mut_path = req.path.clone()
+    if d.context_path.len() > 0u64 {
+        if req.path == d.context_path {
+            let loc = "${d.context_path}/"
+            return (HttpResponse.redirect(loc), c.clone(), d.clone())
+        }
+        let prefix = "${d.context_path}/"
+        if req.path.len() < prefix.len() || !http_eq_ci(http_slice(req.path.clone(), 0u64, prefix.len()), prefix.clone()) {
+            return (HttpResponse.set_body(HttpResponse.new(404u16), "Not Found".clone()), c.clone(), d.clone())
+        }
+        mut_path = http_slice(req.path.clone(), d.context_path.len(), req.path.len())
+    }
+    let req0 = HttpRequest { method: req.method.clone(), path: mut_path.clone(), version: req.version.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
+    let fnames = WarDescriptor.filters_for_path(d.descriptor.clone(), mut_path.clone())
+    let added: Vec<(str, str)> = Vec.new()
+    let cors_origin = ""
+    let short: Option<HttpResponse> = Option.None
+    let cur_req = req0
+    for i in 0..fnames.len() {
+        let fnm = fnames[i].clone()
+        let cls = match WarDescriptor.filter_class(d.descriptor.clone(), fnm.clone()) { .Some(c) => http_lower_str(c), .None => "".clone() }
+        if http_find_sub(cls.clone(), "rewrite".clone()) is .Some(_) {
+            let from = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "from".clone(), "".clone())
+            let to = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "to".clone(), "".clone())
+            if from.len() > 0u64 && cur_req.path.len() >= from.len() && http_slice(cur_req.path.clone(), 0u64, from.len()) == from {
+                let rest = http_slice(cur_req.path.clone(), from.len(), cur_req.path.len())
+                let np = "${to}${rest}"
+                cur_req = HttpRequest { method: cur_req.method.clone(), path: np, version: cur_req.version.clone(), query: cur_req.query.clone(), headers: cur_req.headers.clone(), body: cur_req.body.clone() }
+            }
+        } else if http_find_sub(cls.clone(), "auth".clone()) is .Some(_) || http_find_sub(cls.clone(), "require".clone()) is .Some(_) {
+            let hn = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "header".clone(), "Authorization".clone())
+            let hv = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "value".clone(), "".clone())
+            let ok = match HttpRequest.header(cur_req.clone(), hn) {
+                .Some(v) => v == hv,
+                .None => false,
+            }
+            if !ok {
+                let st = war_parse_status_or(d.descriptor.clone(), fnm.clone(), "status".clone(), 403u16)
+                short = Option.Some(HttpResponse.set_body(HttpResponse.new(st), http_status_text(st).clone()))
+                break
+            }
+        } else if http_find_sub(cls.clone(), "cors".clone()) is .Some(_) {
+            cors_origin = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "allow-origin".clone(), "*".clone())
+        } else if http_find_sub(cls.clone(), "header".clone()) is .Some(_) {
+            let hn = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "name".clone(), "".clone())
+            let hv = war_filter_param_or(d.descriptor.clone(), fnm.clone(), "value".clone(), "".clone())
+            if hn.len() > 0u64 { added.push((hn, hv)) }
+        }
+    }
+    match short {
+        .Some(r) => return (r, c.clone(), d.clone()),
+        .None => {},
+    }
+    let started_now = d.started_servlets.clone()
+    let log = d.lifecycle_log.clone()
+    match WarDescriptor.servlet_name_for_path(d.descriptor.clone(), cur_req.path.clone()) {
+        .Some(sname) => {
+            let exists = false
+            for i in 0..started_now.len() { if started_now[i] == sname { exists = true } }
+            if !exists {
+                started_now.push(sname.clone())
+                log.push("servlet-init:${sname}".clone())
+            }
+        },
+        .None => {},
+    }
+    let nd = WarDeployment {
+        root_dir: d.root_dir.clone(), context_path: d.context_path.clone(), descriptor: d.descriptor.clone(),
+        initialized: d.initialized, started_servlets: started_now, initialized_filters: d.initialized_filters.clone(),
+        initialized_listeners: d.initialized_listeners.clone(), lifecycle_log: log,
+        context_attrs: d.context_attrs.clone(), version: d.version,
+    }
+    let (resp0, nc) = war_apply_descriptor(c, cur_req, d.root_dir.clone(), Option.Some(d.descriptor.clone()))
+    let mut_resp = resp0
+    for i in 0..added.len() { mut_resp = HttpResponse.set_header(mut_resp, added[i].0.clone(), added[i].1.clone()) }
+    if cors_origin.len() > 0u64 {
+        mut_resp = HttpResponse.set_header(mut_resp, "Access-Control-Allow-Origin".clone(), cors_origin)
+    }
+    (mut_resp, nc, nd)
+}
+
+pub fn WarDeployment.handle(
+    d: WarDeployment,
+    c: ServletContainer,
+    req: HttpRequest,
+) -> (HttpResponse, ServletContainer) needs { std.sys.Fs } {
+    let triple = WarDeployment.handle_with_state(d, c, req)
+    let resp = triple.0
+    let nc = triple.1
+    let _nd = triple.2
+    (resp, nc)
+}
+
+pub fn load_war_descriptor(root_dir: str) -> Option<WarDescriptor> needs { std.sys.Fs } {
+    let desc_path = std.path.join(root_dir.clone(), "WEB-INF".clone())
+    let desc_path = std.path.join(desc_path, "web.xml".clone())
+    let raw = try {
+        std.sys.Fs.read(desc_path)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let text = std.bytes.to_str(raw.view_of()) ?? ""
+    Option.Some(parse_war_descriptor(text))
+}
+
+fn war_apply_descriptor(
+    c: ServletContainer,
+    req: HttpRequest,
+    root_dir: str,
+    desc: Option<WarDescriptor>,
+) -> (HttpResponse, ServletContainer) needs { std.sys.Fs } {
+    let mapped = match desc.clone() {
+        .Some(d) => d.servlet_class_for_path(req.path.clone()) is .Some(_),
+        .None => false,
+    }
+    let pair = if mapped {
+        ServletContainer.handle(c, req.clone())
+    } else {
+        ServletContainer.handle_war(c, req.clone(), root_dir.clone())
+    }
+    let resp0 = pair.0
+    let nc = pair.1
+    let resp = match desc {
+        .Some(d) => match d.error_page(resp0.status) {
+            .Some(loc) => match serve_static_file(root_dir.clone(), loc) {
+                .Some(er) => HttpResponse { status: resp0.status, headers: er.headers.clone(), body: er.body.clone(), body_bytes: er.body_bytes.clone() },
+                .None => resp0,
+            },
+            .None => resp0,
+        },
+        .None => resp0,
+    }
+    (resp, nc)
+}
+
+pub fn ServletContainer.handle_war_context(
+    c: ServletContainer,
+    req: HttpRequest,
+    root_dir: str,
+    context_path: str,
+) -> (HttpResponse, ServletContainer) needs { std.sys.Fs } {
+    if context_path.len() == 0u64 {
+        let desc = load_war_descriptor(root_dir.clone())
+        return war_apply_descriptor(c, req, root_dir, desc)
+    }
+    if req.path == context_path {
+        let loc = "${context_path}/"
+        return (HttpResponse.redirect(loc), c.clone())
+    }
+    let prefix = "${context_path}/"
+    if req.path.len() < prefix.len() || !http_eq_ci(http_slice(req.path.clone(), 0u64, prefix.len()), prefix.clone()) {
+        return (HttpResponse.set_body(HttpResponse.new(404u16), "Not Found".clone()), c.clone())
+    }
+    let new_path = http_slice(req.path.clone(), context_path.len(), req.path.len())
+    let req2 = HttpRequest { method: req.method.clone(), path: new_path, version: req.version.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
+    let desc = load_war_descriptor(root_dir.clone())
+    war_apply_descriptor(c, req2, root_dir, desc)
+}
+
+
+pub fn gzip_compress(body: str) -> Vec<u8> {
+    let rb = std.bytes.of_str(body)
+    std.compress.gzip.compress(rb.view_of())
+}
+
+pub fn gzip_decompress(bytes: [u8], max_out: u64) -> Vec<u8> fails { lealone.common.DbError } {
+    try {
+        std.compress.gzip.decompress(bytes, max_out)?
+    } catch {
+        err => {
+            let _ = err
+            fail lealone.common.general("gzip decompress failed")
+        },
+    }
+}
+
+/// Compress response body with gzip when client accepts it.
+pub fn compress_response(r: HttpResponse, accept_encoding: str) -> HttpResponse {
+    let accepts = ""
+    for i in 0..accept_encoding.len() {
+        let b = http_lower_byte(accept_encoding.byte(i))
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        one.push_byte(b)
+        std.text.push(mut accepts, std.bytes.to_str(one.view_of()) ?? "")
+    }
+    if http_find_sub(accepts, "gzip".clone()) is .None { return r.clone() }
+    let raw: Vec<u8> = if r.body_bytes.len() > 0u64 {
+        r.body_bytes.clone()
+    } else {
+        let rb: Vec<u8> = Vec.with_capacity(r.body.len())
+        for i in 0..r.body.len() { rb.push(r.body.byte(i)) }
+        rb
+    }
+    if raw.len() == 0u64 { return r.clone() }
+    let rb = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() { rb.push_byte(raw[i]) }
+    let packed = std.compress.gzip.compress(rb.view_of())
+    let r2 = HttpResponse.set_body_bytes(r.clone(), packed)
+    HttpResponse.set_header(r2, "Content-Encoding".clone(), "gzip".clone())
+}
+
+
+/// Serve `.gz` precompressed static resources when the client accepts gzip.
+pub fn serve_static_precompressed(root_dir: str, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if path_has_traversal(req.path.clone()) { return Option.None }
+    match HttpRequest.header(req.clone(), "Accept-Encoding".clone()) {
+        .Some(ae) => {
+            let lower = ""
+            for i in 0..ae.len() {
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                one.push_byte(http_lower_byte(ae.byte(i)))
+                std.text.push(mut lower, std.bytes.to_str(one.view_of()) ?? "")
+            }
+            if http_find_sub(lower, "gzip".clone()) is .Some(_) {
+                let rel0 = if req.path.len() > 0u64 && req.path.byte(0u64) == '/' { http_slice(req.path.clone(), 1u64, req.path.len()) } else { req.path.clone() }
+                let gz_rel = "${rel0}.gz"
+                let full = std.path.join(root_dir.clone(), gz_rel.clone())
+                let exists = try {
+                    std.sys.Fs.exists(full.clone())?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if exists {
+                    let raw = try {
+                        std.sys.Fs.read(full)?
+                    } catch {
+                        std.sys.IoError { .. } => Vec.new(),
+                    }
+                    if raw.len() > 0u64 {
+                        let resp = HttpResponse.new(200u16)
+                        let resp = HttpResponse.set_header(resp, "Content-Type".clone(), mime_type(req.path))
+                        let resp = HttpResponse.set_header(resp, "Content-Encoding".clone(), "gzip".clone())
+                        let resp = HttpResponse.set_header(resp, "Vary".clone(), "Accept-Encoding".clone())
+                        return Option.Some(HttpResponse.set_body_bytes(resp, raw))
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    serve_static_file(root_dir, req.path)
+}
+
+
+pub struct HttpContainerConfig {
+    pub context_path: str,
+    pub static_dir: str,
+    pub cors_origin: str,
+    pub enable_gzip: bool,
+    pub max_body_bytes: u64,
+}
+
+pub fn HttpContainerConfig.default() -> HttpContainerConfig {
+    HttpContainerConfig {
+        context_path: "".clone(),
+        static_dir: "".clone(),
+        cors_origin: "".clone(),
+        enable_gzip: false,
+        max_body_bytes: 0u64,
+    }
+}
+
+/// Handle a request with a deployment-style container config (context path, static dir,
+/// CORS, gzip compression, request body limit).
+pub fn ServletContainer.handle_configured(
+    c: ServletContainer,
+    req: HttpRequest,
+    cfg: HttpContainerConfig,
+) -> (HttpResponse, ServletContainer) needs { std.sys.Fs } {
+    if cfg.max_body_bytes > 0u64 && req.body.len() > cfg.max_body_bytes {
+        let r = HttpResponse.set_body(HttpResponse.new(413u16), "Payload Too Large".clone())
+        let r = if cfg.cors_origin.len() > 0u64 { HttpResponse.set_header(r, "Access-Control-Allow-Origin".clone(), cfg.cors_origin) } else { r }
+        return (r, c.clone())
+    }
+    let pair = if cfg.static_dir.len() > 0u64 {
+        ServletContainer.handle_war_context(c, req.clone(), cfg.static_dir, cfg.context_path)
+    } else {
+        ServletContainer.handle(c, req.clone())
+    }
+    let resp = pair.0
+    let nc = pair.1
+    let resp = if cfg.cors_origin.len() > 0u64 {
+        HttpResponse.set_header(resp, "Access-Control-Allow-Origin".clone(), cfg.cors_origin)
+    } else { resp }
+    let resp = if cfg.enable_gzip {
+        let ae = match HttpRequest.header(req, "Accept-Encoding".clone()) { .Some(v) => v, .None => "".clone() }
+        compress_response(resp, ae)
+    } else { resp }
+    (resp, nc)
+}
+
+
+pub struct ContextMapping {
+    pub context_path: str,
+    pub container: ServletContainer,
+}
+
+pub struct MultiContextContainer {
+    pub contexts: Vec<ContextMapping>,
+}
+
+pub fn MultiContextContainer.new() -> MultiContextContainer {
+    MultiContextContainer { contexts: Vec.new() }
+}
+
+pub fn MultiContextContainer.add(c: MultiContextContainer, context_path: str, container: ServletContainer) -> MultiContextContainer {
+    let cs = c.contexts.clone()
+    cs.push(ContextMapping { context_path: context_path.clone(), container: container.clone() })
+    MultiContextContainer { contexts: cs }
+}
+
+pub fn MultiContextContainer.handle(c: MultiContextContainer, req: HttpRequest) -> (HttpResponse, MultiContextContainer) {
+    let cs = c.contexts.clone()
+    let best = 0u64
+    let best_len = 0u64
+    let found = false
+    for i in 0..cs.len() {
+        let cp = cs[i].context_path.clone()
+        if req.path.len() >= cp.len() && http_eq_ci(http_slice(req.path.clone(), 0u64, cp.len()), cp.clone()) {
+            let exact_or_slash = req.path.len() == cp.len() || (req.path.len() > cp.len() && req.path.byte(cp.len()) == '/')
+            if exact_or_slash && cp.len() >= best_len {
+                best = i
+                best_len = cp.len()
+                found = true
+            }
+        }
+    }
+    if !found {
+        return (HttpResponse.set_body(HttpResponse.new(404u16), "Not Found".clone()), c.clone())
+    }
+    let m = cs[best].clone()
+    if req.path.len() == m.context_path.len() {
+        let loc = "${m.context_path}/"
+        return (HttpResponse.redirect(loc), c.clone())
+    }
+    let new_path = http_slice(req.path.clone(), m.context_path.len(), req.path.len())
+    let req2 = HttpRequest { method: req.method.clone(), path: new_path, version: req.version.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
+    let (resp, nc) = ServletContainer.handle(m.container.clone(), req2)
+    cs[best] = ContextMapping { context_path: m.context_path.clone(), container: nc }
+    (resp, MultiContextContainer { contexts: cs })
+}

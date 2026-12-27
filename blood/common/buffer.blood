@@ -1,0 +1,76 @@
+/// Growable byte buffer used by redo log and protocol transfer streams.
+namespace lealone.common;
+
+pub struct DataBuffer {
+    priv bytes: std.bytes.Bytes,
+}
+
+pub fn DataBuffer.new() -> DataBuffer {
+    DataBuffer { bytes: std.bytes.Bytes.new() }
+}
+
+pub fn DataBuffer.with_capacity(cap: u64) -> DataBuffer {
+    DataBuffer { bytes: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn DataBuffer.len(b: DataBuffer) -> u64 {
+    b.bytes.len()
+}
+
+pub fn DataBuffer.is_empty(b: DataBuffer) -> bool {
+    b.bytes.is_empty()
+}
+
+pub fn DataBuffer.clear(mut b: DataBuffer) {
+    b.bytes.clear()
+}
+
+pub fn DataBuffer.put_byte(mut b: DataBuffer, v: u8) {
+    b.bytes.push_byte(v)
+}
+
+pub fn DataBuffer.put_u16(mut b: DataBuffer, v: u16) {
+    b.bytes.push_u16_le(v)
+}
+
+pub fn DataBuffer.put_u32(mut b: DataBuffer, v: u32) {
+    b.bytes.push_u32_le(v)
+}
+
+pub fn DataBuffer.put_u64(mut b: DataBuffer, v: u64) {
+    b.bytes.push_u64_le(v)
+}
+
+pub fn DataBuffer.put_i64(mut b: DataBuffer, v: i64) {
+    b.bytes.push_u64_le(v.to_u64())
+}
+
+pub fn DataBuffer.put_str(mut b: DataBuffer, s: str) {
+    b.bytes.push_u64_le(s.len())
+    b.bytes.push_str(s)
+}
+
+pub fn DataBuffer.put_bytes(mut b: DataBuffer, bs: [u8]) {
+    b.bytes.push_u64_le(bs.len)
+    b.bytes.push_bytes(bs)
+}
+
+pub fn DataBuffer.put_u16_be(mut b: DataBuffer, v: u16) {
+    b.bytes.push_u16_be(v)
+}
+
+pub fn DataBuffer.put_u32_be(mut b: DataBuffer, v: u32) {
+    b.bytes.push_u32_be(v)
+}
+
+pub fn DataBuffer.put_raw(mut b: DataBuffer, bs: [u8]) {
+    b.bytes.push_bytes(bs)
+}
+
+pub fn DataBuffer.view_of(b: DataBuffer) -> [u8] {
+    b.bytes.view_of()
+}
+
+pub fn DataBuffer.into_bytes(move b: DataBuffer) -> std.bytes.Bytes {
+    b.bytes
+}

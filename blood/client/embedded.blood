@@ -1,0 +1,224 @@
+/// Real embedded JDBC connection: owns an in-process Database + Session and
+/// executes statements/prepared batches directly through them (no loopback TCP).
+namespace lealone.client;
+
+pub struct EmbeddedConnection {
+    pub info: JdbcConnection,
+    pub closed: bool,
+    priv db: lealone.db.Database,
+    priv s: lealone.db.Session,
+}
+
+fn emb_storage_path(url: str) -> str {
+    let prefix = "jdbc:lealone:embed:"
+    let rest = cd_slice(url.clone(), prefix.len(), url.len())
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '?' || b == ';' { end = i; break }
+    }
+    cd_slice(rest, 0u64, end)
+}
+
+fn emb_isolation(level: i64) -> lealone.aote.IsolationLevel {
+    if level == 1i64 { lealone.aote.IsolationLevel.ReadUncommitted }
+    else if level == 4i64 { lealone.aote.IsolationLevel.RepeatableRead }
+    else if level == 8i64 { lealone.aote.IsolationLevel.Serializable }
+    else { lealone.aote.IsolationLevel.ReadCommitted }
+}
+
+fn emb_jdbc_isolation(level: lealone.aote.IsolationLevel) -> i64 {
+    match level {
+        lealone.aote.IsolationLevel.ReadUncommitted => 1i64,
+        lealone.aote.IsolationLevel.ReadCommitted => 2i64,
+        lealone.aote.IsolationLevel.RepeatableRead => 4i64,
+        lealone.aote.IsolationLevel.Serializable => 8i64,
+    }
+}
+
+pub fn JdbcDriver.connect_with_config(
+    url: str,
+    config: lealone.common.Config,
+) -> EmbeddedConnection needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    if !cd_starts_with(url.clone(), "jdbc:lealone:embed:".clone()) {
+        fail lealone.common.general("not an embedded connection url: ${url}")
+    }
+    let info = JdbcDriver.parse_url(url.clone())?
+    let storage = emb_storage_path(url.clone())
+    let root = if config.base_dir.len() > 0u64 && config.base_dir != "." {
+        config.base_dir.clone()
+    } else {
+        "/tmp/opencode/lealone-embedded".clone()
+    }
+    let base = std.path.join(root, storage)
+    let cfg = config.with_persistence(info.persistent).with_base_dir(base)
+    let db = if cfg.persist {
+        lealone.db.Database.open_persistent(info.db_name.clone(), cfg)?
+    } else {
+        lealone.db.Database.open(info.db_name.clone(), cfg)
+    }
+    let s = db.create_session()
+    s.auto_commit = info.auto_commit
+    let iso = emb_isolation(info.transaction_isolation)
+    s.isolation = iso
+    s.tx.isolation = iso
+    EmbeddedConnection { info, closed: false, db, s }
+}
+
+pub fn JdbcDriver.connect(url: str) -> EmbeddedConnection needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    JdbcDriver.connect_with_config(url, lealone.common.default_config())?
+}
+
+pub fn EmbeddedConnection.jdbc_connection(c: EmbeddedConnection) -> JdbcConnection {
+    c.info.clone()
+}
+
+pub fn EmbeddedConnection.is_closed(c: EmbeddedConnection) -> bool {
+    c.closed || c.info.closed
+}
+
+fn emb_sync_session(mut c: EmbeddedConnection) -> () {
+    c.s.auto_commit = c.info.auto_commit
+    c.s.lock_timeout = if c.s.lock_timeout == 0u64 { 2000u64 } else { c.s.lock_timeout }
+    let iso = emb_isolation(c.info.transaction_isolation)
+    c.s.isolation = iso
+    c.s.tx.isolation = iso
+}
+
+pub fn EmbeddedConnection.execute(
+    mut c: EmbeddedConnection,
+    sql: str,
+) -> lealone.sql.QueryResult needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    if c.is_closed() { fail lealone.common.DbError.Closed }
+    emb_sync_session(mut c)
+    lealone.sql.execute(mut c.db, mut c.s, sql)?
+}
+
+pub fn EmbeddedConnection.execute_update(
+    mut c: EmbeddedConnection,
+    sql: str,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let r = c.execute(sql)?
+    r.changes
+}
+
+pub fn EmbeddedConnection.execute_query(
+    mut c: EmbeddedConnection,
+    sql: str,
+) -> lealone.sql.QueryResult needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    c.execute(sql)?
+}
+
+pub fn EmbeddedConnection.commit(
+    mut c: EmbeddedConnection,
+) -> () needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    if c.is_closed() { fail lealone.common.DbError.Closed }
+    c.db.commit_session(mut c.s)?
+}
+
+pub fn EmbeddedConnection.rollback(
+    mut c: EmbeddedConnection,
+) -> () needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    if c.is_closed() { fail lealone.common.DbError.Closed }
+    c.db.rollback_session(mut c.s)
+}
+
+pub fn EmbeddedConnection.set_auto_commit(
+    mut c: EmbeddedConnection,
+    enabled: bool,
+) -> () needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    if c.is_closed() { fail lealone.common.DbError.Closed }
+    let old = c.info.auto_commit
+    c.info.auto_commit = enabled
+    c.s.auto_commit = enabled
+    if enabled && !old {
+        c.db.commit_session(mut c.s)?
+    }
+}
+
+pub fn EmbeddedConnection.set_transaction_isolation(
+    mut c: EmbeddedConnection,
+    level: i64,
+) -> bool {
+    if !JdbcConnection.set_transaction_isolation(mut c.info, level) { return false }
+    let iso = emb_isolation(level)
+    c.s.isolation = iso
+    c.s.tx.isolation = iso
+    true
+}
+
+pub fn EmbeddedConnection.get_transaction_isolation(c: EmbeddedConnection) -> i64 {
+    emb_jdbc_isolation(c.s.isolation)
+}
+
+pub fn EmbeddedConnection.set_lock_timeout(mut c: EmbeddedConnection, ms: u64) -> () {
+    c.s.lock_timeout = ms
+}
+
+pub fn EmbeddedConnection.set_schema(mut c: EmbeddedConnection, schema: str) -> () {
+    JdbcConnection.set_schema(mut c.info, schema)
+}
+
+pub fn EmbeddedConnection.get_schema(c: EmbeddedConnection) -> str {
+    JdbcConnection.get_schema(c.info)
+}
+
+pub fn EmbeddedConnection.close(
+    mut c: EmbeddedConnection,
+) -> () needs { std.sys.Clock, std.sys.Fs } {
+    if !c.closed {
+        c.db.close_session(mut c.s)
+        c.db.close()
+        JdbcConnection.close(mut c.info)
+        c.closed = true
+    }
+}
+
+pub fn EmbeddedConnection.prepare(c: EmbeddedConnection, sql: str) -> lealone.sql.JdbcPreparedStatement {
+    let _ = c
+    lealone.sql.JdbcPreparedStatement.new(sql)
+}
+
+fn emb_prepared_conn(c: EmbeddedConnection) -> lealone.sql.PreparedConnection {
+    let pc = lealone.sql.PreparedConnection.new()
+    if c.is_closed() { lealone.sql.PreparedConnection.close(mut pc) }
+    pc
+}
+
+pub fn EmbeddedConnection.execute_prepared_update(
+    mut c: EmbeddedConnection,
+    p: lealone.sql.JdbcPreparedStatement,
+) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    emb_sync_session(mut c)
+    let pc = emb_prepared_conn(c)
+    lealone.sql.JdbcPreparedStatement.execute_update(p, pc, mut c.db, mut c.s)?
+}
+
+pub fn EmbeddedConnection.execute_prepared_query(
+    mut c: EmbeddedConnection,
+    p: lealone.sql.JdbcPreparedStatement,
+) -> lealone.sql.JdbcPreparedResultSet needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    emb_sync_session(mut c)
+    let pc = emb_prepared_conn(c)
+    lealone.sql.JdbcPreparedStatement.execute_query(p, pc, mut c.db, mut c.s)?
+}
+
+pub fn EmbeddedConnection.execute_prepared_batch(
+    mut c: EmbeddedConnection,
+    p: lealone.sql.JdbcPreparedStatement,
+) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    emb_sync_session(mut c)
+    let pc = emb_prepared_conn(c)
+    lealone.sql.JdbcPreparedStatement.execute_batch(p, pc, mut c.db, mut c.s)?
+}
+
+pub fn EmbeddedConnection.execute_statement_batch(
+    mut c: EmbeddedConnection,
+    sqls: Vec<str>,
+) -> Vec<u64> needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..sqls.len() {
+        counts.push(c.execute_update(sqls[i].clone())?)
+    }
+    counts
+}

@@ -1,0 +1,2274 @@
+/// Scalar expression helpers: arithmetic, coercion, functions and display.
+namespace lealone.sql;
+
+fn sc_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn sc_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if sc_lower_byte(a.byte(i)) != sc_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn sc_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn sc_parse_number(v: lealone.common.Value) -> Option<lealone.common.Value> {
+    match v {
+        lealone.common.Value.Int(_) | lealone.common.Value.Real(_) | lealone.common.Value.Decimal { .. } => .Some(v.clone()),
+        lealone.common.Value.Enum { ordinal, .. } => .Some(lealone.common.Value.Int(ordinal)),
+        lealone.common.Value.Bool(b) => .Some(lealone.common.Value.Int(if b { 1i64 } else { 0i64 })),
+        lealone.common.Value.Text(s) => {
+            let t = s.trim()
+            let iv: Option<i64> = try {
+                .Some(std.num.parse_i64(t)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None,
+            }
+            match iv {
+                .Some(n) => .Some(lealone.common.Value.Int(n)),
+                .None => {
+                    let fv: Option<f64> = try {
+                        .Some(std.num.parse_f64(t)?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    match fv {
+                        .Some(f) => .Some(lealone.common.Value.Real(f)),
+                        .None => .None,
+                    }
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn sc_num_f64(v: lealone.common.Value) -> f64 {
+    match sc_parse_number(v.clone()) {
+        .Some(lealone.common.Value.Int(i)) => i.to_f64(),
+        .Some(lealone.common.Value.Real(f)) => f,
+        .Some(lealone.common.Value.Decimal { .. }) => lealone.common.decimal_to_f64(v),
+        _ => 0.0f64,
+    }
+}
+
+fn sc_num_i64(v: lealone.common.Value) -> i64 {
+    match sc_parse_number(v.clone()) {
+        .Some(lealone.common.Value.Int(i)) => i,
+        .Some(lealone.common.Value.Real(f)) => f.to_i64(),
+        .Some(lealone.common.Value.Decimal { .. }) => lealone.common.decimal_to_f64(v).to_i64(),
+        _ => 0i64,
+    }
+}
+
+fn sc_to_decimal(v: lealone.common.Value) -> Option<lealone.common.Value> {
+    match v.clone() {
+        lealone.common.Value.Decimal { .. } => Option.Some(v.clone()),
+        lealone.common.Value.Int(i) => Option.Some(lealone.common.decimal_from_int(i)),
+        lealone.common.Value.Bool(b) => Option.Some(lealone.common.decimal_from_int(if b { 1i64 } else { 0i64 })),
+        lealone.common.Value.Enum { ordinal, .. } => Option.Some(lealone.common.decimal_from_int(ordinal)),
+        lealone.common.Value.Text(s) => lealone.common.decimal_from_text(s.clone()),
+        _ => Option.None,
+    }
+}
+
+fn sc_decimal_pair(a: lealone.common.Value, b: lealone.common.Value) -> Option<(lealone.common.Value, lealone.common.Value)> {
+    if !a.is_decimal() && !b.is_decimal() { return Option.None }
+    if a is lealone.common.Value.Real(_) || b is lealone.common.Value.Real(_) { return Option.None }
+    let da = match sc_to_decimal(a) { Option.Some(x) => x, Option.None => return Option.None }
+    let db = match sc_to_decimal(b) { Option.Some(x) => x, Option.None => return Option.None }
+    Option.Some((da, db))
+}
+
+
+fn sc_push_byte(mut out: str, b: u8) {
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(b)
+    std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+}
+
+fn sc_lower_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() { sc_push_byte(mut out, sc_lower_byte(s.byte(i))) }
+    out
+}
+
+fn sc_type_base(spec: str) -> str {
+    let t = s_trim(spec)
+    let out = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '(' || b == ' ' || b == '\t' { break }
+        sc_push_byte(mut out, sc_lower_byte(b))
+    }
+    out
+}
+
+fn s_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    sc_slice_str(s, a, b)
+}
+
+fn sc_type_precision(spec: str) -> Option<i64> {
+    let t = spec
+    let open = 0u64
+    let has = false
+    for i in 0..t.len() {
+        if !has && t.byte(i) == '(' { open = i; has = true }
+    }
+    if !has { return Option.None }
+    let start = open + 1u64
+    let end = start
+    while end < t.len() && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1u64 }
+    if end == start { return Option.None }
+    let ds = sc_slice_str(t.clone(), start, end)
+    try { Option.Some(std.num.parse_i64(ds)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+}
+
+fn sc_type_scale(spec: str) -> Option<i64> {
+    let t = spec
+    let open = 0u64
+    let has_open = false
+    for i in 0..t.len() {
+        if !has_open && t.byte(i) == '(' { open = i; has_open = true }
+    }
+    if !has_open { return Option.None }
+    let comma = 0u64
+    let has_comma = false
+    for i in (open + 1u64)..t.len() {
+        if !has_comma && t.byte(i) == ',' { comma = i; has_comma = true }
+    }
+    if !has_comma { return Option.Some(0i64) }
+    let start = comma + 1u64
+    let end = start
+    while end < t.len() && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1u64 }
+    if end == start { return Option.None }
+    let ds = sc_slice_str(t.clone(), start, end)
+    try { Option.Some(std.num.parse_i64(ds)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+}
+
+fn sc_parse_i64_text(raw: str) -> Option<i64> {
+    let t = s_trim(raw)
+    if t.len() == 0u64 { return Option.None }
+    let start = if t.byte(0u64) == '-' || t.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= t.len() { return Option.None }
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+    }
+    try { Option.Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+}
+
+fn sc_parse_f64_strict(raw: str) -> Option<f64> {
+    let t = s_trim(raw)
+    if t.len() == 0u64 { return Option.None }
+    let digits = 0u64
+    let dots = 0u64
+    let exps = 0u64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' { digits += 1u64 }
+        else if b == '.' { dots += 1u64; if dots > 1u64 { return Option.None } }
+        else if b == 'e' || b == 'E' {
+            exps += 1u64
+            if exps > 1u64 { return Option.None }
+            if digits == 0u64 { return Option.None }
+        } else if b == '+' || b == '-' {
+            if i != 0u64 {
+                let prev = t.byte(i - 1u64)
+                if prev != 'e' && prev != 'E' { return Option.None }
+            }
+        } else {
+            return Option.None
+        }
+    }
+    if digits == 0u64 { return Option.None }
+    try { Option.Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+fn sc_digits_increment(s: str) -> str {
+    let arr: Vec<u8> = Vec.new()
+    for i in 0..s.len() { arr.push(s.byte(i)) }
+    let i = arr.len()
+    let carry = true
+    while i > 0u64 && carry {
+        i -= 1u64
+        if arr[i] == '9' {
+            arr[i] = '0'
+        } else {
+            arr[i] = arr[i] + 1u8
+            carry = false
+        }
+    }
+    let out = ""
+    if carry { sc_push_byte(mut out, '1') }
+    for j in 0..arr.len() { sc_push_byte(mut out, arr[j]) }
+    out
+}
+
+fn sc_all_zero_text(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '0' && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+fn sc_expand_number(raw: str) -> str {
+    let t = s_trim(raw)
+    let epos = 0u64
+    let has_e = false
+    for i in 0..t.len() {
+        if !has_e && (t.byte(i) == 'e' || t.byte(i) == 'E') { epos = i; has_e = true }
+    }
+    if !has_e { return t }
+    let mant = sc_slice_str(t.clone(), 0u64, epos)
+    let expstr = sc_slice_str(t.clone(), epos + 1u64, t.len())
+    let exp = match sc_parse_i64_text(expstr) { .Some(x) => x, .None => 0i64 }
+    let neg = mant.len() > 0u64 && mant.byte(0u64) == '-'
+    let mstart = if neg { 1u64 } else { 0u64 }
+    let digits = ""
+    let point = 0u64
+    let seen_dot = false
+    for i in mstart..mant.len() {
+        let b = mant.byte(i)
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            if !seen_dot { point += 1u64 }
+            sc_push_byte(mut digits, b)
+        }
+    }
+    let newpoint_i = point.to_i64() + exp
+    let out = ""
+    if newpoint_i <= 0i64 {
+        std.text.push(mut out, "0.".clone())
+        for _ in 0..(-newpoint_i).to_u64() { sc_push_byte(mut out, '0') }
+        std.text.push(mut out, digits.clone())
+    } else if newpoint_i.to_u64() >= digits.len() {
+        std.text.push(mut out, digits.clone())
+        for _ in digits.len()..newpoint_i.to_u64() { sc_push_byte(mut out, '0') }
+    } else {
+        let np = newpoint_i.to_u64()
+        std.text.push(mut out, sc_slice_str(digits.clone(), 0u64, np))
+        std.text.push(mut out, ".".clone())
+        std.text.push(mut out, sc_slice_str(digits.clone(), np, digits.len()))
+    }
+    if neg && !sc_all_zero_text(out.clone()) { "-${out}" } else { out }
+}
+
+fn sc_round_decimal_text(raw: str, digits: i64, truncate_only: bool) -> str {
+    let t = s_trim(sc_expand_number(raw))
+    let neg = t.len() > 0u64 && t.byte(0u64) == '-'
+    let start = if neg { 1u64 } else { 0u64 }
+    let intlen = 0u64
+    let seen_dot = false
+    let digs = ""
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            if !seen_dot { intlen += 1u64 }
+            sc_push_byte(mut digs, b)
+        }
+    }
+    if digs.len() == 0u64 { return "0".clone() }
+    let keep_i = intlen.to_i64() + digits
+    let keep = if keep_i < 0i64 { 0u64 } else { keep_i.to_u64() }
+    let kept = ""
+    let dropped = ""
+    if keep >= digs.len() {
+        kept = digs.clone()
+        // pad to align with target scale when digits >= 0
+        if keep_i > 0i64 {
+            for _ in digs.len()..keep { sc_push_byte(mut kept, '0') }
+        }
+    } else {
+        kept = sc_slice_str(digs.clone(), 0u64, keep)
+        dropped = sc_slice_str(digs.clone(), keep, digs.len())
+    }
+    let mut_kept = if kept.len() == 0u64 { "0".clone() } else { kept.clone() }
+    if !truncate_only && dropped.len() > 0u64 && dropped.byte(0u64) >= '5' {
+        mut_kept = sc_digits_increment(mut_kept)
+    }
+    let out_num = ""
+    if digits >= 0i64 {
+        let d = digits.to_u64()
+        let klen = mut_kept.len()
+        if klen <= d {
+            std.text.push(mut out_num, "0".clone())
+            std.text.push(mut out_num, ".".clone())
+            for _ in 0..(d - klen) { std.text.push(mut out_num, "0".clone()) }
+            std.text.push(mut out_num, mut_kept.clone())
+        } else {
+            let ilen = klen - d
+            std.text.push(mut out_num, sc_slice_str(mut_kept.clone(), 0u64, ilen))
+            if d > 0u64 {
+                std.text.push(mut out_num, ".".clone())
+                std.text.push(mut out_num, sc_slice_str(mut_kept.clone(), ilen, klen))
+            }
+        }
+    } else {
+        let nd = (-digits).to_u64()
+        std.text.push(mut out_num, mut_kept.clone())
+        for _ in 0..nd { std.text.push(mut out_num, "0".clone()) }
+    }
+    if neg && !sc_all_zero_text(out_num.clone()) { "-${out_num}" } else { out_num }
+}
+
+fn sc_round_value(v: lealone.common.Value, digits: i64, truncate_only: bool) -> lealone.common.Value fails { lealone.common.DbError } {
+    if v.is_null() { return lealone.common.Value.Null }
+    if v.is_decimal() {
+        let r = lealone.common.decimal_round(v.clone(), digits, truncate_only)
+        if digits < 0i64 {
+            match lealone.common.decimal_to_i64_rounded(r) {
+                Option.Some(n) => return lealone.common.Value.Int(n),
+                Option.None => fail lealone.common.numeric_range("numeric value out of range"),
+            }
+        }
+        return r
+    }
+    let f = sc_num_f64(v.clone())
+    let raw = std.text.show(f)
+    let rounded = sc_round_decimal_text(raw, digits, truncate_only)
+    if digits <= 0i64 {
+        match sc_parse_i64_text(rounded) {
+            .Some(n) => lealone.common.Value.Int(n),
+            .None => fail lealone.common.numeric_range("numeric value out of range"),
+        }
+    } else {
+        match sc_parse_f64_strict(rounded) {
+            .Some(rf) => lealone.common.Value.Real(rf),
+            .None => fail lealone.common.general("rounding failed"),
+        }
+    }
+}
+
+pub fn format_decimal(value: f64, scale: i64) -> str {
+    sc_round_decimal_text(std.text.show(value), scale, false)
+}
+
+fn sc_decimal_digit_count(s: str) -> i64 {
+    let t = s
+    let started = false
+    let cnt = 0i64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '-' || b == '+' || b == '.' { continue }
+        if b >= '0' && b <= '9' {
+            if !started && b == '0' { continue }
+            started = true
+            cnt += 1i64
+        }
+    }
+    cnt
+}
+
+fn sc_date_valid(y: i64, m: i64, d: i64) -> bool {
+    if y < 1i64 || m < 1i64 || m > 12i64 || d < 1i64 { return false }
+    d <= sc_days_in_month(y, m)
+}
+
+fn sc_time_valid(h: i64, m: i64, s: i64) -> bool {
+    h >= 0i64 && h <= 23i64 && m >= 0i64 && m <= 59i64 && s >= 0i64 && s <= 59i64
+}
+
+fn sc_fmt_date(y: i64, m: i64, d: i64) -> str {
+    "${sc_pad_num(y, 4u64)}-${sc_pad_num(m, 2u64)}-${sc_pad_num(d, 2u64)}"
+}
+
+fn sc_fmt_time(h: i64, m: i64, s: i64) -> str {
+    "${sc_pad_num(h, 2u64)}:${sc_pad_num(m, 2u64)}:${sc_pad_num(s, 2u64)}"
+}
+
+fn sc_uuid_char_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn sc_uuid_valid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else if !sc_uuid_char_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn eval_cast_value(
+    v: lealone.common.Value,
+    kind: lealone.db.ColumnKind,
+    type_spec: str,
+) -> lealone.common.Value fails { lealone.common.DbError } {
+    if v.is_null() { return lealone.common.Value.Null }
+    let base = sc_type_base(type_spec.clone())
+    match kind {
+        lealone.db.ColumnKind.Int => {
+            let lo = -9223372036854775808i64
+            let hi = 9223372036854775807i64
+            let tile = lo
+            let mut_lo = lo
+            let mut_hi = hi
+            if base == "tinyint" { mut_lo = -128i64; mut_hi = 127i64 }
+            else if base == "smallint" { mut_lo = -32768i64; mut_hi = 32767i64 }
+            else if base == "int" || base == "integer" || base == "serial" {
+                mut_lo = -2147483648i64; mut_hi = 2147483647i64
+            }
+            let _ = tile
+            match v.clone() {
+                lealone.common.Value.Text(s) => {
+                    match sc_parse_i64_text(s) {
+                        .Some(n) => {
+                            if n < mut_lo || n > mut_hi {
+                                fail lealone.common.data_conversion("data conversion error")
+                            }
+                            lealone.common.Value.Int(n.clone())
+                        },
+                        .None => fail lealone.common.data_conversion("data conversion error"),
+                    }
+                },
+                lealone.common.Value.Int(i) => {
+                    if i < mut_lo || i > mut_hi {
+                        fail lealone.common.numeric_range("numeric value out of range")
+                    }
+                    lealone.common.Value.Int(i)
+                },
+                lealone.common.Value.Real(f) => {
+                    if f >= 9223372036854775808.0f64 || f < -9223372036854775808.0f64 {
+                        fail lealone.common.numeric_range("numeric value out of range")
+                    }
+                    let r = if f >= 0.0f64 { (f + 0.5f64).to_i64() } else { (f - 0.5f64).to_i64() }
+                    if r < mut_lo || r > mut_hi {
+                        fail lealone.common.numeric_range("numeric value out of range")
+                    }
+                    lealone.common.Value.Int(r)
+                },
+                lealone.common.Value.Decimal { .. } => {
+                    match lealone.common.decimal_to_i64_rounded(v.clone()) {
+                        Option.Some(n) => {
+                            if n < mut_lo || n > mut_hi {
+                                fail lealone.common.numeric_range("numeric value out of range")
+                            }
+                            lealone.common.Value.Int(n)
+                        },
+                        Option.None => fail lealone.common.numeric_range("numeric value out of range"),
+                    }
+                },
+                lealone.common.Value.Bool(b) => lealone.common.Value.Int(if b { 1i64 } else { 0i64 }),
+                lealone.common.Value.Enum { ordinal, .. } => lealone.common.Value.Int(ordinal),
+                _ => fail lealone.common.data_conversion("data conversion error"),
+            }
+        },
+        lealone.db.ColumnKind.Real => {
+            if base == "decimal" || base == "numeric" {
+                let p = match sc_type_precision(type_spec.clone()) { .Some(x) => x, .None => 0i64 }
+                let sc = match sc_type_scale(type_spec.clone()) { .Some(x) => x, .None => 0i64 }
+                let dec = match v.clone() {
+                    lealone.common.Value.Decimal { .. } => v.clone(),
+                    lealone.common.Value.Int(i) => lealone.common.decimal_from_int(i),
+                    lealone.common.Value.Real(x) => match lealone.common.decimal_from_f64(x) {
+                        Option.Some(d) => d,
+                        Option.None => fail lealone.common.numeric_range("numeric value out of range"),
+                    },
+                    lealone.common.Value.Bool(b) => lealone.common.decimal_from_int(if b { 1i64 } else { 0i64 }),
+                    lealone.common.Value.Enum { ordinal, .. } => lealone.common.decimal_from_int(ordinal),
+                    lealone.common.Value.Text(s) => match lealone.common.decimal_from_text(s.clone()) {
+                        Option.Some(d) => d,
+                        Option.None => fail lealone.common.data_conversion("data conversion error"),
+                    },
+                    _ => fail lealone.common.data_conversion("data conversion error"),
+                }
+                let rounded = lealone.common.decimal_round(dec, sc, false)
+                if p > 0i64 && lealone.common.decimal_precision(rounded.clone()) > p {
+                    fail lealone.common.numeric_range("numeric value out of range")
+                }
+                return rounded
+            }
+            let f = match v.clone() {
+                lealone.common.Value.Int(i) => i.to_f64(),
+                lealone.common.Value.Real(x) => x,
+                lealone.common.Value.Decimal { .. } => lealone.common.decimal_to_f64(v.clone()),
+                lealone.common.Value.Bool(b) => if b { 1.0f64 } else { 0.0f64 },
+                lealone.common.Value.Enum { ordinal, .. } => ordinal.to_f64(),
+                lealone.common.Value.Text(s) => match sc_parse_f64_strict(s) {
+                    .Some(x) => x,
+                    .None => fail lealone.common.data_conversion("data conversion error"),
+                },
+                _ => fail lealone.common.data_conversion("data conversion error"),
+            }
+            lealone.common.Value.Real(f)
+        },
+        lealone.db.ColumnKind.Text => {
+            let t = match v.clone() {
+                lealone.common.Value.Bool(b) => if b { "TRUE".clone() } else { "FALSE".clone() },
+                lealone.common.Value.Bytes(b) => std.bytes.to_str(b.view_of()) ?? "",
+                _ => lealone.common.Value.to_text(v),
+            }
+            if base == "date" {
+                match sc_parse_date(t.clone()) {
+                    .Some(ymd) => {
+                        if !sc_date_valid(ymd.0, ymd.1, ymd.2) { fail lealone.common.invalid_datetime("invalid date") }
+                        return lealone.common.Value.Text(sc_fmt_date(ymd.0, ymd.1, ymd.2))
+                    },
+                    .None => fail lealone.common.invalid_datetime("invalid date"),
+                }
+            }
+            if base == "time" {
+                match sc_parse_time(t.clone()) {
+                    .Some(hms) => {
+                        if !sc_time_valid(hms.0, hms.1, hms.2) { fail lealone.common.invalid_datetime("invalid time") }
+                        return lealone.common.Value.Text(sc_fmt_time(hms.0, hms.1, hms.2))
+                    },
+                    .None => fail lealone.common.invalid_datetime("invalid time"),
+                }
+            }
+            if base == "timestamp" {
+                let ymd = match sc_parse_date(t.clone()) {
+                    .Some(d) => d,
+                    .None => fail lealone.common.invalid_datetime("invalid timestamp"),
+                }
+                if !sc_date_valid(ymd.0, ymd.1, ymd.2) { fail lealone.common.invalid_datetime("invalid timestamp") }
+                let hms = match sc_parse_time(t.clone()) {
+                    .Some(tm) => tm,
+                    .None => fail lealone.common.invalid_datetime("invalid timestamp"),
+                }
+                if !sc_time_valid(hms.0, hms.1, hms.2) { fail lealone.common.invalid_datetime("invalid timestamp") }
+                return lealone.common.Value.Text("${sc_fmt_date(ymd.0, ymd.1, ymd.2)} ${sc_fmt_time(hms.0, hms.1, hms.2)}.0")
+            }
+            if base == "uuid" {
+                if !sc_uuid_valid(t.clone()) { fail lealone.common.data_conversion("data conversion error") }
+                return lealone.common.Value.Text(sc_lower_str(t))
+            }
+            if base == "varchar" {
+                match sc_type_precision(type_spec.clone()) {
+                    .Some(p) => if p >= 0i64 {
+                        let n = if p.to_u64() < t.len() { p.to_u64() } else { t.len() }
+                        return lealone.common.Value.Text(sc_slice_str(t, 0u64, n))
+                    },
+                    .None => {},
+                }
+            }
+            if base == "char" || base == "character" {
+                let spec_low = sc_lower_str(s_trim(type_spec.clone()))
+                let fixed = !spec_low.contains("varying".clone())
+                match sc_type_precision(type_spec.clone()) {
+                    .Some(p) => if p >= 0i64 {
+                        let n = p.to_u64()
+                        if t.len() > n {
+                            return lealone.common.Value.Text(sc_slice_str(t, 0u64, n))
+                        }
+                        if fixed && t.len() < n {
+                            let padded = t.clone()
+                            for _ in t.len()..n { sc_push_byte(mut padded, ' ') }
+                            return lealone.common.Value.Text(padded)
+                        }
+                        return lealone.common.Value.Text(t)
+                    },
+                    .None => {},
+                }
+            }
+            lealone.common.Value.Text(t)
+        },
+        lealone.db.ColumnKind.Bool => match v.clone() {
+            lealone.common.Value.Bool(b) => lealone.common.Value.Bool(b),
+            lealone.common.Value.Int(i) => lealone.common.Value.Bool(i != 0i64),
+            lealone.common.Value.Real(f) => lealone.common.Value.Bool(f != 0.0f64),
+            lealone.common.Value.Decimal { .. } => lealone.common.Value.Bool(lealone.common.decimal_cmp(v.clone(), lealone.common.decimal_from_int(0i64)) != 0i64),
+            lealone.common.Value.Text(s) => {
+                let tl = sc_lower_str(s_trim(s))
+                if tl == "true" || tl == "t" || tl == "yes" || tl == "1" {
+                    lealone.common.Value.Bool(true)
+                } else if tl == "false" || tl == "f" || tl == "no" || tl == "0" {
+                    lealone.common.Value.Bool(false)
+                } else {
+                    fail lealone.common.data_conversion("data conversion error")
+                }
+            },
+            _ => fail lealone.common.data_conversion("data conversion error"),
+        },
+        lealone.db.ColumnKind.Bytes => match v.clone() {
+            lealone.common.Value.Bytes(_) => v,
+            lealone.common.Value.Text(s) => {
+                let out: Vec<u8> = Vec.with_capacity(s.len())
+                for i in 0..s.len() { out.push(s.byte(i)) }
+                lealone.common.Value.Bytes(out)
+            },
+            _ => {
+                let t = lealone.common.Value.to_text(v)
+                let out: Vec<u8> = Vec.with_capacity(t.len())
+                for i in 0..t.len() { out.push(t.byte(i)) }
+                lealone.common.Value.Bytes(out)
+            },
+        },
+    }
+}
+
+fn sc_in_i32(v: i64) -> bool {
+    v >= -2147483648i64 && v <= 2147483647i64
+}
+
+fn sc_check_i32_overflow(a: i64, b: i64, r: i64) -> () fails { lealone.common.DbError } {
+    if sc_in_i32(a) && sc_in_i32(b) && !sc_in_i32(r) {
+        fail lealone.common.numeric_range("numeric value out of range")
+    }
+    ()
+}
+
+fn sc_add_i64(a: i64, b: i64, check_i32: bool) -> i64 fails { lealone.common.DbError } {
+    if b > 0i64 && a > std.i64.MAX - b { fail lealone.common.numeric_range("numeric value out of range") }
+    if b < 0i64 && a < std.i64.MIN - b { fail lealone.common.numeric_range("numeric value out of range") }
+    let r = a + b
+    if check_i32 { sc_check_i32_overflow(a, b, r)? }
+    r
+}
+
+fn sc_sub_i64(a: i64, b: i64, check_i32: bool) -> i64 fails { lealone.common.DbError } {
+    if b < 0i64 && a > std.i64.MAX + b { fail lealone.common.numeric_range("numeric value out of range") }
+    if b > 0i64 && a < std.i64.MIN + b { fail lealone.common.numeric_range("numeric value out of range") }
+    let r = a - b
+    if check_i32 { sc_check_i32_overflow(a, b, r)? }
+    r
+}
+
+fn sc_mul_i64(a: i64, b: i64, check_i32: bool) -> i64 fails { lealone.common.DbError } {
+    if a == 0i64 || b == 0i64 { return 0i64 }
+    if a == std.i64.MIN && b == -1i64 { fail lealone.common.numeric_range("numeric value out of range") }
+    if b == std.i64.MIN && a == -1i64 { fail lealone.common.numeric_range("numeric value out of range") }
+    if a > 0i64 {
+        if b > 0i64 {
+            if a > std.i64.MAX / b { fail lealone.common.numeric_range("numeric value out of range") }
+        } else {
+            if b < std.i64.MIN / a { fail lealone.common.numeric_range("numeric value out of range") }
+        }
+    } else {
+        if b > 0i64 {
+            if a < std.i64.MIN / b { fail lealone.common.numeric_range("numeric value out of range") }
+        } else {
+            if a < std.i64.MAX / b { fail lealone.common.numeric_range("numeric value out of range") }
+        }
+    }
+    let r = a * b
+    if check_i32 { sc_check_i32_overflow(a, b, r)? }
+    r
+}
+
+fn eval_unary_value(op: UnaryOp, v: lealone.common.Value, wide_int: bool) -> lealone.common.Value fails { lealone.common.DbError } {
+    match op {
+        UnaryOp.Neg => {
+            if v.is_null() { return lealone.common.Value.Null }
+            if v is lealone.common.Value.Int(i) {
+                if i == std.i64.MIN { fail lealone.common.numeric_range("numeric value out of range") }
+                let r = -i
+                if !wide_int && sc_in_i32(i) && !sc_in_i32(r) { fail lealone.common.numeric_range("numeric value out of range") }
+                return lealone.common.Value.Int(r)
+            }
+            if v is lealone.common.Value.Real(f) { return lealone.common.Value.Real(-f) }
+            match sc_parse_number(v) {
+                .Some(lealone.common.Value.Int(i)) => {
+                    if i == std.i64.MIN { fail lealone.common.numeric_range("numeric value out of range") }
+                    let r = -i
+                    if !wide_int && sc_in_i32(i) && !sc_in_i32(r) { fail lealone.common.numeric_range("numeric value out of range") }
+                    lealone.common.Value.Int(r)
+                },
+                .Some(lealone.common.Value.Real(f)) => lealone.common.Value.Real(-f),
+                .Some(lealone.common.Value.Decimal { .. }) => lealone.common.decimal_neg(v.clone()),
+                _ => lealone.common.Value.Null,
+            }
+        },
+    }
+}
+
+fn eval_binary_values(
+    op: BinaryOp,
+    left: lealone.common.Value,
+    right: lealone.common.Value,
+    wide_int: bool,
+) -> lealone.common.Value fails { lealone.common.DbError } {
+    if left.is_null() || right.is_null() {
+        return lealone.common.Value.Null
+    }
+    if op is BinaryOp.Concat {
+        let out = lealone.common.Value.to_text(left)
+        std.text.push(mut out, lealone.common.Value.to_text(right))
+        return lealone.common.Value.Text(out)
+    }
+    if left is lealone.common.Value.Int(a) && right is lealone.common.Value.Int(b) {
+        if op is BinaryOp.Add { return lealone.common.Value.Int(sc_add_i64(a, b, !wide_int)?) }
+        if op is BinaryOp.Sub { return lealone.common.Value.Int(sc_sub_i64(a, b, !wide_int)?) }
+        if op is BinaryOp.Mul { return lealone.common.Value.Int(sc_mul_i64(a, b, !wide_int)?) }
+        if op is BinaryOp.Div {
+            if b == 0i64 { fail lealone.common.division_by_zero("division by zero") }
+            if a == std.i64.MIN && b == -1i64 { fail lealone.common.numeric_range("numeric value out of range") }
+            let r = a / b
+            if !wide_int && sc_in_i32(a) && sc_in_i32(b) && !sc_in_i32(r) { fail lealone.common.numeric_range("numeric value out of range") }
+            return lealone.common.Value.Int(r)
+        }
+        if op is BinaryOp.Mod {
+            if b == 0i64 { fail lealone.common.division_by_zero("division by zero") }
+            return lealone.common.Value.Int(a % b)
+        }
+    }
+    if left is lealone.common.Value.Real(x) && right is lealone.common.Value.Real(y) {
+        if op is BinaryOp.Add { return lealone.common.Value.Real(x + y) }
+        if op is BinaryOp.Sub { return lealone.common.Value.Real(x - y) }
+        if op is BinaryOp.Mul { return lealone.common.Value.Real(x * y) }
+        if op is BinaryOp.Div {
+            if y == 0.0f64 { fail lealone.common.division_by_zero("division by zero") }
+            return lealone.common.Value.Real(x / y)
+        }
+    }
+    if left is lealone.common.Value.Int(ai) && right is lealone.common.Value.Real(y) {
+        let x = ai.to_f64()
+        if op is BinaryOp.Add { return lealone.common.Value.Real(x + y) }
+        if op is BinaryOp.Sub { return lealone.common.Value.Real(x - y) }
+        if op is BinaryOp.Mul { return lealone.common.Value.Real(x * y) }
+        if op is BinaryOp.Div {
+            if y == 0.0f64 { fail lealone.common.division_by_zero("division by zero") }
+            return lealone.common.Value.Real(x / y)
+        }
+    }
+    if left is lealone.common.Value.Real(x) && right is lealone.common.Value.Int(bi) {
+        let y = bi.to_f64()
+        if op is BinaryOp.Add { return lealone.common.Value.Real(x + y) }
+        if op is BinaryOp.Sub { return lealone.common.Value.Real(x - y) }
+        if op is BinaryOp.Mul { return lealone.common.Value.Real(x * y) }
+        if op is BinaryOp.Div {
+            if y == 0.0f64 { fail lealone.common.division_by_zero("division by zero") }
+            return lealone.common.Value.Real(x / y)
+        }
+    }
+    let ln = sc_parse_number(left.clone())
+    let rn = sc_parse_number(right.clone())
+    if ln is .None || rn is .None {
+        return lealone.common.Value.Null
+    }
+    let lv = match ln { .Some(v) => v, .None => lealone.common.Value.Null }
+    let rv = match rn { .Some(v) => v, .None => lealone.common.Value.Null }
+    match op {
+        BinaryOp.Add => match (lv.clone(), rv.clone()) {
+            (lealone.common.Value.Int(a), lealone.common.Value.Int(b)) => lealone.common.Value.Int(sc_add_i64(a, b, !wide_int)?),
+            _ => match sc_decimal_pair(lv.clone(), rv.clone()) {
+                Option.Some((a, b)) => lealone.common.decimal_add(a, b),
+                Option.None => lealone.common.Value.Real(sc_num_f64(left) + sc_num_f64(right)),
+            },
+        },
+        BinaryOp.Sub => match (lv.clone(), rv.clone()) {
+            (lealone.common.Value.Int(a), lealone.common.Value.Int(b)) => lealone.common.Value.Int(sc_sub_i64(a, b, !wide_int)?),
+            _ => match sc_decimal_pair(lv.clone(), rv.clone()) {
+                Option.Some((a, b)) => lealone.common.decimal_sub(a, b),
+                Option.None => lealone.common.Value.Real(sc_num_f64(left) - sc_num_f64(right)),
+            },
+        },
+        BinaryOp.Mul => match (lv.clone(), rv.clone()) {
+            (lealone.common.Value.Int(a), lealone.common.Value.Int(b)) => lealone.common.Value.Int(sc_mul_i64(a, b, !wide_int)?),
+            _ => match sc_decimal_pair(lv.clone(), rv.clone()) {
+                Option.Some((a, b)) => lealone.common.decimal_mul(a, b),
+                Option.None => lealone.common.Value.Real(sc_num_f64(left) * sc_num_f64(right)),
+            },
+        },
+        BinaryOp.Div => match (lv.clone(), rv.clone()) {
+            (lealone.common.Value.Int(a), lealone.common.Value.Int(b)) => {
+                if b == 0i64 { fail lealone.common.division_by_zero("division by zero") }
+                if a == std.i64.MIN && b == -1i64 { fail lealone.common.numeric_range("numeric value out of range") }
+                let r = a / b
+                if !wide_int && sc_in_i32(a) && sc_in_i32(b) && !sc_in_i32(r) { fail lealone.common.numeric_range("numeric value out of range") }
+                lealone.common.Value.Int(r)
+            },
+            _ => match sc_decimal_pair(lv.clone(), rv.clone()) {
+                Option.Some((a, b)) => {
+                    if lealone.common.decimal_cmp(b.clone(), lealone.common.decimal_from_int(0i64)) == 0i64 {
+                        fail lealone.common.division_by_zero("division by zero")
+                    }
+                    lealone.common.decimal_div(a, b, 20i64)
+                },
+                Option.None => {
+                    let b = sc_num_f64(right)
+                    if b == 0.0f64 { fail lealone.common.division_by_zero("division by zero") }
+                    lealone.common.Value.Real(sc_num_f64(left) / b)
+                },
+            },
+        },
+        BinaryOp.Mod => {
+            let b = sc_num_i64(right)
+            if b == 0i64 { fail lealone.common.division_by_zero("division by zero") }
+            lealone.common.Value.Int(sc_num_i64(left) % b)
+        },
+        BinaryOp.Concat => lealone.common.Value.Null,
+    }
+}
+
+fn sc_truthy(v: lealone.common.Value) -> Option<bool> {
+    if v.is_null() { return Option.None }
+    match v {
+        lealone.common.Value.Bool(b) => Option.Some(b),
+        lealone.common.Value.Int(i) => Option.Some(i != 0i64),
+        lealone.common.Value.Real(f) => Option.Some(f != 0.0f64),
+        lealone.common.Value.Decimal { .. } => Option.Some(lealone.common.decimal_cmp(v.clone(), lealone.common.decimal_from_int(0i64)) != 0i64),
+        _ => match sc_parse_number(v) {
+            .Some(lealone.common.Value.Int(i)) => Option.Some(i != 0i64),
+            .Some(lealone.common.Value.Real(f)) => Option.Some(f != 0.0f64),
+            .Some(lealone.common.Value.Decimal { .. }) => Option.Some(true),
+            _ => Option.Some(false),
+        },
+    }
+}
+
+fn sc_ascii_case(s: str, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if upper {
+            if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+        } else {
+            if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn sc_char_count(s: str) -> u64 {
+    let n = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn sc_trim_side(s: str, left: bool, right: bool, chars: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    if left {
+        while start < end {
+            let b = s.byte(start)
+            let mut_found = false
+            for i in 0..chars.len() {
+                if chars.byte(i) == b { mut_found = true }
+            }
+            if !mut_found { break }
+            start += 1u64
+        }
+    }
+    if right {
+        while end > start {
+            let b = s.byte(end - 1u64)
+            let mut_found = false
+            for i in 0..chars.len() {
+                if chars.byte(i) == b { mut_found = true }
+            }
+            if !mut_found { break }
+            end -= 1u64
+        }
+    }
+    sc_slice_str(s, start, end)
+}
+
+fn sc_find_sub(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 { return 0u64 }
+    if needle.len() > hay.len() { return u64.MAX }
+    let last = hay.len() - needle.len()
+    for i in 0..=last {
+        let same = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                same = false
+                break
+            }
+        }
+        if same { return i }
+    }
+    u64.MAX
+}
+
+fn sc_arg(args: Vec<lealone.common.Value>, idx: u64) -> lealone.common.Value {
+    if idx < args.len() { args[idx].clone() } else { lealone.common.Value.Null }
+}
+
+fn hex_char_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { Option.Some(b - 48u8) }
+    else if b >= 'a' && b <= 'f' { Option.Some(b - 87u8) }
+    else if b >= 'A' && b <= 'F' { Option.Some(b - 55u8) }
+    else { Option.None }
+}
+
+fn sc_parse_date(s: str) -> Option<(i64, i64, i64)> {
+    let t = s.trim()
+    let end = sc_first_of2(t.clone(), ' ', 'T')
+    let d = sc_slice_str(t, 0u64, end)
+    let d1 = sc_find_sub(d.clone(), "-".clone())
+    if d1 == u64.MAX { return Option.None }
+    let d2rel = sc_find_sub(sc_slice_str(d.clone(), d1 + 1u64, d.len()), "-".clone())
+    if d2rel == u64.MAX { return Option.None }
+    let d2 = d1 + 1u64 + d2rel
+    let ys = sc_slice_str(d.clone(), 0u64, d1)
+    let ms = sc_slice_str(d.clone(), d1 + 1u64, d2)
+    let ds = sc_slice_str(d, d2 + 1u64, d.len())
+    let y: Option<i64> = try { Option.Some(std.num.parse_i64(ys)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    let m: Option<i64> = try { Option.Some(std.num.parse_i64(ms)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    let dd: Option<i64> = try { Option.Some(std.num.parse_i64(ds)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    match (y, m, dd) {
+        (Option.Some(a), Option.Some(b), Option.Some(c)) => Option.Some((a, b, c)),
+        _ => Option.None,
+    }
+}
+
+fn sc_first_of2(s: str, c1: u8, c2: u8) -> u64 {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == c1 || b == c2 { return i }
+    }
+    s.len()
+}
+
+fn sc_parse_time(s: str) -> Option<(i64, i64, i64)> {
+    let t = s.trim()
+    let start = sc_first_of2(t.clone(), ' ', 'T')
+    let part = if start < t.len() { sc_slice_str(t.clone(), start + 1u64, t.len()) } else { t.clone() }
+    let c1 = match sc_find_byte_char(part.clone(), ':') { .Some(p) => p, .None => return Option.None }
+    let rest = sc_slice_str(part.clone(), c1 + 1u64, part.len())
+    let c2rel = match sc_find_byte_char(rest.clone(), ':') { .Some(p) => p, .None => return Option.None }
+    let c2 = c1 + 1u64 + c2rel
+    let hs = sc_slice_str(part.clone(), 0u64, c1)
+    let ms = sc_slice_str(part.clone(), c1 + 1u64, c2)
+    let sec_all = sc_slice_str(part.clone(), c2 + 1u64, part.len())
+    let dot = match sc_find_byte_char(sec_all.clone(), '.') { .Some(p) => p, .None => sec_all.len() }
+    let ss = sc_slice_str(sec_all, 0u64, dot)
+    let h: Option<i64> = try { Option.Some(std.num.parse_i64(hs)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    let m: Option<i64> = try { Option.Some(std.num.parse_i64(ms)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    let se: Option<i64> = try { Option.Some(std.num.parse_i64(ss)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    match (h, m, se) {
+        (Option.Some(a), Option.Some(b), Option.Some(c)) => Option.Some((a, b, c)),
+        _ => Option.None,
+    }
+}
+
+fn sc_find_byte_char(s: str, ch: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == ch { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn sc_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2i64 {
+        let leap = (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+        return if leap { 29i64 } else { 28i64 }
+    }
+    if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 { return 30i64 }
+    31i64
+}
+
+fn sc_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = y0 - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = m + (if m > 2i64 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn sc_civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    (y + (if m <= 2i64 { 1i64 } else { 0i64 }), m, d)
+}
+
+fn sc_mod7(x: i64) -> i64 {
+    let r = x % 7i64
+    if r < 0i64 { r + 7i64 } else { r }
+}
+
+fn sc_pad_num(n: i64, width: u64) -> str {
+    let raw = ""
+    std.text.push_i64(mut raw, n)
+    let out = ""
+    for _ in raw.len()..width { std.text.push(mut out, "0".clone()) }
+    std.text.push(mut out, raw)
+    out
+}
+
+fn sc_month_name(m: i64) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    if m >= 1i64 && m <= 12i64 { names[(m - 1i64).to_u64()].clone() } else { "".clone() }
+}
+
+fn sc_day_name(dow: i64) -> str {
+    let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let idx = sc_mod7(dow - 1i64)
+    names[idx.to_u64()].clone()
+}
+
+fn sc_iso_week_info(y: i64, m: i64, d: i64) -> (i64, i64, i64) {
+    let days = sc_days_from_civil(y, m, d)
+    let dow_sun1 = sc_mod7(days + 4i64) + 1i64
+    let iso_dow = ((dow_sun1 + 5i64) % 7i64) + 1i64
+    let thursday = days + (4i64 - iso_dow)
+    let (ty, tm, td) = sc_civil_from_days(thursday)
+    let doy_t = thursday - sc_days_from_civil(ty, 1i64, 1i64) + 1i64
+    let week = (doy_t - 1i64) / 7i64 + 1i64
+    (ty, week, iso_dow)
+}
+
+fn sc_eval_date_field(field: str, v: lealone.common.Value) -> Option<lealone.common.Value> {
+    if sc_eq_ci(field.clone(), "hour") || sc_eq_ci(field.clone(), "minute") || sc_eq_ci(field.clone(), "second") {
+        let t = lealone.common.Value.to_text(v)
+        match sc_parse_time(t) {
+            .Some(hm) => {
+                if sc_eq_ci(field.clone(), "hour") { Option.Some(lealone.common.Value.Int(hm.0)) }
+                else if sc_eq_ci(field.clone(), "minute") { Option.Some(lealone.common.Value.Int(hm.1)) }
+                else { Option.Some(lealone.common.Value.Int(hm.2)) }
+            },
+            .None => Option.None,
+        }
+    } else {
+        let t = lealone.common.Value.to_text(v)
+        match sc_parse_date(t) {
+            .Some(ymd) => {
+                let y = ymd.0
+                let m = ymd.1
+                let d = ymd.2
+                if sc_eq_ci(field.clone(), "year") { return Option.Some(lealone.common.Value.Int(y)) }
+                if sc_eq_ci(field.clone(), "month") { return Option.Some(lealone.common.Value.Int(m)) }
+                if sc_eq_ci(field.clone(), "day") || sc_eq_ci(field.clone(), "day_of_month") { return Option.Some(lealone.common.Value.Int(d)) }
+                if sc_eq_ci(field.clone(), "quarter") { return Option.Some(lealone.common.Value.Int((m - 1i64) / 3i64 + 1i64)) }
+                let days = sc_days_from_civil(y, m, d)
+                let dow_sun1 = sc_mod7(days + 4i64) + 1i64
+                if sc_eq_ci(field.clone(), "day_of_week") { return Option.Some(lealone.common.Value.Int(dow_sun1)) }
+                if sc_eq_ci(field.clone(), "day_of_year") { return Option.Some(lealone.common.Value.Int(days - sc_days_from_civil(y, 1i64, 1i64) + 1i64)) }
+                if sc_eq_ci(field.clone(), "dayname") { return Option.Some(lealone.common.Value.Text(sc_day_name(dow_sun1))) }
+                if sc_eq_ci(field.clone(), "monthname") { return Option.Some(lealone.common.Value.Text(sc_month_name(m))) }
+                if sc_eq_ci(field.clone(), "iso_year") || sc_eq_ci(field.clone(), "iso_week") || sc_eq_ci(field.clone(), "iso_day_of_week") {
+                    let info = sc_iso_week_info(y, m, d)
+                    if sc_eq_ci(field.clone(), "iso_year") { return Option.Some(lealone.common.Value.Int(info.0)) }
+                    if sc_eq_ci(field.clone(), "iso_week") { return Option.Some(lealone.common.Value.Int(info.1)) }
+                    return Option.Some(lealone.common.Value.Int(info.2))
+                }
+                if sc_eq_ci(field.clone(), "week") {
+                    let info = sc_iso_week_info(y, m, d)
+                    return Option.Some(lealone.common.Value.Int(info.1))
+                }
+                Option.None
+            },
+            .None => Option.None,
+        }
+    }
+}
+
+fn sc_month_abbr(m: i64) -> str {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if m >= 1i64 && m <= 12i64 { names[(m - 1i64).to_u64()].clone() } else { "".clone() }
+}
+
+fn sc_month_from_name(name: str) -> Option<i64> {
+    let full = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let abbr = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..12u64 {
+        if sc_eq_ci(name.clone(), full[i].clone()) || sc_eq_ci(name.clone(), abbr[i].clone()) {
+            return Option.Some((i + 1u64).to_i64())
+        }
+    }
+    Option.None
+}
+
+fn sc_format_datetime(t: str, fmt: str, tz: str) -> Option<str> {
+    let ymd = match sc_parse_date(t.clone()) { .Some(v) => v, .None => return Option.None }
+    let hms = match sc_parse_time(t.clone()) { .Some(v) => v, .None => (0i64, 0i64, 0i64) }
+    let days = sc_days_from_civil(ymd.0, ymd.1, ymd.2)
+    let dow = sc_mod7(days + 4i64) + 1i64
+    let dname = sc_day_name(dow)
+    let dname3 = sc_slice_str(dname.clone(), 0u64, 3u64)
+    let mname = sc_month_name(ymd.1)
+    let mname3 = sc_month_abbr(ymd.1)
+    let out = ""
+    let i = 0u64
+    let n = fmt.len()
+    while i < n {
+        let rest = sc_slice_str(fmt.clone(), i, n)
+        if rest.len() >= 4u64 && sc_slice_str(rest.clone(), 0u64, 4u64) == "yyyy" {
+            std.text.push(mut out, sc_pad_num(ymd.0, 4u64)); i += 4u64
+        } else if rest.len() >= 4u64 && sc_slice_str(rest.clone(), 0u64, 4u64) == "MMMM" {
+            std.text.push(mut out, mname.clone()); i += 4u64
+        } else if rest.len() >= 3u64 && (sc_slice_str(rest.clone(), 0u64, 3u64) == "MMM".clone()) {
+            std.text.push(mut out, mname3.clone()); i += 3u64
+        } else if rest.len() >= 3u64 && sc_slice_str(rest.clone(), 0u64, 3u64) == "EEE" {
+            std.text.push(mut out, dname3.clone()); i += 3u64
+        } else if rest.len() >= 2u64 && sc_slice_str(rest.clone(), 0u64, 2u64) == "HH" {
+            std.text.push(mut out, sc_pad_num(hms.0, 2u64)); i += 2u64
+        } else if rest.len() >= 2u64 && sc_slice_str(rest.clone(), 0u64, 2u64) == "mm" {
+            std.text.push(mut out, sc_pad_num(hms.1, 2u64)); i += 2u64
+        } else if rest.len() >= 2u64 && sc_slice_str(rest.clone(), 0u64, 2u64) == "ss" {
+            std.text.push(mut out, sc_pad_num(hms.2, 2u64)); i += 2u64
+        } else if rest.len() >= 2u64 && sc_slice_str(rest.clone(), 0u64, 2u64) == "dd" {
+            std.text.push(mut out, sc_pad_num(ymd.2, 2u64)); i += 2u64
+        } else if rest.len() >= 1u64 && rest.byte(0u64) == 'd' {
+            let ds = ""
+            std.text.push_i64(mut ds, ymd.2)
+            std.text.push(mut out, ds); i += 1u64
+        } else if rest.len() >= 1u64 && rest.byte(0u64) == 'z' {
+            std.text.push(mut out, tz.clone()); i += 1u64
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(rest.byte(0u64))
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            i += 1u64
+        }
+    }
+    Option.Some(out)
+}
+
+fn sc_parse_datetime_tokens(text: str) -> Option<str> {
+    // tokenize by spaces and commas
+    let toks: Vec<str> = Vec.new()
+    let cur = ""
+    for i in 0..=text.len() {
+        let is_sep = i == text.len() || text.byte(i) == ' ' || text.byte(i) == ',' || text.byte(i) == '\t'
+        if is_sep {
+            if cur.len() > 0u64 { toks.push(cur.clone()); cur = "" }
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(text.byte(i))
+            std.text.push(mut cur, std.bytes.to_str(one.view_of()) ?? "")
+        }
+    }
+    let mut_month = -1i64
+    let month_pos = 0u64
+    for i in 0..toks.len() {
+        match sc_month_from_name(toks[i].clone()) {
+            .Some(m) => { mut_month = m; month_pos = i }
+            .None => {},
+        }
+    }
+    if mut_month < 0i64 || month_pos == 0u64 || month_pos + 1u64 >= toks.len() { return Option.None }
+    let day: Option<i64> = try { Option.Some(std.num.parse_i64(toks[month_pos - 1u64].clone())?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    let year: Option<i64> = try { Option.Some(std.num.parse_i64(toks[month_pos + 1u64].clone())?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+    let d = match day { .Some(v) => v, .None => return Option.None }
+    let y = match year { .Some(v) => v, .None => return Option.None }
+    let mut_h = 0i64
+    let mut_mi = 0i64
+    let mut_s = 0i64
+    for i in 0..toks.len() {
+        if sc_find_byte_char(toks[i].clone(), ':') is .Some(_) {
+            match sc_parse_time(toks[i].clone()) {
+                .Some(hms) => { mut_h = hms.0; mut_mi = hms.1; mut_s = hms.2 },
+                .None => {},
+            }
+        }
+    }
+    Option.Some("${sc_pad_num(y, 4u64)}-${sc_pad_num(mut_month, 2u64)}-${sc_pad_num(d, 2u64)} ${sc_pad_num(mut_h, 2u64)}:${sc_pad_num(mut_mi, 2u64)}:${sc_pad_num(mut_s, 2u64)}.0")
+}
+
+fn sc_like_cs_match(s: str, p: str) -> bool {
+    let n = s.len()
+    let m = p.len()
+    let i = 0u64
+    let j = 0u64
+    let star = u64.MAX
+    let mark = 0u64
+    while i < n {
+        if j < m && p.byte(j) == '%' {
+            star = j
+            mark = i
+            j += 1u64
+        } else if j < m && (p.byte(j) == '_' || p.byte(j) == s.byte(i)) {
+            i += 1u64
+            j += 1u64
+        } else if star != u64.MAX {
+            mark += 1u64
+            i = mark
+            j = star + 1u64
+        } else {
+            return false
+        }
+    }
+    while j < m && p.byte(j) == '%' { j += 1u64 }
+    j == m
+}
+
+enum ScRxTok {
+    Lit { ch: u8 },
+    Any,
+    Class { neg: bool, ranges: Vec<(u8, u8)> },
+    Start,
+    End,
+}
+
+fn sc_rx_class_match(tok: ScRxTok, b: u8) -> bool {
+    match tok {
+        ScRxTok.Class { neg, ranges } => {
+            let inside = false
+            for i in 0..ranges.len() {
+                let r = ranges[i]
+                if b >= r.0 && b <= r.1 { inside = true }
+            }
+            if neg { !inside } else { inside }
+        },
+        _ => false,
+    }
+}
+
+fn sc_rx_parse(pattern: str) -> Option<Vec<ScRxTok>> {
+    let toks: Vec<ScRxTok> = Vec.new()
+    let n = pattern.len()
+    let i = 0u64
+    while i < n {
+        let b = pattern.byte(i)
+        if b == '\\' {
+            if i + 1u64 >= n { return Option.None }
+            toks.push(ScRxTok.Lit { ch: pattern.byte(i + 1u64) })
+            i += 2u64
+        } else if b == '.' {
+            toks.push(ScRxTok.Any)
+            i += 1u64
+        } else if b == '^' {
+            toks.push(ScRxTok.Start)
+            i += 1u64
+        } else if b == '$' {
+            toks.push(ScRxTok.End)
+            i += 1u64
+        } else if b == '[' {
+            i += 1u64
+            let neg = false
+            if i < n && pattern.byte(i) == '^' { neg = true; i += 1u64 }
+            let ranges: Vec<(u8, u8)> = Vec.new()
+            let closed = false
+            while i < n && !closed {
+                let c = pattern.byte(i)
+                if c == ']' {
+                    closed = true
+                    i += 1u64
+                } else {
+                    let lo = c
+                    i += 1u64
+                    if i + 1u64 < n && pattern.byte(i) == '-' && pattern.byte(i + 1u64) != ']' {
+                        let hi = pattern.byte(i + 1u64)
+                        ranges.push((lo, hi))
+                        i += 2u64
+                    } else {
+                        ranges.push((lo, lo))
+                    }
+                }
+            }
+            if !closed { return Option.None }
+            toks.push(ScRxTok.Class { neg, ranges })
+        } else {
+            toks.push(ScRxTok.Lit { ch: b })
+            i += 1u64
+        }
+    }
+    Option.Some(toks)
+}
+
+fn sc_rx_match_from(toks: Vec<ScRxTok>, text: str, start: u64, ti: u64) -> bool {
+    if ti >= toks.len() { return true }
+    let tok = toks[ti].clone()
+    match tok.clone() {
+        ScRxTok.Start => if start == 0u64 && text.len() >= 0u64 { return sc_rx_match_from(toks, text, start, ti + 1u64) } else { return false },
+        ScRxTok.End => if start == text.len() { return sc_rx_match_from(toks, text, start, ti + 1u64) } else { return false },
+        _ => {},
+    }
+    if start >= text.len() { return false }
+    let b = text.byte(start)
+    let ok = match tok.clone() {
+        ScRxTok.Lit { ch } => b == ch,
+        ScRxTok.Any => true,
+        ScRxTok.Class { .. } => sc_rx_class_match(tok, b),
+        _ => false,
+    }
+    ok && sc_rx_match_from(toks, text, start + 1u64, ti + 1u64)
+}
+
+fn sc_regex_find(text: str, pattern: str) -> bool {
+    let toks = match sc_rx_parse(pattern) { .Some(t) => t, .None => return false }
+    for start in 0..=text.len() {
+        if sc_rx_match_from(toks.clone(), text.clone(), start, 0u64) { return true }
+    }
+    false
+}
+
+fn sc_array_contains_value(arr: Vec<lealone.common.Value>, needle: lealone.common.Value) -> bool {
+    for i in 0..arr.len() {
+        if arr[i].is_null() || needle.is_null() {
+            if arr[i].is_null() && needle.is_null() { return true }
+        } else if compare_nonnull(arr[i].clone(), needle.clone()) == 0i64 {
+            return true
+        }
+    }
+    false
+}
+
+fn sc_soundex_digit(b: u8) -> u8 {
+    let c = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+    if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' || c == 'Y' { return '7' }
+    if c == 'H' || c == 'W' { return '8' }
+    if c == 'B' || c == 'F' || c == 'P' || c == 'V' { return '1' }
+    if c == 'C' || c == 'G' || c == 'J' || c == 'K' || c == 'Q' || c == 'S' || c == 'X' || c == 'Z' { return '2' }
+    if c == 'D' || c == 'T' { return '3' }
+    if c == 'L' { return '4' }
+    if c == 'M' || c == 'N' { return '5' }
+    if c == 'R' { return '6' }
+    '0'
+}
+
+fn sc_soundex(s: str) -> str {
+    let arr: Vec<u8> = Vec.new()
+    for _ in 0..4u64 { arr.push('0') }
+    let j = 0u64
+    let last = '0'
+    let i = 0u64
+    while i < s.len() && j < 4u64 {
+        let c = s.byte(i)
+        let nd = sc_soundex_digit(c)
+        if nd != '0' {
+            if j == 0u64 {
+                arr[0] = c
+                j = 1u64
+                last = nd
+            } else if nd <= '6' {
+                if nd != last {
+                    arr[j] = nd
+                    j += 1u64
+                    last = nd
+                }
+            } else if nd == '7' {
+                last = nd
+            }
+        }
+        i += 1u64
+    }
+    let res = ""
+    for k in 0..4u64 { sc_push_byte(mut res, arr[k]) }
+    res
+}
+
+fn eval_scalar_function(name: str, args: Vec<lealone.common.Value>) -> lealone.common.Value fails { lealone.common.DbError } {
+    let n = args.len()
+    if sc_eq_ci(name, "selectivity") {
+        if n != 1u64 { fail lealone.common.syntax("selectivity expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Int(0i64) }
+        return lealone.common.Value.Int(50i64)
+    }
+    if sc_eq_ci(name, "length") || sc_eq_ci(name, "char_length") || sc_eq_ci(name, "character_length") {
+        if n != 1u64 { fail lealone.common.syntax("length expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        return match v {
+            lealone.common.Value.Text(s) => lealone.common.Value.Int(sc_char_count(s).to_i64()),
+            lealone.common.Value.Bytes(b) => lealone.common.Value.Int(b.len().to_i64()),
+            lealone.common.Value.Array(a) => lealone.common.Value.Int(a.len().to_i64()),
+            _ => lealone.common.Value.Int(sc_char_count(lealone.common.Value.to_text(v)).to_i64()),
+        }
+    }
+    if sc_eq_ci(name, "lower") || sc_eq_ci(name, "lcase") || sc_eq_ci(name, "upper") || sc_eq_ci(name, "ucase") {
+        if n != 1u64 { fail lealone.common.syntax("${name} expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        let up = sc_eq_ci(name, "upper") || sc_eq_ci(name, "ucase")
+        return lealone.common.Value.Text(sc_ascii_case(lealone.common.Value.to_text(v), up))
+    }
+    if sc_eq_ci(name, "plusone") {
+        if n != 1u64 { fail lealone.common.syntax("plusone expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        return lealone.common.Value.Int(sc_num_i64(sc_arg(args, 0u64)) + 1i64)
+    }
+    if sc_eq_ci(name, "plustwo") {
+        if n != 1u64 { fail lealone.common.syntax("plustwo expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        return lealone.common.Value.Int(sc_num_i64(sc_arg(args, 0u64)) + 2i64)
+    }
+    if sc_eq_ci(name, "abs") {
+        if n != 1u64 { fail lealone.common.syntax("abs expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        return match sc_parse_number(v) {
+            .Some(lealone.common.Value.Int(i)) => {
+                if i < 0i64 {
+                    if i == std.i64.MIN { fail lealone.common.numeric_range("numeric value out of range") }
+                    let r = -i
+                    if sc_in_i32(i) && !sc_in_i32(r) { fail lealone.common.numeric_range("numeric value out of range") }
+                    lealone.common.Value.Int(r)
+                } else {
+                    lealone.common.Value.Int(i)
+                }
+            },
+            .Some(lealone.common.Value.Real(f)) => if f < 0.0f64 { lealone.common.Value.Real(-f) } else { lealone.common.Value.Real(f) },
+            .Some(lealone.common.Value.Decimal { .. }) => lealone.common.decimal_abs(v.clone()),
+            _ => lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "coalesce") || sc_eq_ci(name, "ifnull") {
+        for i in 0..n {
+            let v = args[i].clone()
+            if !v.is_null() { return v }
+        }
+        return lealone.common.Value.Null
+    }
+    if sc_eq_ci(name, "nullif") {
+        if n != 2u64 { fail lealone.common.syntax("nullif expects 2 arguments") }
+        let a = sc_arg(args, 0u64)
+        let b = sc_arg(args, 1u64)
+        if a.is_null() { return lealone.common.Value.Null }
+        if !b.is_null() && compare_nonnull(a.clone(), b.clone()) == 0i64 { return lealone.common.Value.Null }
+        return a
+    }
+    if sc_eq_ci(name, "typeof") {
+        if n != 1u64 { fail lealone.common.syntax("typeof expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        return lealone.common.Value.Text(match v {
+            lealone.common.Value.Null => "null",
+            lealone.common.Value.Int(_) => "integer",
+            lealone.common.Value.Real(_) => "real",
+            lealone.common.Value.Decimal { .. } => "decimal",
+            lealone.common.Value.Bool(_) => "integer",
+            lealone.common.Value.Text(_) => "text",
+            lealone.common.Value.Bytes(_) => "blob",
+            lealone.common.Value.Enum { .. } => "enum",
+            lealone.common.Value.Array(_) => "array",
+        })
+    }
+    if sc_eq_ci(name, "trim") || sc_eq_ci(name, "ltrim") || sc_eq_ci(name, "rtrim") {
+        if n < 1u64 || n > 2u64 { fail lealone.common.syntax("${name} expects 1 or 2 arguments") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        let chars = if n == 2u64 {
+            let c = sc_arg(args, 1u64)
+            if c.is_null() { return lealone.common.Value.Null }
+            lealone.common.Value.to_text(c)
+        } else {
+            " \t\n\r"
+        }
+        let s = lealone.common.Value.to_text(v)
+        let left = !sc_eq_ci(name, "rtrim")
+        let right = !sc_eq_ci(name, "ltrim")
+        return lealone.common.Value.Text(sc_trim_side(s, left, right, chars))
+    }
+    if sc_eq_ci(name, "substr") || sc_eq_ci(name, "substring") || sc_eq_ci(name, "mid") {
+        if n < 2u64 || n > 3u64 { fail lealone.common.syntax("substr expects 2 or 3 arguments") }
+        let v = sc_arg(args, 0u64)
+        if n >= 2u64 && sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        if v.is_null() { return lealone.common.Value.Null }
+        let s = lealone.common.Value.to_text(v)
+        let total = s.len()
+        let mut_start = sc_num_i64(sc_arg(args, 1u64))
+        let mut_idx = 0u64
+        if mut_start > 0i64 {
+            mut_idx = (mut_start - 1i64).to_u64()
+        } else if mut_start < 0i64 {
+            let from_end = (-mut_start).to_u64()
+            mut_idx = if from_end >= total { 0u64 } else { total - from_end }
+        } else {
+            mut_idx = 0u64
+        }
+        if mut_idx > total { mut_idx = total }
+        let end = if n == 3u64 {
+            if sc_arg(args, 2u64).is_null() { return lealone.common.Value.Null }
+            let take = sc_num_i64(sc_arg(args, 2u64))
+            if take <= 0i64 { mut_idx } else {
+                let e = mut_idx + take.to_u64()
+                if e > total { total } else { e }
+            }
+        } else { total }
+        return lealone.common.Value.Text(sc_slice_str(s, mut_idx, end))
+    }
+    if sc_eq_ci(name, "instr") {
+        if n != 2u64 { fail lealone.common.syntax("instr expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let hay = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let needle = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        let pos = sc_find_sub(hay, needle)
+        if pos == u64.MAX { return lealone.common.Value.Int(0i64) }
+        return lealone.common.Value.Int((pos + 1u64).to_i64())
+    }
+    if sc_eq_ci(name, "round") {
+        if n < 1u64 || n > 2u64 { fail lealone.common.syntax("round expects 1 or 2 arguments") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        if n == 2u64 && sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let digits = if n == 2u64 { sc_num_i64(sc_arg(args, 1u64)) } else { 0i64 }
+        return sc_round_value(sc_arg(args, 0u64), digits, false)?
+    }
+    if sc_eq_ci(name, "replace") {
+        if n != 3u64 { fail lealone.common.syntax("replace expects 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() || sc_arg(args, 2u64).is_null() {
+            return lealone.common.Value.Null
+        }
+        let s = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let from = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        let to = lealone.common.Value.to_text(sc_arg(args, 2u64))
+        if from.len() == 0u64 { return lealone.common.Value.Text(s) }
+        return lealone.common.Value.Text(s.replace(from, to))
+    }
+    if sc_eq_ci(name, "octet_length") || sc_eq_ci(name, "length_bytes") {
+        if n != 1u64 { fail lealone.common.syntax("${name} expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        return match v {
+            lealone.common.Value.Bytes(b) => lealone.common.Value.Int(b.len().to_i64()),
+            lealone.common.Value.Text(s) => lealone.common.Value.Int(s.len().to_i64()),
+            _ => lealone.common.Value.Int(lealone.common.Value.to_text(v).len().to_i64()),
+        }
+    }
+    if sc_eq_ci(name, "hex") || sc_eq_ci(name, "rawtohex") {
+        if n != 1u64 { fail lealone.common.syntax("hex expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        let hexchars = "0123456789abcdef"
+        let out = ""
+        let raw: Vec<u8> = match v {
+            lealone.common.Value.Bytes(b) => b.clone(),
+            _ => {
+                let t = lealone.common.Value.to_text(v)
+                let rb: Vec<u8> = Vec.with_capacity(t.len())
+                for i in 0..t.len() { rb.push(t.byte(i)) }
+                rb
+            },
+        }
+        for i in 0..raw.len() {
+            let x = raw[i]
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(hexchars.byte(((x >> 4u8) & 15u8).to_u64()))
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            let two = std.bytes.Bytes.with_capacity(1u64)
+            two.push_byte(hexchars.byte((x & 15u8).to_u64()))
+            std.text.push(mut out, std.bytes.to_str(two.view_of()) ?? "")
+        }
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "unhex") || sc_eq_ci(name, "from_hex") || sc_eq_ci(name, "hextoraw") {
+        if n != 1u64 { fail lealone.common.syntax("${name} expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        let h = lealone.common.Value.to_text(v)
+        if h.len() % 2u64 != 0u64 { return lealone.common.Value.Null }
+        let out: Vec<u8> = Vec.with_capacity(h.len() / 2u64)
+        let i = 0u64
+        while i < h.len() {
+            let hi = match hex_char_val(h.byte(i)) { .Some(v) => v, .None => return lealone.common.Value.Null }
+            let lo = match hex_char_val(h.byte(i + 1u64)) { .Some(v) => v, .None => return lealone.common.Value.Null }
+            out.push(hi * 16u8 + lo)
+            i += 2u64
+        }
+        return lealone.common.Value.Bytes(out)
+    }
+    if sc_eq_ci(name, "to_blob") || sc_eq_ci(name, "stringtoutf8") {
+        if n != 1u64 { fail lealone.common.syntax("to_blob expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(v)
+        let out: Vec<u8> = Vec.with_capacity(t.len())
+        for i in 0..t.len() { out.push(t.byte(i)) }
+        return lealone.common.Value.Bytes(out)
+    }
+    if sc_eq_ci(name, "from_blob") || sc_eq_ci(name, "utf8tostring") {
+        if n != 1u64 { fail lealone.common.syntax("from_blob expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        return match v {
+            lealone.common.Value.Bytes(b) => lealone.common.Value.Text(std.bytes.to_str(b.view_of()) ?? ""),
+            _ => lealone.common.Value.Text(lealone.common.Value.to_text(v)),
+        }
+    }
+    if sc_eq_ci(name, "power") || sc_eq_ci(name, "pow") {
+        if n != 2u64 { fail lealone.common.syntax("${name} expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let base = sc_num_f64(sc_arg(args, 0u64))
+        let exp = sc_num_i64(sc_arg(args, 1u64))
+        let neg = exp < 0i64
+        let e = if neg { -exp } else { exp }
+        let acc = 1.0f64
+        for _ in 0..e.to_u64() { acc *= base }
+        return if neg { lealone.common.Value.Real(1.0f64 / acc) } else { lealone.common.Value.Real(acc) }
+    }
+    if sc_eq_ci(name, "sqrt") {
+        if n != 1u64 { fail lealone.common.syntax("sqrt expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let x = sc_num_f64(sc_arg(args, 0u64))
+        if x < 0.0f64 { return lealone.common.Value.Null }
+        return lealone.common.Value.Real(std.f64.sqrt(x))
+    }
+    if sc_eq_ci(name, "floor") {
+        if n != 1u64 { fail lealone.common.syntax("floor expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let x = sc_num_f64(sc_arg(args, 0u64))
+        let i = x.to_i64()
+        let f = i.to_f64()
+        let r = if f > x { i - 1i64 } else { i }
+        return lealone.common.Value.Real(r.to_f64())
+    }
+    if sc_eq_ci(name, "ceil") || sc_eq_ci(name, "ceiling") {
+        if n != 1u64 { fail lealone.common.syntax("${name} expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let x = sc_num_f64(sc_arg(args, 0u64))
+        let i = x.to_i64()
+        let f = i.to_f64()
+        let r = if f < x { i + 1i64 } else { i }
+        return lealone.common.Value.Real(r.to_f64())
+    }
+    if sc_eq_ci(name, "sign") {
+        if n != 1u64 { fail lealone.common.syntax("sign expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let x = sc_num_f64(sc_arg(args, 0u64))
+        return lealone.common.Value.Int(if x < 0.0f64 { -1i64 } else if x > 0.0f64 { 1i64 } else { 0i64 })
+    }
+    if sc_eq_ci(name, "mod") {
+        if n != 2u64 { fail lealone.common.syntax("mod expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let b = sc_num_i64(sc_arg(args, 1u64))
+        if b == 0i64 { fail lealone.common.division_by_zero("division by zero") }
+        return lealone.common.Value.Int(sc_num_i64(sc_arg(args, 0u64)) % b)
+    }
+    if sc_eq_ci(name, "greatest") || sc_eq_ci(name, "least") {
+        if n < 1u64 { fail lealone.common.syntax("${name} expects arguments") }
+        let best = sc_arg(args, 0u64)
+        if best.is_null() { return lealone.common.Value.Null }
+        for i in 1..n {
+            let v = sc_arg(args, i)
+            if v.is_null() { return lealone.common.Value.Null }
+            let c = compare_nonnull(v.clone(), best.clone())
+            if sc_eq_ci(name, "greatest") {
+                if c > 0i64 { best = v }
+            } else if c < 0i64 { best = v }
+        }
+        return best
+    }
+    if sc_eq_ci(name, "reverse") {
+        if n != 1u64 { fail lealone.common.syntax("reverse expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let rb = std.bytes.Bytes.with_capacity(t.len())
+        let i = t.len()
+        while i > 0u64 { i -= 1u64; rb.push_byte(t.byte(i)) }
+        return lealone.common.Value.Text(std.bytes.to_str(rb.view_of()) ?? "")
+    }
+    if sc_eq_ci(name, "repeat") {
+        if n != 2u64 { fail lealone.common.syntax("repeat expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let cnt = sc_num_i64(sc_arg(args, 1u64))
+        if cnt <= 0i64 { return lealone.common.Value.Text("".clone()) }
+        let out = ""
+        for _ in 0..cnt.to_u64() { std.text.push(mut out, t.clone()) }
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "left") || sc_eq_ci(name, "right") {
+        if n != 2u64 { fail lealone.common.syntax("${name} expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let cnt = sc_num_i64(sc_arg(args, 1u64))
+        if cnt <= 0i64 { return lealone.common.Value.Text("".clone()) }
+        let k = cnt.to_u64()
+        if k >= t.len() { return lealone.common.Value.Text(t) }
+        if sc_eq_ci(name, "left") {
+            return lealone.common.Value.Text(sc_slice_str(t, 0u64, k))
+        }
+        return lealone.common.Value.Text(sc_slice_str(t, t.len() - k, t.len()))
+    }
+    if sc_eq_ci(name, "lpad") || sc_eq_ci(name, "rpad") {
+        if n != 3u64 { fail lealone.common.syntax("${name} expects 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let width = sc_num_i64(sc_arg(args, 1u64))
+        let pad_s = if sc_arg(args, 2u64).is_null() { "".clone() } else { lealone.common.Value.to_text(sc_arg(args, 2u64)) }
+        if width <= 0i64 { return lealone.common.Value.Text("".clone()) }
+        let w = width.to_u64()
+        if t.len() >= w { return lealone.common.Value.Text(sc_slice_str(t, 0u64, w)) }
+        let pad_ch = if pad_s.len() > 0u64 { pad_s.byte(0u64) } else { ' ' }
+        let need = w - t.len()
+        let fill = ""
+        for _ in 0..need { sc_push_byte(mut fill, pad_ch) }
+        if sc_eq_ci(name, "lpad") {
+            let out = fill
+            std.text.push(mut out, t)
+            return lealone.common.Value.Text(out)
+        }
+        let out = t
+        std.text.push(mut out, fill)
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "concat_ws") {
+        if n < 1u64 { fail lealone.common.syntax("concat_ws expects arguments") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let sep = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let out = ""
+        let first = true
+        for i in 1..n {
+            let v = sc_arg(args, i)
+            if v.is_null() { continue }
+            if !first { std.text.push(mut out, sep.clone()) }
+            first = false
+            std.text.push(mut out, lealone.common.Value.to_text(v))
+        }
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "ascii") {
+        if n != 1u64 { fail lealone.common.syntax("ascii expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        if t.len() == 0u64 { return lealone.common.Value.Null }
+        return lealone.common.Value.Int(t.byte(0u64).to_i64())
+    }
+    if sc_eq_ci(name, "bit_length") {
+        if n != 1u64 { fail lealone.common.syntax("bit_length expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        return match v {
+            lealone.common.Value.Bytes(b) => lealone.common.Value.Int((b.len() * 8u64).to_i64()),
+            lealone.common.Value.Text(s) => lealone.common.Value.Int((s.len() * 8u64).to_i64()),
+            _ => lealone.common.Value.Int((lealone.common.Value.to_text(v).len() * 8u64).to_i64()),
+        }
+    }
+    if sc_eq_ci(name, "difference") {
+        if n != 2u64 { fail lealone.common.syntax("difference expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let a = sc_soundex(lealone.common.Value.to_text(sc_arg(args, 0u64)))
+        let b = sc_soundex(lealone.common.Value.to_text(sc_arg(args, 1u64)))
+        let eq = 0i64
+        for i in 0..4u64 {
+            if a.byte(i) == b.byte(i) { eq += 1i64 }
+        }
+        return lealone.common.Value.Int(eq)
+    }
+    if sc_eq_ci(name, "locate") || sc_eq_ci(name, "position") || sc_eq_ci(name, "charindex") {
+        if n < 2u64 || n > 3u64 { fail lealone.common.syntax("${name} expects 2 or 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let needle = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let hay = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        let start = if n == 3u64 { sc_num_i64(sc_arg(args, 2u64)) } else { 1i64 }
+        let s0 = if start < 1i64 { 0u64 } else { (start - 1i64).to_u64() }
+        if s0 >= hay.len() { return lealone.common.Value.Int(0i64) }
+        let sub = sc_slice_str(hay, s0, hay.len())
+        let pos = sc_find_sub(sub, needle)
+        return if pos == u64.MAX { lealone.common.Value.Int(0i64) } else { lealone.common.Value.Int((s0 + pos + 1u64).to_i64()) }
+    }
+    if sc_eq_ci(name, "nvl") {
+        if n != 2u64 { fail lealone.common.syntax("nvl expects 2 arguments") }
+        let a = sc_arg(args, 0u64)
+        if a.is_null() { return sc_arg(args, 1u64) }
+        return a
+    }
+    if sc_eq_ci(name, "nvl2") {
+        if n != 3u64 { fail lealone.common.syntax("nvl2 expects 3 arguments") }
+        if sc_arg(args, 0u64).is_null() { return sc_arg(args, 2u64) }
+        return sc_arg(args, 1u64)
+    }
+    if sc_eq_ci(name, "to_clob") || sc_eq_ci(name, "to_varchar") {
+        if n != 1u64 { fail lealone.common.syntax("${name} expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        return match v {
+            lealone.common.Value.Bytes(b) => lealone.common.Value.Text(std.bytes.to_str(b.view_of()) ?? ""),
+            _ => lealone.common.Value.Text(lealone.common.Value.to_text(v)),
+        }
+    }
+    if sc_eq_ci(name, "blob_concat") {
+        if n != 2u64 { fail lealone.common.syntax("blob_concat expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let a = match sc_arg(args, 0u64) {
+            lealone.common.Value.Bytes(b) => b.clone(),
+            _ => {
+                let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+                let rb: Vec<u8> = Vec.with_capacity(t.len())
+                for i in 0..t.len() { rb.push(t.byte(i)) }
+                rb
+            },
+        }
+        let b = match sc_arg(args, 1u64) {
+            lealone.common.Value.Bytes(b) => b.clone(),
+            _ => {
+                let t = lealone.common.Value.to_text(sc_arg(args, 1u64))
+                let rb: Vec<u8> = Vec.with_capacity(t.len())
+                for i in 0..t.len() { rb.push(t.byte(i)) }
+                rb
+            },
+        }
+        let out: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+        for i in 0..a.len() { out.push(a[i]) }
+        for i in 0..b.len() { out.push(b[i]) }
+        return lealone.common.Value.Bytes(out)
+    }
+    if sc_eq_ci(name, "blob_substr") || sc_eq_ci(name, "substr_bytes") {
+        if n < 2u64 || n > 3u64 { fail lealone.common.syntax("${name} expects 2 or 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let raw: Vec<u8> = match sc_arg(args, 0u64) {
+            lealone.common.Value.Bytes(b) => b.clone(),
+            _ => {
+                let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+                let rb: Vec<u8> = Vec.with_capacity(t.len())
+                for i in 0..t.len() { rb.push(t.byte(i)) }
+                rb
+            },
+        }
+        let total = raw.len()
+        let st = sc_num_i64(sc_arg(args, 1u64))
+        let start = if st > 0i64 {
+            (st - 1i64).to_u64()
+        } else if st < 0i64 {
+            let fe = (-st).to_u64()
+            if fe >= total { 0u64 } else { total - fe }
+        } else { 0u64 }
+        let s0 = if start > total { total } else { start }
+        let end = if n == 3u64 {
+            if sc_arg(args, 2u64).is_null() { return lealone.common.Value.Null }
+            let take = sc_num_i64(sc_arg(args, 2u64))
+            if take <= 0i64 { s0 } else {
+                let e = s0 + take.to_u64()
+                if e > total { total } else { e }
+            }
+        } else { total }
+        let out: Vec<u8> = Vec.with_capacity(end - s0)
+        for i in s0..end { out.push(raw[i]) }
+        return lealone.common.Value.Bytes(out)
+    }
+    if sc_eq_ci(name, "space") {
+        if n != 1u64 { fail lealone.common.syntax("space expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let cnt = sc_num_i64(sc_arg(args, 0u64))
+        if cnt <= 0i64 { return lealone.common.Value.Text("".clone()) }
+        let out = ""
+        for _ in 0..cnt.to_u64() { std.text.push(mut out, " ".clone()) }
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "bit_length") {
+        if n != 1u64 { fail lealone.common.syntax("bit_length expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        if v.is_null() { return lealone.common.Value.Null }
+        let bytes = match v {
+            lealone.common.Value.Bytes(b) => b.len(),
+            lealone.common.Value.Text(t) => t.len(),
+            _ => lealone.common.Value.to_text(v).len(),
+        }
+        return lealone.common.Value.Int((bytes * 8u64).to_i64())
+    }
+    if sc_eq_ci(name, "strcmp") {
+        if n != 2u64 { fail lealone.common.syntax("strcmp expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let a = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let b = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        let lim = if a.len() < b.len() { a.len() } else { b.len() }
+        for i in 0..lim {
+            if a.byte(i) < b.byte(i) { return lealone.common.Value.Int(-1i64) }
+            if a.byte(i) > b.byte(i) { return lealone.common.Value.Int(1i64) }
+        }
+        if a.len() < b.len() { return lealone.common.Value.Int(-1i64) }
+        if a.len() > b.len() { return lealone.common.Value.Int(1i64) }
+        return lealone.common.Value.Int(0i64)
+    }
+    if sc_eq_ci(name, "trunc") || sc_eq_ci(name, "truncate") {
+        if n < 1u64 || n > 2u64 { fail lealone.common.syntax("${name} expects 1 or 2 arguments") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        if n == 2u64 && sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let digits = if n == 2u64 { sc_num_i64(sc_arg(args, 1u64)) } else { 0i64 }
+        return sc_round_value(sc_arg(args, 0u64), digits, true)?
+    }
+    if sc_eq_ci(name, "pi") {
+        if n != 0u64 { fail lealone.common.syntax("pi expects no arguments") }
+        return lealone.common.Value.Real(3.141592653589793f64)
+    }
+    if sc_eq_ci(name, "char") {
+        if n != 1u64 { fail lealone.common.syntax("char expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let code = sc_num_i64(sc_arg(args, 0u64))
+        if code < 0i64 || code > 255i64 { return lealone.common.Value.Null }
+        let b = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(code.to_u8())
+        return lealone.common.Value.Text(std.bytes.to_str(b.view_of()) ?? "")
+    }
+    if sc_eq_ci(name, "unicode") {
+        if n != 1u64 { fail lealone.common.syntax("unicode expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        if t.len() == 0u64 { return lealone.common.Value.Null }
+        return lealone.common.Value.Int(t.byte(0u64).to_i64())
+    }
+    if sc_eq_ci(name, "bitand") || sc_eq_ci(name, "bitor") || sc_eq_ci(name, "bitxor") {
+        if n != 2u64 { fail lealone.common.syntax("${name} expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let a = sc_num_i64(sc_arg(args, 0u64))
+        let b = sc_num_i64(sc_arg(args, 1u64))
+        if sc_eq_ci(name, "bitand") { return lealone.common.Value.Int(a & b) }
+        if sc_eq_ci(name, "bitor") { return lealone.common.Value.Int(a | b) }
+        return lealone.common.Value.Int(a ^ b)
+    }
+    if sc_eq_ci(name, "year") || sc_eq_ci(name, "month") || sc_eq_ci(name, "day") || sc_eq_ci(name, "day_of_month")
+        || sc_eq_ci(name, "day_of_week") || sc_eq_ci(name, "day_of_year") || sc_eq_ci(name, "dayname")
+        || sc_eq_ci(name, "monthname") || sc_eq_ci(name, "quarter") || sc_eq_ci(name, "week")
+        || sc_eq_ci(name, "iso_year") || sc_eq_ci(name, "iso_week") || sc_eq_ci(name, "iso_day_of_week")
+        || sc_eq_ci(name, "hour") || sc_eq_ci(name, "minute") || sc_eq_ci(name, "second") {
+        if n != 1u64 { fail lealone.common.syntax("${name} expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        return match sc_eval_date_field(name.clone(), sc_arg(args, 0u64)) {
+            .Some(v) => v,
+            .None => lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "extract") {
+        if n != 2u64 { fail lealone.common.syntax("extract expects 2 arguments") }
+        if sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let field = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        return match sc_eval_date_field(field, sc_arg(args, 1u64)) {
+            .Some(v) => v,
+            .None => lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "dateadd") {
+        if n != 3u64 { fail lealone.common.syntax("dateadd expects 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() || sc_arg(args, 2u64).is_null() { return lealone.common.Value.Null }
+        let unit = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let amt = sc_num_i64(sc_arg(args, 1u64))
+        let t = lealone.common.Value.to_text(sc_arg(args, 2u64))
+        match sc_parse_date(t.clone()) {
+            .Some(ymd) => {
+                let mut_y = ymd.0
+                let mut_m = ymd.1
+                let mut_d = ymd.2
+                if sc_eq_ci(unit.clone(), "day") || sc_eq_ci(unit.clone(), "dd") {
+                    let z = sc_days_from_civil(mut_y, mut_m, mut_d) + amt
+                    let c = sc_civil_from_days(z)
+                    mut_y = c.0; mut_m = c.1; mut_d = c.2
+                } else if sc_eq_ci(unit.clone(), "week") || sc_eq_ci(unit.clone(), "wk") {
+                    let z = sc_days_from_civil(mut_y, mut_m, mut_d) + amt * 7i64
+                    let c = sc_civil_from_days(z)
+                    mut_y = c.0; mut_m = c.1; mut_d = c.2
+                } else if sc_eq_ci(unit.clone(), "month") || sc_eq_ci(unit.clone(), "mm") {
+                    let total = mut_y * 12i64 + (mut_m - 1i64) + amt
+                    mut_y = total / 12i64
+                    mut_m = total % 12i64 + 1i64
+                    if mut_m <= 0i64 { mut_m += 12i64; mut_y -= 1i64 }
+                    let maxd = sc_days_in_month(mut_y, mut_m)
+                    if mut_d > maxd { mut_d = maxd }
+                } else if sc_eq_ci(unit.clone(), "year") || sc_eq_ci(unit.clone(), "yyyy") {
+                    mut_y += amt
+                    let maxd = sc_days_in_month(mut_y, mut_m)
+                    if mut_d > maxd { mut_d = maxd }
+                } else {
+                    return lealone.common.Value.Null
+                }
+                return lealone.common.Value.Text("${sc_pad_num(mut_y, 4u64)}-${sc_pad_num(mut_m, 2u64)}-${sc_pad_num(mut_d, 2u64)}")
+            },
+            .None => return lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "datediff") {
+        if n != 3u64 { fail lealone.common.syntax("datediff expects 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() || sc_arg(args, 2u64).is_null() { return lealone.common.Value.Null }
+        let unit = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let a = sc_parse_date(lealone.common.Value.to_text(sc_arg(args, 1u64)))
+        let b = sc_parse_date(lealone.common.Value.to_text(sc_arg(args, 2u64)))
+        match (a, b) {
+            (Option.Some(da), Option.Some(db)) => {
+                if sc_eq_ci(unit.clone(), "year") || sc_eq_ci(unit.clone(), "yyyy") { return lealone.common.Value.Int(db.0 - da.0) }
+                if sc_eq_ci(unit.clone(), "month") || sc_eq_ci(unit.clone(), "mm") { return lealone.common.Value.Int((db.0 * 12i64 + db.1) - (da.0 * 12i64 + da.1)) }
+                let dd = sc_days_from_civil(db.0, db.1, db.2) - sc_days_from_civil(da.0, da.1, da.2)
+                if sc_eq_ci(unit.clone(), "week") || sc_eq_ci(unit.clone(), "wk") { return lealone.common.Value.Int(dd / 7i64) }
+                return lealone.common.Value.Int(dd)
+            },
+            _ => return lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "current_date") || sc_eq_ci(name, "curdate") {
+        return lealone.common.Value.Text("2024-01-02".clone())
+    }
+    if sc_eq_ci(name, "current_time") || sc_eq_ci(name, "curtime") {
+        return lealone.common.Value.Text("03:04:05".clone())
+    }
+    if sc_eq_ci(name, "current_timestamp") || sc_eq_ci(name, "now") {
+        let mut_digits = 3i64
+        if n == 1u64 { mut_digits = sc_num_i64(sc_arg(args, 0u64)) }
+        if mut_digits < 0i64 { mut_digits = 0i64 }
+        if mut_digits > 3i64 { mut_digits = 3i64 }
+        let frac = if mut_digits == 0i64 { "0".clone() }
+            else if mut_digits == 1i64 { "6".clone() }
+            else if mut_digits == 2i64 { "67".clone() }
+            else { "678".clone() }
+        return lealone.common.Value.Text("2024-01-02 03:04:05.${frac}")
+    }
+    if sc_eq_ci(name, "formatdatetime") {
+        if n < 2u64 || n > 4u64 { fail lealone.common.syntax("formatdatetime expects 2 to 4 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let fmt = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        let tz = if n >= 4u64 && !sc_arg(args, 3u64).is_null() { lealone.common.Value.to_text(sc_arg(args, 3u64)) } else { "GMT".clone() }
+        return match sc_format_datetime(t, fmt, tz) {
+            .Some(s) => lealone.common.Value.Text(s),
+            .None => lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "parsedatetime") {
+        if n < 2u64 || n > 4u64 { fail lealone.common.syntax("parsedatetime expects 2 to 4 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        return match sc_parse_datetime_tokens(t) {
+            .Some(s) => lealone.common.Value.Text(s),
+            .None => lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "insert") {
+        if n != 4u64 { fail lealone.common.syntax("insert expects 4 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() || sc_arg(args, 2u64).is_null() || sc_arg(args, 3u64).is_null() { return lealone.common.Value.Null }
+        let s0 = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let pos = sc_num_i64(sc_arg(args, 1u64))
+        let len = sc_num_i64(sc_arg(args, 2u64))
+        let repl = lealone.common.Value.to_text(sc_arg(args, 3u64))
+        let total = s0.len()
+        let start = if pos <= 1i64 { 0u64 } else if (pos - 1i64).to_u64() > total { total } else { (pos - 1i64).to_u64() }
+        let mut_end = if len <= 0i64 { start } else { let e = start + len.to_u64(); if e > total { total } else { e } }
+        let out = sc_slice_str(s0.clone(), 0u64, start)
+        std.text.push(mut out, repl)
+        std.text.push(mut out, sc_slice_str(s0, mut_end, total))
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "quote_ident") {
+        if n != 1u64 { fail lealone.common.syntax("quote_ident expects 1 argument") }
+        if sc_arg(args, 0u64).is_null() { return lealone.common.Value.Null }
+        let t = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let out = "\""
+        for i in 0..t.len() {
+            if t.byte(i) == '"' { std.text.push(mut out, "\"\"") }
+            else {
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                one.push_byte(t.byte(i))
+                std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            }
+        }
+        std.text.push(mut out, "\"")
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "regexp_replace") {
+        if n != 3u64 { fail lealone.common.syntax("regexp_replace expects 3 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() || sc_arg(args, 2u64).is_null() {
+            return lealone.common.Value.Null
+        }
+        let src = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let pat = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        let repl = lealone.common.Value.to_text(sc_arg(args, 2u64))
+        let out = ""
+        let i = 0u64
+        while i < src.len() {
+            if pat.len() > 0u64 && i + pat.len() <= src.len() {
+                let m = true
+                for j in 0..pat.len() {
+                    if src.byte(i + j) != pat.byte(j) { m = false }
+                }
+                if m {
+                    std.text.push(mut out, repl.clone())
+                    i += pat.len()
+                    continue
+                }
+            }
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(src.byte(i))
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            i += 1u64
+        }
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "concat") {
+        if n < 1u64 { fail lealone.common.syntax("concat expects at least 1 argument") }
+        let out = ""
+        let seen = false
+        for i in 0..n {
+            let v = args[i].clone()
+            if v.is_null() { continue }
+            seen = true
+            std.text.push(mut out, lealone.common.Value.to_text(v))
+        }
+        if !seen { return lealone.common.Value.Null }
+        return lealone.common.Value.Text(out)
+    }
+    if sc_eq_ci(name, "like_cs") {
+        if n != 2u64 { fail lealone.common.syntax("like_cs expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let s = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let p = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        return lealone.common.Value.Bool(sc_like_cs_match(s, p))
+    }
+    if sc_eq_ci(name, "regexp_match") {
+        if n != 2u64 { fail lealone.common.syntax("regexp_match expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let s = lealone.common.Value.to_text(sc_arg(args, 0u64))
+        let p = lealone.common.Value.to_text(sc_arg(args, 1u64))
+        return lealone.common.Value.Bool(sc_regex_find(s, p))
+    }
+    if sc_eq_ci(name, "regexp_match_ci") {
+        if n != 2u64 { fail lealone.common.syntax("regexp_match_ci expects 2 arguments") }
+        if sc_arg(args, 0u64).is_null() || sc_arg(args, 1u64).is_null() { return lealone.common.Value.Null }
+        let s = sc_lower_str(lealone.common.Value.to_text(sc_arg(args, 0u64)))
+        let p = sc_lower_str(lealone.common.Value.to_text(sc_arg(args, 1u64)))
+        return lealone.common.Value.Bool(sc_regex_find(s, p))
+    }
+    if sc_eq_ci(name, "array_length") {
+        if n != 1u64 { fail lealone.common.syntax("array_length expects 1 argument") }
+        let v = sc_arg(args, 0u64)
+        return match v {
+            lealone.common.Value.Array(a) => lealone.common.Value.Int(a.len().to_i64()),
+            _ => lealone.common.Value.Null,
+        }
+    }
+    if sc_eq_ci(name, "array_contains") {
+        if n != 2u64 { fail lealone.common.syntax("array_contains expects 2 arguments") }
+        let hay = sc_arg(args, 0u64)
+        let needle = sc_arg(args, 1u64)
+        return match hay {
+            lealone.common.Value.Array(a) => match needle {
+                lealone.common.Value.Array(ns) => {
+                    let all = true
+                    for i in 0..ns.len() {
+                        if !sc_array_contains_value(a.clone(), ns[i].clone()) { all = false }
+                    }
+                    lealone.common.Value.Bool(all)
+                },
+                _ => lealone.common.Value.Bool(sc_array_contains_value(a, needle)),
+            },
+            _ => lealone.common.Value.Bool(false),
+        }
+    }
+    fail lealone.common.function_not_found("unknown function: ${name}")
+}
+
+fn expr_has_agg(e: Expr) -> bool {
+    match e.clone() {
+        Expr.Compare { left, right, .. } => operand_has_agg(left.clone()) || operand_has_agg(right.clone()),
+        Expr.IsNull { left, .. } => operand_has_agg(left.clone()),
+        Expr.Like { left, pattern, escape, .. } => operand_has_agg(left.clone()) || operand_has_agg(pattern.clone()) || match escape { .Some(e) => operand_has_agg(e), .None => false },
+        Expr.InList { left, values, .. } => {
+            if operand_has_agg(left.clone()) { return true }
+            for i in 0..values.len() {
+                if operand_has_agg(values[i].clone()) { return true }
+            }
+            false
+        },
+        Expr.Between { left, low, high, .. } => {
+            operand_has_agg(left.clone()) || operand_has_agg(low.clone()) || operand_has_agg(high.clone())
+        },
+        Expr.Truthy { expr } => operand_has_agg(expr.clone()),
+        Expr.And { left, right } => expr_has_agg(left.clone()) || expr_has_agg(right.clone()),
+        Expr.Or { left, right } => expr_has_agg(left.clone()) || expr_has_agg(right.clone()),
+        Expr.Not { expr } => expr_has_agg(expr.clone()),
+        Expr.InSubquery { left, .. } => operand_has_agg(left.clone()),
+        Expr.Exists { .. } => false,
+        Expr.QuantifiedSubquery { left, .. } => operand_has_agg(left.clone()),
+    }
+}
+
+fn operand_has_agg(op: Operand) -> bool {
+    match op {
+        Operand.Aggregate { .. } => true,
+        Operand.Unary { expr, .. } => operand_has_agg(std.Box.get(expr)),
+        Operand.Binary { left, right, .. } => operand_has_agg(std.Box.get(left)) || operand_has_agg(std.Box.get(right)),
+        Operand.Func { args, .. } => {
+            for i in 0..args.len() {
+                if operand_has_agg(args[i].clone()) { return true }
+            }
+            false
+        },
+        Operand.Cast { expr, .. } => operand_has_agg(std.Box.get(expr)),
+        Operand.Case { whens, else_expr } => {
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                if expr_has_agg(std.Box.get(cb).clone()) || operand_has_agg(std.Box.get(vb).clone()) {
+                    return true
+                }
+            }
+            match else_expr {
+                .Some(eb) => operand_has_agg(std.Box.get(eb)),
+                .None => false,
+            }
+        },
+        Operand.BoolExpr { expr } => expr_has_agg(std.Box.get(expr).clone()),
+        _ => false,
+    }
+}
+
+fn operand_display(op: Operand) -> str {
+    match op {
+        Operand.Column { name } => name.clone(),
+        Operand.QualifiedColumn { table, name } => "${table}.${name}",
+        Operand.Aggregate { kind, column } => match kind {
+            AggKind.CountDistinct => "COUNT(DISTINCT ${column})",
+            AggKind.GroupConcat => "GROUP_CONCAT(${column})",
+            AggKind.BoolAnd => "BOOL_AND(${column})",
+            AggKind.BoolOr => "BOOL_OR(${column})",
+            AggKind.Median => "MEDIAN(${column})",
+            AggKind.Histogram => "HISTOGRAM(${column})",
+            AggKind.VarPop => "VAR_POP(${column})",
+            AggKind.VarSamp => "VAR_SAMP(${column})",
+            AggKind.StddevPop => "STDDEV_POP(${column})",
+            AggKind.StddevSamp => "STDDEV_SAMP(${column})",
+            AggKind.Count => "COUNT(${column})",
+            AggKind.Sum => "SUM(${column})",
+            AggKind.Min => "MIN(${column})",
+            AggKind.Max => "MAX(${column})",
+            AggKind.Avg => "AVG(${column})",
+        },
+        Operand.Literal { value } => lealone.common.Value.to_text(value),
+        Operand.Unary { op: _, expr } => "(-${operand_display(std.Box.get(expr))})",
+        Operand.Binary { op, left, right } => {
+            let sym = match op {
+                BinaryOp.Add => "+",
+                BinaryOp.Sub => "-",
+                BinaryOp.Mul => "*",
+                BinaryOp.Div => "/",
+                BinaryOp.Mod => "%",
+                BinaryOp.Concat => "||",
+            }
+            "(${operand_display(std.Box.get(left))} ${sym} ${operand_display(std.Box.get(right))})"
+        },
+        Operand.Func { name, args } => {
+            let out = "${name}("
+            for i in 0..args.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, operand_display(args[i].clone()))
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let tn = if type_spec.contains("(") { type_spec.clone() } else { match kind {
+                lealone.db.ColumnKind.Int => "INT".clone(),
+                lealone.db.ColumnKind.Real => "REAL".clone(),
+                lealone.db.ColumnKind.Text => "TEXT".clone(),
+                lealone.db.ColumnKind.Bool => "BOOL".clone(),
+                lealone.db.ColumnKind.Bytes => "BLOB".clone(),
+            } }
+            "CAST(${operand_display(std.Box.get(expr))} AS ${tn})"
+        },
+        Operand.Case { .. } => "CASE",
+        Operand.Subquery { .. } => "(SELECT ...)",
+        Operand.SequenceNext { name } => "NEXT VALUE FOR ${name}",
+        Operand.SequenceCurrent { name } => "CURRVAL(${name})",
+        Operand.Array { items } => {
+            let out = "("
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, operand_display(items[i].clone()))
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+        Operand.BoolExpr { .. } => "(boolean)",
+    }
+}

@@ -1,0 +1,178 @@
+/// INSERT ... ON CONFLICT DO NOTHING / ON DUPLICATE KEY UPDATE support.
+namespace lealone.sql;
+
+fn conflict_find_existing(
+    db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    tid: u64,
+    rt: lealone.db.RowType,
+    proposed: lealone.db.Row,
+) -> Option<lealone.db.Row> fails { lealone.common.DbError } {
+    let rows = db.scan(tx, tid)?
+    let pk_idxs = rt.primary_key_indices()
+    if pk_idxs.len() == 0u64 { return Option.None }
+    for i in 0..rows.len() {
+        let er = rows[i].clone()
+        let mut_same = true
+        for k in 0..pk_idxs.len() {
+            let idx = pk_idxs[k]
+            if idx >= er.values.len() || idx >= proposed.values.len() {
+                mut_same = false
+            } else {
+                let a = er.values[idx].clone()
+                let b = proposed.values[idx].clone()
+                if a.is_null() || b.is_null() || compare_nonnull(a, b) != 0i64 {
+                    mut_same = false
+                }
+            }
+        }
+        if mut_same { return Option.Some(er) }
+    }
+    let idxs = db.table_indexes(tid)?
+    for ii in 0..idxs.len() {
+        let idx = idxs[ii].clone()
+        if !idx.unique { continue }
+        for i in 0..rows.len() {
+            let er = rows[i].clone()
+            let mut_same = true
+            for ci in 0..idx.columns.len() {
+                let col = idx.columns[ci]
+                if col >= er.values.len() || col >= proposed.values.len() {
+                    mut_same = false
+                } else {
+                    let a = er.values[col].clone()
+                    let b = proposed.values[col].clone()
+                    if a.is_null() || b.is_null() || compare_nonnull(a, b) != 0i64 {
+                        mut_same = false
+                    }
+                }
+            }
+            if mut_same { return Option.Some(er) }
+        }
+    }
+    Option.None
+}
+
+fn exec_insert_conflict(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    table: str,
+    columns: Option<Vec<str>>,
+    rows: Vec<Vec<lealone.common.Value>>,
+    action: ConflictAction,
+) -> QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let tid = table_id_or_fail(db, table)?
+    let rt = match db.table_row_type(tid)? {
+        .Some(rt) => rt,
+        .None => fail lealone.common.not_found("table"),
+    }
+    let target: Vec<u64> = Vec.new()
+    let has_cols = columns is .Some(_)
+    if has_cols {
+        let names = match columns.clone() {
+            .Some(ns) => ns,
+            .None => Vec.new(),
+        }
+        for nm in names.clone() {
+            target.push(column_index_or_fail(rt.clone(), nm)?)
+        }
+    }
+    let tchecks = db.table_checks(tid)?
+    let changes = 0u64
+    for i in 0..rows.len() {
+        let provided = rows[i].clone()
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        if has_cols {
+            if provided.len() != target.len() {
+                fail lealone.common.constraint("value count does not match column list")
+            }
+            let base = defaults_row(rt.clone())
+            for v in base { vals.push(v.clone()) }
+            for j in 0..provided.len() {
+                vals[target[j]] = provided[j].clone()
+            }
+        } else {
+            if provided.len() != rt.column_count() {
+                fail lealone.common.constraint("row column count mismatch")
+            }
+            for v in provided.clone() { vals.push(v.clone()) }
+        }
+        let proposed = lealone.db.Row.new(vals)
+        let mut_duplicate = false
+        let _ = try {
+            check_row_constraints(rt.clone(), proposed.clone(), tchecks.clone())?
+            check_fk_row(db, s.tx, rt.clone(), proposed.clone())?
+            db.insert(mut s.tx, tid, proposed.clone())?
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => {
+                mut_duplicate = true
+            },
+            err => {
+                if s.auto_commit { db.rollback_session(mut s) }
+                fail err
+            },
+        }
+        if mut_duplicate {
+            match action.clone() {
+                ConflictAction.DoNothing => {},
+                ConflictAction.DoUpdate { assignments } => {
+                    let existing = match conflict_find_existing(db, s.tx, tid, rt.clone(), proposed.clone())? {
+                        .Some(r) => r,
+                        .None => fail lealone.common.duplicate("duplicate key on insert"),
+                    }
+                    let new_vals = existing.values.clone()
+                    let _ = try {
+                        for j in 0..assignments.len() {
+                            let cname = assignments[j].0.clone()
+                            let expr = assignments[j].1.clone()
+                            let nv = operand_value_row(rt.clone(), existing.clone(), expr)?
+                            let cidx = column_index_or_fail(rt.clone(), cname)?
+                            new_vals[cidx] = nv
+                        }
+                        for c in 0..rt.column_count() {
+                            let col = rt.columns[c].clone()
+                            if new_vals[c].is_null() && !col.nullable && !col.auto_increment {
+                                fail lealone.common.constraint("NOT NULL constraint failed: ${col.name}")
+                            }
+                        }
+                        let new_row = lealone.db.Row.new(new_vals)
+                        check_row_constraints(rt.clone(), new_row.clone(), tchecks.clone())?
+                        check_fk_row(db, s.tx, rt.clone(), new_row.clone())?
+                        let old_pk = lealone.db.primary_key_value(rt.clone(), existing.clone())?
+                        let _ = db.delete(mut s.tx, tid, old_pk)?
+                        db.insert(mut s.tx, tid, new_row.clone())?
+                        fire_triggers(mut db, mut s, table.clone(), "UPDATE".clone(), Option.Some(existing.clone()), Option.Some(new_row.clone()))?
+                    } catch {
+                        err => {
+                            if s.auto_commit { db.rollback_session(mut s) }
+                            fail err
+                        },
+                    }
+                    changes += 1u64
+                },
+                ConflictAction.Replace => {
+                    let existing = match conflict_find_existing(db, s.tx, tid, rt.clone(), proposed.clone())? {
+                        .Some(r) => r,
+                        .None => fail lealone.common.duplicate("duplicate key on insert"),
+                    }
+                    let _ = try {
+                        let old_pk = lealone.db.primary_key_value(rt.clone(), existing.clone())?
+                        let _ = db.delete(mut s.tx, tid, old_pk)?
+                        db.insert(mut s.tx, tid, proposed.clone())?
+                    } catch {
+                        err => {
+                            if s.auto_commit { db.rollback_session(mut s) }
+                            fail err
+                        },
+                    }
+                    changes += 1u64
+                },
+            }
+        } else {
+            fire_triggers(mut db, mut s, table.clone(), "INSERT".clone(), Option.None, Option.Some(proposed.clone()))?
+            changes += 1u64
+        }
+    }
+    if s.auto_commit { db.commit_session(mut s)? }
+    QueryResult { columns: Vec.new(), rows: Vec.new(), column_types: Vec.new(), changes }
+}

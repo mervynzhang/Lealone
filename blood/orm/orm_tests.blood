@@ -1,0 +1,903 @@
+namespace lealone.orm.tests;
+
+priv fn ot_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "ORM JSON helpers object array encode decode" {
+    let o = lealone.orm.json.json_object()
+    let o = lealone.orm.json.json_put(o, "name".clone(), std.json.Value.Str { value: "Ada".clone() })
+    let o = lealone.orm.json.json_put(o, "age".clone(), std.json.Value.from_i64(36i64))
+    let arr = lealone.orm.json.json_array(Vec.new())
+    let nested = lealone.orm.json.json_put(lealone.orm.json.json_object(), "items".clone(), arr)
+    let txt = lealone.orm.json.json_encode(nested)
+    assert txt == "{\"items\":[]}"
+    let enc = lealone.orm.json.json_encode(o)
+    let dec = lealone.orm.json.json_decode(enc)?
+    match lealone.orm.json.json_get(dec.clone(), "name".clone()) {
+        .Some(v) => assert lealone.orm.json.json_str(v) == Option.Some("Ada"),
+        .None => assert false,
+    }
+    match lealone.orm.json.json_get(dec.clone(), "age".clone()) {
+        .Some(v) => assert lealone.orm.json.json_i64(v) == Option.Some(36i64),
+        .None => assert false,
+    }
+    let bad = try {
+        lealone.orm.json.json_decode("{bad")?
+        false
+    } catch {
+        lealone.common.DbError.General { .. } => true,
+        _ => ?,
+    }
+    assert bad
+    let one = lealone.orm.json.json_put(lealone.orm.json.json_object(), "x".clone(), std.json.Value.Bool { value: true })
+    assert lealone.orm.json.json_encode(one) == "{\"x\":true}"
+}
+
+test "ORM ModelTable DDL and CRUD flow" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm1", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        props.push(lealone.orm.Property.new("score".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let table = lealone.orm.ModelTable.new("users".clone(), props)
+        let ddl = lealone.orm.ModelTable.create_sql(table.clone())
+        assert ddl == "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score INT)"
+        lealone.sql.execute(mut db, mut s, ddl)?
+        let base = lealone.orm.OrmModel.new(table.clone())
+        let m1 = lealone.orm.OrmModel.set(base.clone(), "id".clone(), lealone.common.Value.Int(1i64))
+        let m1 = lealone.orm.OrmModel.set(m1, "name".clone(), lealone.common.Value.Text("Ada".clone()))
+        let m1 = lealone.orm.OrmModel.set(m1, "score".clone(), lealone.common.Value.Int(90i64))
+        assert m1.insert(mut db, mut s)?.changes == 1u64
+        let m2 = lealone.orm.OrmModel.set(base.clone(), "id".clone(), lealone.common.Value.Int(2i64))
+        let m2 = lealone.orm.OrmModel.set(m2, "name".clone(), lealone.common.Value.Text("Bob".clone()))
+        let m2 = lealone.orm.OrmModel.set(m2, "score".clone(), lealone.common.Value.Int(70i64))
+        assert m2.insert(mut db, mut s)?.changes == 1u64
+        let found = lealone.orm.ModelTable.find_by_id(table.clone(), mut db, mut s, lealone.common.Value.Int(1i64))?
+        match found {
+            .Some(f) => {
+                assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(f, "name".clone())) == "Ada"
+                assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(f, "score".clone())) == "90"
+            },
+            .None => assert false,
+        }
+        let q = lealone.orm.OrmModel.order_by(
+            lealone.orm.OrmModel.limit(
+                lealone.orm.OrmModel.where_op(base.clone(), "score".clone(), ">".clone(), lealone.common.Value.Int(50i64)),
+                2u64),
+            "score".clone(), true)
+        let rows = lealone.orm.OrmModel.find(q, mut db, mut s)?
+        assert rows.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(rows[0].clone(), "name".clone())) == "Ada"
+        let upd = lealone.orm.OrmModel.set(base.clone(), "id".clone(), lealone.common.Value.Int(1i64))
+        let upd = lealone.orm.OrmModel.set(upd, "name".clone(), lealone.common.Value.Text("Alice".clone()))
+        let upd = lealone.orm.OrmModel.set(upd, "score".clone(), lealone.common.Value.Int(95i64))
+        assert upd.update_by_id(mut db, mut s, "id".clone(), lealone.common.Value.Int(1i64))?.changes == 1u64
+        let after = lealone.sql.execute(mut db, mut s, "SELECT name, score FROM users WHERE id = 1")?
+        assert ot_text(after, 0u64, 0u64) == "Alice" && ot_text(after, 0u64, 1u64) == "95"
+        assert upd.delete_by_id(mut db, mut s, "id".clone(), lealone.common.Value.Int(2i64))?.changes == 1u64
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM users")?
+        assert ot_text(cnt, 0u64, 0u64) == "1"
+        let json = lealone.orm.OrmModel.to_json(upd.clone())
+        let back = lealone.orm.OrmModel.from_json(table.clone(), json)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back, "name".clone())) == "Alice"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back, "id".clone())) == "1"
+        db.close()
+    }
+}
+
+test "ORM has_many belongs_to relations and where_in" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm2", lealone.common.default_config())
+        let s = db.create_session()
+        let dprops: Vec<lealone.orm.Property> = Vec.new()
+        dprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        dprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let dept = lealone.orm.ModelTable.new("dept".clone(), dprops)
+        let eprops: Vec<lealone.orm.Property> = Vec.new()
+        eprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        eprops.push(lealone.orm.Property.new("dept_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        eprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let emp = lealone.orm.ModelTable.new("emp".clone(), eprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(dept.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(emp.clone()))?
+        let d1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let d1 = lealone.orm.OrmModel.set(d1, "name".clone(), lealone.common.Value.Text("eng".clone()))
+        let d1 = d1.insert(mut db, mut s)?
+        let d2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let d2 = lealone.orm.OrmModel.set(d2, "name".clone(), lealone.common.Value.Text("sales".clone()))
+        let _ = d2.insert(mut db, mut s)?
+        let e1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let e1 = lealone.orm.OrmModel.set(e1, "dept_id".clone(), lealone.common.Value.Int(1i64))
+        let e1 = lealone.orm.OrmModel.set(e1, "name".clone(), lealone.common.Value.Text("a".clone()))
+        let _ = e1.insert(mut db, mut s)?
+        let e2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let e2 = lealone.orm.OrmModel.set(e2, "dept_id".clone(), lealone.common.Value.Int(1i64))
+        let e2 = lealone.orm.OrmModel.set(e2, "name".clone(), lealone.common.Value.Text("b".clone()))
+        let _ = e2.insert(mut db, mut s)?
+        let e3 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(3i64))
+        let e3 = lealone.orm.OrmModel.set(e3, "dept_id".clone(), lealone.common.Value.Int(2i64))
+        let e3 = lealone.orm.OrmModel.set(e3, "name".clone(), lealone.common.Value.Text("c".clone()))
+        let _ = e3.insert(mut db, mut s)?
+        let parent = match lealone.orm.ModelTable.find_by_id(dept.clone(), mut db, mut s, lealone.common.Value.Int(1i64))? {
+            .Some(m) => m,
+            .None => { assert false; lealone.orm.OrmModel.new(dept.clone()) },
+        }
+        let children = lealone.orm.ModelTable.has_many(dept.clone(), parent, emp.clone(), "dept_id".clone(), mut db, mut s)?
+        assert children.len() == 2u64
+        let belong = lealone.orm.ModelTable.belongs_to(e3.clone(), dept.clone(), "dept_id".clone(), mut db, mut s)?
+        match belong {
+            .Some(d) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(d, "name".clone())) == "sales",
+            .None => assert false,
+        }
+        let ids: Vec<lealone.common.Value> = Vec.new()
+        ids.push(lealone.common.Value.Int(2i64))
+        ids.push(lealone.common.Value.Int(3i64))
+        let q = lealone.orm.OrmModel.where_in(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), ids)
+        let list = lealone.orm.OrmModel.find(q, mut db, mut s)?
+        assert list.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(list[0].clone(), "name".clone())) == "b"
+        db.close()
+    }
+}
+
+test "ORM cascade transactions save and many_to_many" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm3", lealone.common.default_config())
+        let s = db.create_session()
+        let dprops: Vec<lealone.orm.Property> = Vec.new()
+        dprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        dprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let dept = lealone.orm.ModelTable.new("dept".clone(), dprops)
+        let eprops: Vec<lealone.orm.Property> = Vec.new()
+        eprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        eprops.push(lealone.orm.Property.new("dept_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        eprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let emp = lealone.orm.ModelTable.new("emp".clone(), eprops)
+        let pprops: Vec<lealone.orm.Property> = Vec.new()
+        pprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        pprops.push(lealone.orm.Property.new("title".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let proj = lealone.orm.ModelTable.new("project".clone(), pprops)
+        let jprops: Vec<lealone.orm.Property> = Vec.new()
+        jprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        jprops.push(lealone.orm.Property.new("emp_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        jprops.push(lealone.orm.Property.new("project_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let proj_emp = lealone.orm.ModelTable.new("emp_project".clone(), jprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(dept.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(emp.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(proj.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(proj_emp.clone()))?
+        let d10 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(10i64))
+        let d10 = lealone.orm.OrmModel.set(d10, "name".clone(), lealone.common.Value.Text("ops".clone()))
+        let c1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let c1 = lealone.orm.OrmModel.set(c1, "name".clone(), lealone.common.Value.Text("a".clone()))
+        let c2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let c2 = lealone.orm.OrmModel.set(c2, "name".clone(), lealone.common.Value.Text("b".clone()))
+        let kids: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids.push(c1.clone())
+        kids.push(c2.clone())
+        let inserted = lealone.orm.ModelTable.insert_cascade(d10.clone(), kids.clone(), "dept_id".clone(), mut db, mut s)?
+        assert inserted == 2u64
+        let children = lealone.orm.ModelTable.has_many(dept.clone(), d10.clone(), emp.clone(), "dept_id".clone(), mut db, mut s)?
+        assert children.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(children[0].clone(), "dept_id".clone())) == "10"
+        // rollback on duplicate child
+        let d11 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(11i64))
+        let d11 = lealone.orm.OrmModel.set(d11, "name".clone(), lealone.common.Value.Text("bad".clone()))
+        let dup_kids: Vec<lealone.orm.OrmModel> = Vec.new()
+        dup_kids.push(c1.clone())
+        let rollback_ok = try {
+            let _ = lealone.orm.ModelTable.insert_cascade(d11, dup_kids, "dept_id".clone(), mut db, mut s)?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert rollback_ok
+        assert lealone.orm.ModelTable.find_by_id(dept.clone(), mut db, mut s, lealone.common.Value.Int(11i64))? is .None
+        // save upsert
+        let d20 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(20i64))
+        let d20 = lealone.orm.OrmModel.set(d20, "name".clone(), lealone.common.Value.Text("x".clone()))
+        assert d20.clone().save(mut db, mut s)? == 1u64
+        let d20u = lealone.orm.OrmModel.set(d20, "name".clone(), lealone.common.Value.Text("y".clone()))
+        assert d20u.save(mut db, mut s)? == 1u64
+        let d20f = lealone.orm.ModelTable.find_by_id(dept.clone(), mut db, mut s, lealone.common.Value.Int(20i64))?
+        match d20f {
+            .Some(m) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(m, "name".clone())) == "y",
+            .None => assert false,
+        }
+        // many-to-many
+        let p1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(proj.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let p1 = lealone.orm.OrmModel.set(p1, "title".clone(), lealone.common.Value.Text("p1".clone()))
+        let _ = p1.insert(mut db, mut s)?
+        let p2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(proj.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let p2 = lealone.orm.OrmModel.set(p2, "title".clone(), lealone.common.Value.Text("p2".clone()))
+        let _ = p2.insert(mut db, mut s)?
+        let j1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(proj_emp.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let j1 = lealone.orm.OrmModel.set(j1, "emp_id".clone(), lealone.common.Value.Int(1i64))
+        let j1 = lealone.orm.OrmModel.set(j1, "project_id".clone(), lealone.common.Value.Int(1i64))
+        let _ = j1.insert(mut db, mut s)?
+        let j2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(proj_emp.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let j2 = lealone.orm.OrmModel.set(j2, "emp_id".clone(), lealone.common.Value.Int(1i64))
+        let j2 = lealone.orm.OrmModel.set(j2, "project_id".clone(), lealone.common.Value.Int(2i64))
+        let _ = j2.insert(mut db, mut s)?
+        let e1 = match lealone.orm.ModelTable.find_by_id(emp.clone(), mut db, mut s, lealone.common.Value.Int(1i64))? {
+            .Some(m) => m,
+            .None => { assert false; lealone.orm.OrmModel.new(emp.clone()) },
+        }
+        let projects = lealone.orm.ModelTable.many_to_many(e1, emp.clone(), proj_emp.clone(), "emp_id".clone(), "project_id".clone(), proj.clone(), mut db, mut s)?
+        assert projects.len() == 2u64
+        // delete cascade
+        let deleted = lealone.orm.ModelTable.delete_cascade(dept.clone(), d10.clone(), emp.clone(), "dept_id".clone(), mut db, mut s)?
+        assert deleted == 3u64
+        let after = lealone.orm.ModelTable.has_many(dept.clone(), d10, emp.clone(), "dept_id".clone(), mut db, mut s)?
+        assert after.len() == 0u64
+        assert lealone.orm.ModelTable.find_by_id(dept, mut db, mut s, lealone.common.Value.Int(10i64))? is .None
+        db.close()
+    }
+}
+
+test "ORM batch transactions insert delete save" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm4", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let t = lealone.orm.ModelTable.new("bt".clone(), props)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(t.clone()))?
+        let items: Vec<lealone.orm.OrmModel> = Vec.new()
+        for i in 0..3 {
+            let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int((i + 1u64).to_i64()))
+            let m = lealone.orm.OrmModel.set(m, "name".clone(), lealone.common.Value.Text("n${i}".clone()))
+            items.push(m)
+        }
+        assert lealone.orm.ModelTable.insert_batch(t.clone(), items.clone(), mut db, mut s)? == 3u64
+        let cnt = lealone.orm.OrmModel.count(lealone.orm.OrmModel.new(t.clone()), mut db, mut s)?
+        assert cnt == 3u64
+        // duplicate batch rolls back all inserts
+        let bad: Vec<lealone.orm.OrmModel> = Vec.new()
+        let m4 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(4i64))
+        let m4 = lealone.orm.OrmModel.set(m4, "name".clone(), lealone.common.Value.Text("n4".clone()))
+        bad.push(m4.clone())
+        let dup = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        bad.push(dup)
+        let failed = try {
+            lealone.orm.ModelTable.insert_batch(t.clone(), bad, mut db, mut s)?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        let after = lealone.orm.ModelTable.find_by_id(t.clone(), mut db, mut s, lealone.common.Value.Int(4i64))?
+        assert after is .None
+        // save batch updates + inserts
+        let ups: Vec<lealone.orm.OrmModel> = Vec.new()
+        let u1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let u1 = lealone.orm.OrmModel.set(u1, "name".clone(), lealone.common.Value.Text("updated".clone()))
+        let u2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(5i64))
+        let u2 = lealone.orm.OrmModel.set(u2, "name".clone(), lealone.common.Value.Text("n5".clone()))
+        ups.push(u1)
+        ups.push(u2)
+        assert lealone.orm.ModelTable.save_batch(ups, mut db, mut s)? == 2u64
+        let f1 = lealone.orm.ModelTable.find_by_id(t.clone(), mut db, mut s, lealone.common.Value.Int(1i64))?
+        match f1 { .Some(m) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(m, "name".clone())) == "updated", .None => assert false }
+        let ids: Vec<lealone.common.Value> = Vec.new()
+        ids.push(lealone.common.Value.Int(2i64))
+        ids.push(lealone.common.Value.Int(3i64))
+        assert lealone.orm.ModelTable.delete_batch(t.clone(), ids, mut db, mut s)? == 2u64
+        assert lealone.orm.OrmModel.count(lealone.orm.OrmModel.new(t.clone()), mut db, mut s)? == 2u64
+        db.close()
+    }
+}
+
+test "ORM update_cascade transaction" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm5", lealone.common.default_config())
+        let s = db.create_session()
+        let dp: Vec<lealone.orm.Property> = Vec.new()
+        dp.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        dp.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let dept = lealone.orm.ModelTable.new("dept".clone(), dp)
+        let ep: Vec<lealone.orm.Property> = Vec.new()
+        ep.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        ep.push(lealone.orm.Property.new("dept_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        ep.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let emp = lealone.orm.ModelTable.new("emp".clone(), ep)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(dept.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(emp.clone()))?
+        let d = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let d = lealone.orm.OrmModel.set(d, "name".clone(), lealone.common.Value.Text("old".clone()))
+        let _ = d.insert(mut db, mut s)?
+        let c = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let c = lealone.orm.OrmModel.set(c, "name".clone(), lealone.common.Value.Text("c".clone()))
+        let _ = c.insert(mut db, mut s)?
+        let d2 = lealone.orm.OrmModel.set(d.clone(), "name".clone(), lealone.common.Value.Text("new".clone()))
+        let kids: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids.push(c.clone())
+        let changed = lealone.orm.ModelTable.update_cascade(dept.clone(), d2, emp.clone(), kids, "dept_id".clone(), mut db, mut s)?
+        assert changed == 2u64
+        let df = lealone.orm.ModelTable.find_by_id(dept.clone(), mut db, mut s, lealone.common.Value.Int(1i64))?
+        match df { .Some(m) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(m, "name".clone())) == "new", .None => assert false }
+        let cf = lealone.orm.ModelTable.find_by_id(emp.clone(), mut db, mut s, lealone.common.Value.Int(1i64))?
+        match cf { .Some(m) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(m, "dept_id".clone())) == "1", .None => assert false }
+        db.close()
+    }
+}
+
+test "ORM delete_set_null cascade strategy" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm6", lealone.common.default_config())
+        let s = db.create_session()
+        let dp: Vec<lealone.orm.Property> = Vec.new()
+        dp.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        let dept = lealone.orm.ModelTable.new("dept".clone(), dp)
+        let ep: Vec<lealone.orm.Property> = Vec.new()
+        ep.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        ep.push(lealone.orm.Property.new("dept_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let emp = lealone.orm.ModelTable.new("emp".clone(), ep)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(dept.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(emp.clone()))?
+        let d = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let _ = d.insert(mut db, mut s)?
+        let c = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let c = lealone.orm.OrmModel.set(c, "dept_id".clone(), lealone.common.Value.Int(1i64))
+        let _ = c.insert(mut db, mut s)?
+        let changed = lealone.orm.ModelTable.delete_set_null(dept.clone(), d, emp.clone(), "dept_id".clone(), mut db, mut s)?
+        assert changed == 2u64
+        let cf = lealone.orm.ModelTable.find_by_id(emp.clone(), mut db, mut s, lealone.common.Value.Int(1i64))?
+        match cf { .Some(m) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(m, "dept_id".clone())) == "NULL", .None => assert false }
+        assert lealone.orm.ModelTable.find_by_id(dept, mut db, mut s, lealone.common.Value.Int(1i64))? is .None
+        db.close()
+    }
+}
+
+test "ORM find_all count and delete_where_eq" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm7", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let t = lealone.orm.ModelTable.new("dw".clone(), props)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(t.clone()))?
+        let m1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let m1 = lealone.orm.OrmModel.set(m1, "name".clone(), lealone.common.Value.Text("a".clone()))
+        let m2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let m2 = lealone.orm.OrmModel.set(m2, "name".clone(), lealone.common.Value.Text("a".clone()))
+        let m3 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t.clone()), "id".clone(), lealone.common.Value.Int(3i64))
+        let m3 = lealone.orm.OrmModel.set(m3, "name".clone(), lealone.common.Value.Text("b".clone()))
+        let items: Vec<lealone.orm.OrmModel> = Vec.new()
+        items.push(m1)
+        items.push(m2)
+        items.push(m3)
+        let _ = lealone.orm.ModelTable.insert_batch(t.clone(), items, mut db, mut s)?
+        assert lealone.orm.ModelTable.count(t.clone(), mut db, mut s)? == 3u64
+        assert lealone.orm.ModelTable.delete_where_eq(t.clone(), "name".clone(), lealone.common.Value.Text("a".clone()), mut db, mut s)? == 2u64
+        let rest = lealone.orm.ModelTable.find_all(t.clone(), mut db, mut s)?
+        assert rest.len() == 1u64 && lealone.common.Value.to_text(lealone.orm.OrmModel.get(rest[0].clone(), "id".clone())) == "3"
+        db.close()
+    }
+}
+
+test "ORM has_many_ordered relation ordering" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm8", lealone.common.default_config())
+        let s = db.create_session()
+        let dp: Vec<lealone.orm.Property> = Vec.new()
+        dp.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        let dept = lealone.orm.ModelTable.new("dept".clone(), dp)
+        let ep: Vec<lealone.orm.Property> = Vec.new()
+        ep.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        ep.push(lealone.orm.Property.new("dept_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let emp = lealone.orm.ModelTable.new("emp".clone(), ep)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(dept.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(emp.clone()))?
+        let d = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let _ = d.insert(mut db, mut s)?
+        for i in 1..=3u64 {
+            let c = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(i.to_i64()))
+            let c = lealone.orm.OrmModel.set(c, "dept_id".clone(), lealone.common.Value.Int(1i64))
+            let _ = c.insert(mut db, mut s)?
+        }
+        let kids = lealone.orm.ModelTable.has_many_ordered(dept.clone(), d, emp.clone(), "dept_id".clone(), "id".clone(), true, mut db, mut s)?
+        assert kids.len() == 3u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(kids[0].clone(), "id".clone())) == "3"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(kids[2].clone(), "id".clone())) == "1"
+        db.close()
+    }
+}
+
+test "ORM pair_join returns matched model pairs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm9", lealone.common.default_config())
+        let s = db.create_session()
+        let dp: Vec<lealone.orm.Property> = Vec.new()
+        dp.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        dp.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let dept = lealone.orm.ModelTable.new("dept".clone(), dp)
+        let ep: Vec<lealone.orm.Property> = Vec.new()
+        ep.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        ep.push(lealone.orm.Property.new("dept_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        ep.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let emp = lealone.orm.ModelTable.new("emp".clone(), ep)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(dept.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(emp.clone()))?
+        let d1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(dept.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let d1 = lealone.orm.OrmModel.set(d1, "name".clone(), lealone.common.Value.Text("eng".clone()))
+        let _ = d1.insert(mut db, mut s)?
+        let e1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let e1 = lealone.orm.OrmModel.set(e1, "dept_id".clone(), lealone.common.Value.Int(1i64))
+        let e1 = lealone.orm.OrmModel.set(e1, "name".clone(), lealone.common.Value.Text("a".clone()))
+        let _ = e1.insert(mut db, mut s)?
+        let e2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(emp.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let e2 = lealone.orm.OrmModel.set(e2, "dept_id".clone(), lealone.common.Value.Int(1i64))
+        let e2 = lealone.orm.OrmModel.set(e2, "name".clone(), lealone.common.Value.Text("b".clone()))
+        let _ = e2.insert(mut db, mut s)?
+        let pairs = lealone.orm.ModelTable.pair_join(dept.clone(), emp.clone(), "id".clone(), "dept_id".clone(), mut db, mut s)?
+        assert pairs.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(pairs[0].0.clone(), "name".clone())) == "eng"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(pairs[0].1.clone(), "name".clone())) == "a"
+        db.close()
+    }
+}
+
+test "ORM collection and array properties json roundtrip" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_col1", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f1".clone(), lealone.orm.ColumnKind.Text, false, true), "list<int>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f2".clone(), lealone.orm.ColumnKind.Text, false, true), "set<varchar>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f3".clone(), lealone.orm.ColumnKind.Text, false, true), "map<int,varchar>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("phones".clone(), lealone.orm.ColumnKind.Text, false, true), "list<int>".clone()))
+        let table = lealone.orm.ModelTable.new("cprops".clone(), props)
+        let ddl = lealone.orm.ModelTable.create_sql(table.clone())
+        assert ddl.contains("f1 list<int>") && ddl.contains("f2 set<varchar>") && ddl.contains("f3 map<int,varchar>")
+        lealone.sql.execute(mut db, mut s, ddl)?
+        let f1: Vec<lealone.common.Value> = Vec.new()
+        f1.push(lealone.common.Value.Int(100i64)); f1.push(lealone.common.Value.Int(200i64))
+        let f2: Vec<lealone.common.Value> = Vec.new()
+        f2.push(lealone.common.Value.Text("abc".clone())); f2.push(lealone.common.Value.Text("def".clone()))
+        let p1: Vec<lealone.common.Value> = Vec.new()
+        p1.push(lealone.common.Value.Int(10i64)); p1.push(lealone.common.Value.Text("a".clone()))
+        let p2: Vec<lealone.common.Value> = Vec.new()
+        p2.push(lealone.common.Value.Int(20i64)); p2.push(lealone.common.Value.Text("b".clone()))
+        let f3: Vec<lealone.common.Value> = Vec.new()
+        f3.push(lealone.common.Value.Array(p1)); f3.push(lealone.common.Value.Array(p2))
+        let phones: Vec<lealone.common.Value> = Vec.new()
+        phones.push(lealone.common.Value.Int(1i64)); phones.push(lealone.common.Value.Int(2i64)); phones.push(lealone.common.Value.Int(3i64))
+        let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(table.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let m = lealone.orm.OrmModel.set(m, "f1".clone(), lealone.common.Value.Array(f1))
+        let m = lealone.orm.OrmModel.set(m, "f2".clone(), lealone.common.Value.Array(f2))
+        let m = lealone.orm.OrmModel.set(m, "f3".clone(), lealone.common.Value.Array(f3))
+        let m = lealone.orm.OrmModel.set(m, "phones".clone(), lealone.common.Value.Array(phones))
+        assert m.insert(mut db, mut s)?.changes == 1u64
+        let found = match lealone.orm.ModelTable.find_by_id(table.clone(), mut db, mut s, lealone.common.Value.Int(1i64))? {
+            .Some(f) => f,
+            .None => { assert false; m.clone() },
+        }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "f1".clone())) == "[100,200]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "f2".clone())) == "[abc,def]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "f3".clone())) == "[[10,a],[20,b]]"
+        let json = lealone.orm.OrmModel.encode(found.clone())
+        assert json.contains("\"f1\":[100,200]") && json.contains("\"phones\":[1,2,3]")
+        let back = lealone.orm.OrmModel.decode(table, json)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f1".clone())) == "[100,200]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f2".clone())) == "[abc,def]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f3".clone())) == "[[10,a],[20,b]]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back, "phones".clone())) == "[1,2,3]"
+        db.close()
+    }
+}
+
+test "ORM join children parents with children save cascade delete children" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_rel1", lealone.common.default_config())
+        let s = db.create_session()
+        let cprops: Vec<lealone.orm.Property> = Vec.new()
+        cprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        cprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let customer = lealone.orm.ModelTable.new("customer".clone(), cprops)
+        let oprops: Vec<lealone.orm.Property> = Vec.new()
+        oprops.push(lealone.orm.Property.new("order_id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        oprops.push(lealone.orm.Property.new("customer_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        oprops.push(lealone.orm.Property.new("amount".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let orders = lealone.orm.ModelTable.new("orders".clone(), oprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(customer.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(orders.clone()))?
+        let c1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let c1 = lealone.orm.OrmModel.set(c1, "name".clone(), lealone.common.Value.Text("c1".clone()))
+        let o1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "order_id".clone(), lealone.common.Value.Int(2001i64)), "amount".clone(), lealone.common.Value.Int(10i64))
+        let o2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "order_id".clone(), lealone.common.Value.Int(2002i64)), "amount".clone(), lealone.common.Value.Int(20i64))
+        let kids1: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids1.push(o1); kids1.push(o2)
+        assert lealone.orm.ModelTable.insert_cascade(c1, kids1, "customer_id".clone(), mut db, mut s)? == 2u64
+        let c2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(2i64))
+        let c2 = lealone.orm.OrmModel.set(c2, "name".clone(), lealone.common.Value.Text("c2".clone()))
+        let o3 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "order_id".clone(), lealone.common.Value.Int(2003i64)), "amount".clone(), lealone.common.Value.Int(30i64))
+        let kids2: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids2.push(o3)
+        assert lealone.orm.ModelTable.insert_cascade(c2, kids2, "customer_id".clone(), mut db, mut s)? == 1u64
+        let c3 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(3i64))
+        let c3 = lealone.orm.OrmModel.set(c3, "name".clone(), lealone.common.Value.Text("c3".clone()))
+        let _ = c3.insert(mut db, mut s)?
+        let pairs = lealone.orm.ModelTable.join_children(customer.clone(), orders.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?
+        assert pairs.len() == 2u64
+        let total_kids = pairs[0].1.len() + pairs[1].1.len()
+        assert total_kids == 3u64
+        assert (pairs[0].1.len() == 2u64 && pairs[1].1.len() == 1u64) || (pairs[0].1.len() == 1u64 && pairs[1].1.len() == 2u64)
+        let allp = lealone.orm.ModelTable.parents_with_children(customer.clone(), orders.clone(), "customer_id".clone(), mut db, mut s)?
+        assert allp.len() == 3u64
+        let zero = 0u64
+        for i in 0..allp.len() { if allp[i].1.len() == 0u64 { zero += 1u64 } }
+        assert zero == 1u64
+        let c4 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(4i64))
+        let c4 = lealone.orm.OrmModel.set(c4, "name".clone(), lealone.common.Value.Text("c4".clone()))
+        let o4 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "order_id".clone(), lealone.common.Value.Int(4001i64)), "amount".clone(), lealone.common.Value.Int(40i64))
+        let o5 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "order_id".clone(), lealone.common.Value.Int(4002i64)), "amount".clone(), lealone.common.Value.Int(50i64))
+        let kids4: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids4.push(o4); kids4.push(o5)
+        assert lealone.orm.ModelTable.save_cascade(c4.clone(), kids4, "customer_id".clone(), mut db, mut s)? == 3u64
+        let oc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM orders")?
+        assert ot_text(oc, 0u64, 0u64) == "5"
+        let c4u = lealone.orm.OrmModel.set(c4, "name".clone(), lealone.common.Value.Text("c4-updated".clone()))
+        let k1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "order_id".clone(), lealone.common.Value.Int(4001i64))
+        let k1 = lealone.orm.OrmModel.set(k1, "amount".clone(), lealone.common.Value.Int(400i64))
+        let ku: Vec<lealone.orm.OrmModel> = Vec.new()
+        ku.push(k1)
+        assert lealone.orm.ModelTable.save_cascade(c4u, ku, "customer_id".clone(), mut db, mut s)? == 2u64
+        let c4f = lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(4i64))?
+        match c4f {
+            .Some(m) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(m, "name".clone())) == "c4-updated",
+            .None => assert false,
+        }
+        let c1f = lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(1i64))?
+        let c1m = match c1f { .Some(m) => m, .None => { assert false; lealone.orm.OrmModel.new(customer.clone()) } }
+        assert lealone.orm.ModelTable.delete_children(customer.clone(), c1m, orders.clone(), "customer_id".clone(), mut db, mut s)? == 2u64
+        let oc2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM orders")?
+        assert ot_text(oc2, 0u64, 0u64) == "3"
+        let cc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM customer")?
+        assert ot_text(cc, 0u64, 0u64) == "4"
+        db.close()
+    }
+}
+
+test "ORM multi-table cascade and many-to-many link unlink" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_cascade2", lealone.common.default_config())
+        let s = db.create_session()
+        let cprops: Vec<lealone.orm.Property> = Vec.new()
+        cprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        cprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let customer = lealone.orm.ModelTable.new("cust2".clone(), cprops)
+        let oprops: Vec<lealone.orm.Property> = Vec.new()
+        oprops.push(lealone.orm.Property.new("oid".clone(), lealone.orm.ColumnKind.Int, true, false))
+        oprops.push(lealone.orm.Property.new("cid".clone(), lealone.orm.ColumnKind.Int, false, true))
+        oprops.push(lealone.orm.Property.new("amt".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let orders = lealone.orm.ModelTable.new("ord2".clone(), oprops)
+        let aprops: Vec<lealone.orm.Property> = Vec.new()
+        aprops.push(lealone.orm.Property.new("aid".clone(), lealone.orm.ColumnKind.Int, true, false))
+        aprops.push(lealone.orm.Property.new("cid".clone(), lealone.orm.ColumnKind.Int, false, true))
+        aprops.push(lealone.orm.Property.new("city".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let addrs = lealone.orm.ModelTable.new("addr2".clone(), aprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(customer.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(orders.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(addrs.clone()))?
+        let c1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let c1 = lealone.orm.OrmModel.set(c1, "name".clone(), lealone.common.Value.Text("c1".clone()))
+        let o1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "oid".clone(), lealone.common.Value.Int(101i64)), "amt".clone(), lealone.common.Value.Int(10i64))
+        let o2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "oid".clone(), lealone.common.Value.Int(102i64)), "amt".clone(), lealone.common.Value.Int(20i64))
+        let a1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(addrs.clone()), "aid".clone(), lealone.common.Value.Int(201i64)), "city".clone(), lealone.common.Value.Text("bj".clone()))
+        let om: Vec<lealone.orm.OrmModel> = Vec.new()
+        om.push(o1); om.push(o2)
+        let am: Vec<lealone.orm.OrmModel> = Vec.new()
+        am.push(a1)
+        let kids: Vec<lealone.orm.CascadeChild> = Vec.new()
+        kids.push(lealone.orm.CascadeChild.new(orders.clone(), om, "cid".clone()))
+        kids.push(lealone.orm.CascadeChild.new(addrs.clone(), am, "cid".clone()))
+        assert lealone.orm.ModelTable.insert_cascade_many(c1, kids.clone(), mut db, mut s)? == 4u64
+        let oc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ord2")?
+        assert ot_text(oc, 0u64, 0u64) == "2"
+        let ac = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM addr2")?
+        assert ot_text(ac, 0u64, 0u64) == "1"
+        // atomic failure: parent should not be inserted if a child insert conflicts.
+        let cbad = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(99i64))
+        let cbad = lealone.orm.OrmModel.set(cbad, "name".clone(), lealone.common.Value.Text("bad".clone()))
+        let dup = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(orders.clone()), "oid".clone(), lealone.common.Value.Int(101i64)), "amt".clone(), lealone.common.Value.Int(1i64))
+        let dm: Vec<lealone.orm.OrmModel> = Vec.new()
+        dm.push(dup)
+        let dkids: Vec<lealone.orm.CascadeChild> = Vec.new()
+        dkids.push(lealone.orm.CascadeChild.new(orders.clone(), dm, "cid".clone()))
+        let failed = try {
+            let _ = lealone.orm.ModelTable.insert_cascade_many(cbad, dkids, mut db, mut s)?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        let cc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM cust2 WHERE id = 99")?
+        assert ot_text(cc, 0u64, 0u64) == "0"
+        let c1f = match lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(1i64))? {
+            .Some(m) => m,
+            .None => { assert false; lealone.orm.OrmModel.new(customer.clone()) },
+        }
+        assert lealone.orm.ModelTable.delete_cascade_many(customer.clone(), c1f, kids, mut db, mut s)? == 4u64
+        let oc2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ord2")?
+        assert ot_text(oc2, 0u64, 0u64) == "0"
+        let ac2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM addr2")?
+        assert ot_text(ac2, 0u64, 0u64) == "0"
+        let cc2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM cust2")?
+        assert ot_text(cc2, 0u64, 0u64) == "0"
+        // many-to-many link / query / unlink
+        let sprops: Vec<lealone.orm.Property> = Vec.new()
+        sprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        sprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let students = lealone.orm.ModelTable.new("students".clone(), sprops)
+        let cprops2: Vec<lealone.orm.Property> = Vec.new()
+        cprops2.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        cprops2.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let courses = lealone.orm.ModelTable.new("courses".clone(), cprops2)
+        let jprops: Vec<lealone.orm.Property> = Vec.new()
+        jprops.push(lealone.orm.Property.new("student_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        jprops.push(lealone.orm.Property.new("course_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let enrolls = lealone.orm.ModelTable.new("enrolls".clone(), jprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(students.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(courses.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(enrolls.clone()))?
+        let st1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(students.clone()), "id".clone(), lealone.common.Value.Int(1i64)), "name".clone(), lealone.common.Value.Text("s1".clone()))
+        let _ = st1.clone().insert(mut db, mut s)?
+        let co1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(courses.clone()), "id".clone(), lealone.common.Value.Int(10i64)), "name".clone(), lealone.common.Value.Text("c1".clone()))
+        let co2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(courses.clone()), "id".clone(), lealone.common.Value.Int(20i64)), "name".clone(), lealone.common.Value.Text("c2".clone()))
+        let _ = co1.clone().insert(mut db, mut s)?
+        let _ = co2.clone().insert(mut db, mut s)?
+        assert lealone.orm.ModelTable.many_to_many_link(st1.clone(), students.clone(), enrolls.clone(), "student_id".clone(), "course_id".clone(), co1.clone(), courses.clone(), mut db, mut s)? == 1u64
+        assert lealone.orm.ModelTable.many_to_many_link(st1.clone(), students.clone(), enrolls.clone(), "student_id".clone(), "course_id".clone(), co2.clone(), courses.clone(), mut db, mut s)? == 1u64
+        let linked = lealone.orm.ModelTable.many_to_many(st1.clone(), students.clone(), enrolls.clone(), "student_id".clone(), "course_id".clone(), courses.clone(), mut db, mut s)?
+        assert linked.len() == 2u64
+        assert lealone.orm.ModelTable.many_to_many_unlink(st1.clone(), students.clone(), enrolls.clone(), "student_id".clone(), "course_id".clone(), co1, courses.clone(), mut db, mut s)? == 1u64
+        let linked2 = lealone.orm.ModelTable.many_to_many(st1, students, enrolls, "student_id".clone(), "course_id".clone(), courses, mut db, mut s)?
+        assert linked2.len() == 1u64
+        let ec = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM enrolls")?
+        assert ot_text(ec, 0u64, 0u64) == "1"
+        db.close()
+    }
+}
+
+test "ORM many-to-many save left unlink all and delete all" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_m2m2", lealone.common.default_config())
+        let s = db.create_session()
+        let sprops: Vec<lealone.orm.Property> = Vec.new()
+        sprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        sprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let students = lealone.orm.ModelTable.new("st2".clone(), sprops)
+        let cprops: Vec<lealone.orm.Property> = Vec.new()
+        cprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        cprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let courses = lealone.orm.ModelTable.new("co2".clone(), cprops)
+        let jprops: Vec<lealone.orm.Property> = Vec.new()
+        jprops.push(lealone.orm.Property.new("sid".clone(), lealone.orm.ColumnKind.Int, false, true))
+        jprops.push(lealone.orm.Property.new("cid".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let enrolls = lealone.orm.ModelTable.new("en2".clone(), jprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(students.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(courses.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(enrolls.clone()))?
+        let st = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(students.clone()), "id".clone(), lealone.common.Value.Int(1i64)), "name".clone(), lealone.common.Value.Text("s1".clone()))
+        let co1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(courses.clone()), "id".clone(), lealone.common.Value.Int(10i64)), "name".clone(), lealone.common.Value.Text("c1".clone()))
+        let co2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(courses.clone()), "id".clone(), lealone.common.Value.Int(20i64)), "name".clone(), lealone.common.Value.Text("c2".clone()))
+        let rights: Vec<lealone.orm.OrmModel> = Vec.new()
+        rights.push(co1); rights.push(co2)
+        let changes = lealone.orm.ModelTable.many_to_many_save_left(st.clone(), students.clone(), enrolls.clone(), "sid".clone(), "cid".clone(), courses.clone(), rights.clone(), mut db, mut s)?
+        assert changes == 5u64
+        let ec = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM en2")?
+        assert ot_text(ec, 0u64, 0u64) == "2"
+        let st2 = lealone.orm.OrmModel.set(st.clone(), "name".clone(), lealone.common.Value.Text("s1-updated".clone()))
+        let co1u = lealone.orm.OrmModel.set(lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(courses.clone()), "id".clone(), lealone.common.Value.Int(10i64)), "name".clone(), lealone.common.Value.Text("c1-updated".clone()))
+        let r2: Vec<lealone.orm.OrmModel> = Vec.new()
+        r2.push(co1u)
+        let changes2 = lealone.orm.ModelTable.many_to_many_save_left(st2.clone(), students.clone(), enrolls.clone(), "sid".clone(), "cid".clone(), courses.clone(), r2, mut db, mut s)?
+        assert changes2 == 2u64
+        let ec2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM en2")?
+        assert ot_text(ec2.clone(), 0u64, 0u64) == "2"
+        let linked = lealone.orm.ModelTable.many_to_many(st2.clone(), students.clone(), enrolls.clone(), "sid".clone(), "cid".clone(), courses.clone(), mut db, mut s)?
+        assert linked.len() == 2u64
+        assert lealone.orm.ModelTable.many_to_many_unlink_all(st2, students.clone(), enrolls.clone(), "sid".clone(), mut db, mut s)? == 2u64
+        let ec3 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM en2")?
+        assert ot_text(ec3, 0u64, 0u64) == "0"
+        assert lealone.orm.ModelTable.delete_all(courses.clone(), mut db, mut s)? == 2u64
+        let cc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM co2")?
+        assert ot_text(cc, 0u64, 0u64) == "0"
+        let sc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM st2")?
+        assert ot_text(sc, 0u64, 0u64) == "1"
+        db.close()
+    }
+}
+
+test "OrmArrayTest model array property insert and findArray encoded output" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_array_java", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, true, false))
+        props.push(lealone.orm.Property.new("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+        props.push(lealone.orm.Property.new("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("phones".clone(), lealone.orm.ColumnKind.Text, false, true), "array".clone()))
+        let table = lealone.orm.ModelTable.new("user".clone(), props)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(table.clone()))?
+        let p1: Vec<lealone.common.Value> = Vec.new()
+        p1.push(lealone.common.Value.Int(1i64)); p1.push(lealone.common.Value.Int(2i64)); p1.push(lealone.common.Value.Int(3i64))
+        let u1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(table.clone()), "id".clone(), lealone.common.Value.Int(1006i64))
+        let u1 = lealone.orm.OrmModel.set(u1, "name".clone(), lealone.common.Value.Text("rob6".clone()))
+        let u1 = lealone.orm.OrmModel.set(u1, "phones".clone(), lealone.common.Value.Array(p1))
+        assert u1.insert(mut db, mut s)?.changes == 1u64
+        let p2: Vec<lealone.common.Value> = Vec.new()
+        p2.push(lealone.common.Value.Int(5i64)); p2.push(lealone.common.Value.Int(6i64))
+        let u2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(table.clone()), "id".clone(), lealone.common.Value.Int(1007i64))
+        let u2 = lealone.orm.OrmModel.set(u2, "name".clone(), lealone.common.Value.Text("中文".clone()))
+        let u2 = lealone.orm.OrmModel.set(u2, "phones".clone(), lealone.common.Value.Array(p2))
+        assert u2.insert(mut db, mut s)?.changes == 1u64
+        let arr = lealone.orm.OrmModel.find_array(lealone.orm.OrmModel.new(table), mut db, mut s)?
+        let strv = lealone.common.Value.to_text(arr)
+        assert !strv.contains("STRINGDECODE")
+        assert strv.contains("rob6") && strv.contains("1007")
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "JsonTest object array encode decode unicode and scalar parsing" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let arr_items: Vec<std.json.Value> = Vec.new()
+        arr_items.push(std.json.Value.Str { value: "a".clone() })
+        arr_items.push(std.json.Value.from_i64(8i64))
+        let array = lealone.orm.json.json_array(arr_items)
+        let jo = lealone.orm.json.json_object()
+        let jo = lealone.orm.json.json_put(jo, "a".clone(), std.json.Value.Str { value: "ab".clone() })
+        let jo = lealone.orm.json.json_put(jo, "b".clone(), std.json.Value.from_i64(2i64))
+        let jo = lealone.orm.json.json_put(jo, "c".clone(), array.clone())
+        let encoded = lealone.orm.json.json_encode(jo)
+        let decoded = lealone.orm.json.json_decode(encoded)?
+        match decoded.clone() {
+            std.json.Value.Object { keys, values } => {
+                assert keys.len() == 3u64 && values.len() == 3u64
+            },
+            _ => assert false,
+        }
+        match lealone.orm.json.json_get(decoded.clone(), "c".clone()) {
+            .Some(v) => match v { std.json.Value.List { .. } => {}, _ => assert false },
+            .None => assert false,
+        }
+        let arr_dec = lealone.orm.json.json_decode(lealone.orm.json.json_encode(array))?
+        match arr_dec { std.json.Value.List { .. } => {}, _ => assert false }
+        let n3 = lealone.orm.json.json_decode("3".clone())?
+        assert lealone.orm.json.json_i64(n3) == Option.Some(3i64)
+        let n35 = lealone.orm.json.json_decode("3.5".clone())?
+        assert lealone.orm.json.json_f64(n35) == Option.Some(3.5f64)
+        let bt = lealone.orm.json.json_decode("true".clone())?
+        assert bt is std.json.Value.Bool { .. }
+        let uni = lealone.orm.json.json_decode("[\"Map\\u003cString, Object\\u003e rersult = new HashMap\\u003c\\u003e()\"]".clone())?
+        match uni { std.json.Value.List { .. } => {}, _ => assert false }
+    }
+}
+
+test "CollectionPropertyTest six collection properties insert find encode decode" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_colprop_java", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f1".clone(), lealone.orm.ColumnKind.Text, false, true), "list<int>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f2".clone(), lealone.orm.ColumnKind.Text, false, true), "list<int>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f3".clone(), lealone.orm.ColumnKind.Text, false, true), "set<varchar>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f4".clone(), lealone.orm.ColumnKind.Text, false, true), "set<varchar>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f5".clone(), lealone.orm.ColumnKind.Text, false, true), "map<int,varchar>".clone()))
+        props.push(lealone.orm.Property.with_sql_type(lealone.orm.Property.new("f6".clone(), lealone.orm.ColumnKind.Text, false, true), "map<int,varchar>".clone()))
+        let table = lealone.orm.ModelTable.new("collection_property".clone(), props)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(table.clone()))?
+        let list: Vec<lealone.common.Value> = Vec.new()
+        list.push(lealone.common.Value.Int(100i64)); list.push(lealone.common.Value.Int(200i64))
+        let setv: Vec<lealone.common.Value> = Vec.new()
+        setv.push(lealone.common.Value.Text("abc".clone())); setv.push(lealone.common.Value.Text("def".clone()))
+        let p1: Vec<lealone.common.Value> = Vec.new()
+        p1.push(lealone.common.Value.Int(10i64)); p1.push(lealone.common.Value.Text("a".clone()))
+        let p2: Vec<lealone.common.Value> = Vec.new()
+        p2.push(lealone.common.Value.Int(20i64)); p2.push(lealone.common.Value.Text("b".clone()))
+        let mapv: Vec<lealone.common.Value> = Vec.new()
+        mapv.push(lealone.common.Value.Array(p1)); mapv.push(lealone.common.Value.Array(p2))
+        let cp = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(table.clone()), "id".clone(), lealone.common.Value.Int(1i64))
+        let cp = lealone.orm.OrmModel.set(cp, "f1".clone(), lealone.common.Value.Array(list.clone()))
+        let cp = lealone.orm.OrmModel.set(cp, "f2".clone(), lealone.common.Value.Array(list.clone()))
+        let cp = lealone.orm.OrmModel.set(cp, "f3".clone(), lealone.common.Value.Array(setv.clone()))
+        let cp = lealone.orm.OrmModel.set(cp, "f4".clone(), lealone.common.Value.Array(setv.clone()))
+        let cp = lealone.orm.OrmModel.set(cp, "f5".clone(), lealone.common.Value.Array(mapv.clone()))
+        let cp = lealone.orm.OrmModel.set(cp, "f6".clone(), lealone.common.Value.Array(mapv.clone()))
+        assert cp.insert(mut db, mut s)?.changes == 1u64
+        let found = match lealone.orm.ModelTable.find_by_id(table.clone(), mut db, mut s, lealone.common.Value.Int(1i64))? {
+            .Some(f) => f,
+            .None => { assert false; cp.clone() },
+        }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "f1".clone())) == "[100,200]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "f3".clone())) == "[abc,def]"
+        let json = lealone.orm.OrmModel.encode(found.clone())
+        let back = lealone.orm.OrmModel.decode(table, json)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f1".clone())) == "[100,200]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f2".clone())) == "[100,200]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f3".clone())) == "[abc,def]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f4".clone())) == "[abc,def]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "f5".clone())) == "[[10,a],[20,b]]"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back, "f6".clone())) == "[[10,a],[20,b]]"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "OrmTest customer order CRUD cascade join children and transaction" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_java_test", lealone.common.default_config())
+        let s = db.create_session()
+        let cprops: Vec<lealone.orm.Property> = Vec.new()
+        cprops.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        cprops.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        cprops.push(lealone.orm.Property.new("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+        cprops.push(lealone.orm.Property.new("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let customer = lealone.orm.ModelTable.new("customer".clone(), cprops)
+        let oprops: Vec<lealone.orm.Property> = Vec.new()
+        oprops.push(lealone.orm.Property.new("order_id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        oprops.push(lealone.orm.Property.new("customer_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        oprops.push(lealone.orm.Property.new("order_date".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let order = lealone.orm.ModelTable.new("orders".clone(), oprops)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(customer.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(order.clone()))?
+
+        let c1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(1001i64))
+        let c1 = lealone.orm.OrmModel.set(c1, "name".clone(), lealone.common.Value.Text("rob".clone()))
+        let c1 = lealone.orm.OrmModel.set(c1, "phone".clone(), lealone.common.Value.Int(12345678i64))
+        assert c1.insert(mut db, mut s)?.changes == 1u64
+        let found = match lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(1001i64))? { .Some(f) => f, .None => { assert false; c1.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "name".clone())) == "rob"
+        let upd = lealone.orm.OrmModel.set(found.clone(), "notes".clone(), lealone.common.Value.Text("test".clone()))
+        assert upd.update_by_id(mut db, mut s, "id".clone(), lealone.common.Value.Int(1001i64))?.changes == 1u64
+        let found2 = match lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(1001i64))? { .Some(f) => f, .None => { assert false; upd.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found2, "notes".clone())) == "test"
+        assert c1.delete_by_id(mut db, mut s, "id".clone(), lealone.common.Value.Int(1001i64))?.changes == 1u64
+        assert lealone.orm.ModelTable.count(customer.clone(), mut db, mut s)? == 0u64
+
+        let cust2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(1002i64))
+        let cust2 = lealone.orm.OrmModel.set(cust2, "name".clone(), lealone.common.Value.Text("customer1".clone()))
+        let o1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(order.clone()), "order_id".clone(), lealone.common.Value.Int(2001i64))
+        let o1 = lealone.orm.OrmModel.set(o1, "order_date".clone(), lealone.common.Value.Text("2018-01-01".clone()))
+        let o2 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(order.clone()), "order_id".clone(), lealone.common.Value.Int(2002i64))
+        let o2 = lealone.orm.OrmModel.set(o2, "order_date".clone(), lealone.common.Value.Text("2018-01-01".clone()))
+        let kids: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids.push(o1); kids.push(o2)
+        assert lealone.orm.ModelTable.insert_cascade(cust2.clone(), kids, "customer_id".clone(), mut db, mut s)? == 2u64
+        let parent = match lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(1002i64))? { .Some(f) => f, .None => { assert false; cust2.clone() } }
+        let orders = lealone.orm.ModelTable.has_many(customer.clone(), parent, order.clone(), "customer_id".clone(), mut db, mut s)?
+        assert orders.len() == 2u64
+        let joined = lealone.orm.ModelTable.join_children(customer.clone(), order.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?
+        assert joined.len() == 1u64 && joined[0u64].1.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(joined[0u64].1[0u64].clone(), "customer_id".clone())) == "1002"
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        let c3 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(1003i64))
+        let c3 = lealone.orm.OrmModel.set(c3, "name".clone(), lealone.common.Value.Text("rob3".clone()))
+        let c3insert = try { let _ = c3.insert(mut db, mut s)?; true } catch { _ => { lealone.sql.execute(mut db, mut s, "ROLLBACK")?; false } }
+        assert c3insert
+        let c4 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(1004i64))
+        let c4 = lealone.orm.OrmModel.set(c4, "name".clone(), lealone.common.Value.Text("rob4".clone()))
+        let c4insert = try { let _ = c4.insert(mut db, mut s)?; true } catch { _ => { lealone.sql.execute(mut db, mut s, "ROLLBACK")?; false } }
+        assert c4insert
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        let ct = lealone.orm.ModelTable.count(customer.clone(), mut db, mut s)?
+        assert ct == 3u64
+        db.close_session(mut s)
+        db.close()
+    }
+}

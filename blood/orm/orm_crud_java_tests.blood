@@ -1,0 +1,118 @@
+namespace lealone.orm.tests;
+
+priv fn ocr_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+    props.push(lealone.orm.Property.new("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+    props.push(lealone.orm.Property.new("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+    props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, false, true))
+    props.push(lealone.orm.Property.with_sql_type(
+        lealone.orm.Property.new("phones".clone(), lealone.orm.ColumnKind.Text, false, true), "array".clone()))
+    lealone.orm.ModelTable.new("user".clone(), props)
+}
+
+test "OrmCrudTest rowid insert find select count update delete and json" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_crud_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS user")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE user(name char(10), notes varchar, phone int, id long, phones ARRAY)")?
+        let t = ocr_table()
+        let base = lealone.orm.OrmModel.new(t.clone())
+
+        // insert returns rowid 1 and tracks row id on the model
+        let u = lealone.orm.OrmModel.set(base.clone(), "id".clone(), lealone.common.Value.Int(1000i64))
+        let u = lealone.orm.OrmModel.set(u, "name".clone(), lealone.common.Value.Text("Rob1".clone()))
+        let u = lealone.orm.OrmModel.set(u, "notes".clone(), lealone.common.Value.Text("notes1".clone()))
+        let p1 = lealone.orm.OrmModel.insert_tracked(u, mut db, mut s)?
+        let u = p1.0
+        let row_id1 = p1.1
+        assert row_id1 == 1i64
+        assert lealone.orm.OrmModel.row_id(u.clone()) == Option.Some(1i64)
+
+        // second insert on same model yields rowid 2
+        let u2 = lealone.orm.OrmModel.set(u.clone(), "id".clone(), lealone.common.Value.Int(2000i64))
+        let u2 = lealone.orm.OrmModel.set(u2, "name".clone(), lealone.common.Value.Text("Rob2".clone()))
+        let u2 = lealone.orm.OrmModel.set(u2, "notes".clone(), lealone.common.Value.Text("notes2".clone()))
+        let p2 = lealone.orm.OrmModel.insert_tracked(u2, mut db, mut s)?
+        let u2 = p2.0
+        let row_id2 = p2.1
+        assert row_id2 == 2i64
+        assert lealone.orm.OrmModel.row_id(u2) == Option.Some(2i64)
+
+        // findOne by id=1000 gives rowid 1
+        let q1000 = lealone.orm.OrmModel.eq(base.clone(), "id".clone(), lealone.common.Value.Int(1000i64))
+        let found = match lealone.orm.OrmModel.find_first(q1000, mut db, mut s)? {
+            .Some(m) => m,
+            .None => { assert false; base.clone() },
+        }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(found.clone(), "id".clone())) == "1000"
+        assert lealone.orm.OrmModel.row_id(found.clone()) == Option.Some(1i64)
+
+        // findList with name LIKE 'Rob%' (case-sensitive)
+        let qrob = lealone.orm.OrmModel.like(base.clone(), "name".clone(), "Rob%".clone())
+        let customers = lealone.orm.OrmModel.find(qrob.clone(), mut db, mut s)?
+        assert customers.len() == 2u64
+        assert !lealone.orm.OrmModel.get(customers[0u64].clone(), "notes".clone()).is_null()
+
+        // select only name; unselected notes is null
+        let cols: Vec<str> = Vec.new()
+        cols.push("name".clone())
+        let qsel = lealone.orm.OrmModel.like(lealone.orm.OrmModel.select_cols(base.clone(), cols), "name".clone(), "Rob%".clone())
+        let customers2 = lealone.orm.OrmModel.find(qsel, mut db, mut s)?
+        assert customers2.len() == 2u64
+        assert lealone.orm.OrmModel.get(customers2[0u64].clone(), "notes".clone()).is_null()
+        assert lealone.orm.OrmModel.row_id(customers2[0u64].clone()) == Option.Some(1i64) || lealone.orm.OrmModel.row_id(customers2[0u64].clone()) == Option.Some(2i64)
+
+        // findCount
+        assert lealone.orm.OrmModel.count(qrob.clone(), mut db, mut s)? == 2u64
+        assert lealone.orm.OrmModel.row_id(found.clone()) == Option.Some(1i64)
+
+        // update single row by rowid
+        let upd = lealone.orm.OrmModel.set(found.clone(), "notes".clone(), lealone.common.Value.Text("Doing an update".clone()))
+        assert lealone.orm.OrmModel.update(upd, mut db, mut s)? == 1u64
+        let after = match lealone.orm.OrmModel.find_first(q1000.clone(), mut db, mut s)? {
+            .Some(m) => m,
+            .None => { assert false; base.clone() },
+        }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(after, "notes".clone())) == "Doing an update"
+
+        // batch update by name LIKE 'Rob%'
+        let batch = lealone.orm.OrmModel.set(base.clone(), "phone".clone(), lealone.common.Value.Int(12345678i64))
+        let batch = lealone.orm.OrmModel.set(batch, "notes".clone(), lealone.common.Value.Text("Doing a batch update".clone()))
+        let batch = lealone.orm.OrmModel.like(batch, "name".clone(), "Rob%".clone())
+        assert lealone.orm.OrmModel.update_matching(batch, mut db, mut s)? == 2u64
+        let updated_rows = lealone.orm.OrmModel.find(qrob.clone(), mut db, mut s)?
+        assert updated_rows.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(updated_rows[0u64].clone(), "phone".clone())) == "12345678"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(updated_rows[0u64].clone(), "notes".clone())) == "Doing a batch update"
+
+        // delete single row by rowid (row 1)
+        let reloaded = match lealone.orm.OrmModel.find_first(q1000, mut db, mut s)? {
+            .Some(m) => m,
+            .None => { assert false; base.clone() },
+        }
+        assert lealone.orm.OrmModel.delete_row(reloaded, mut db, mut s)? == 1u64
+
+        // batch delete remaining Rob%
+        assert lealone.orm.OrmModel.delete_matching(qrob, mut db, mut s)? == 1u64
+        let all_left = lealone.orm.OrmModel.find(base.clone(), mut db, mut s)?
+        assert all_left.len() == 0u64
+
+        // json encode/decode with phones array
+        let ju = lealone.orm.OrmModel.set(base.clone(), "name".clone(), lealone.common.Value.Text("Rob".clone()))
+        let ph: Vec<lealone.common.Value> = Vec.new()
+        ph.push(lealone.common.Value.Int(1i64)); ph.push(lealone.common.Value.Int(2i64)); ph.push(lealone.common.Value.Int(3i64))
+        let ju = lealone.orm.OrmModel.set(ju, "phones".clone(), lealone.common.Value.Array(ph))
+        let str = lealone.orm.OrmModel.encode(ju)
+        let back = lealone.orm.OrmModel.decode(t.clone(), str)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(back.clone(), "name".clone())) == "Rob"
+        match lealone.orm.OrmModel.get(back, "phones".clone()) {
+            lealone.common.Value.Array(items) => assert items.len() == 3u64,
+            _ => assert false,
+        }
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

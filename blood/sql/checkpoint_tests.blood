@@ -1,0 +1,126 @@
+namespace lealone.sql.tests;
+
+priv fn ckpt_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "checkpoint durability backup update and update without backup survive reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-ckpt-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        // Scenario A: BACKUP then UPDATE, reopen and verify.
+        let dirA = std.path.join(base.clone(), "ckptdurA".clone())
+        let cfgA = lealone.common.default_config().with_persistence(true).with_base_dir(dirA)
+        let dbA = lealone.db.Database.open_persistent("ckptdurA", cfgA.clone())?
+        let sA = dbA.create_session()
+        lealone.sql.execute(mut dbA, mut sA, "CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v VARCHAR(200))")?
+        lealone.sql.execute(mut dbA, mut sA, "INSERT INTO t SELECT X, 'v'||X FROM SYSTEM_RANGE(1, 2000)")?
+        let backup = std.path.join(base.clone(), "ckptdurA.zip".clone())
+        lealone.sql.execute(mut dbA, mut sA, "BACKUP TO '${backup}'")?
+        let upd = lealone.sql.execute(mut dbA, mut sA, "UPDATE t SET v='changed'||id WHERE id <= 100")?
+        assert upd.changes == 100u64
+        dbA.close_session(mut sA)
+        dbA.close()
+        let dbA2 = lealone.db.Database.open_persistent("ckptdurA", cfgA)?
+        let sA2 = dbA2.create_session()
+        let totalA = lealone.sql.execute(mut dbA2, mut sA2, "SELECT COUNT(*) FROM t")?
+        assert ckpt_text(totalA, 0u64, 0u64) == "2000"
+        let changedA = lealone.sql.execute(mut dbA2, mut sA2, "SELECT COUNT(*) FROM t WHERE v LIKE 'changed%'")?
+        assert ckpt_text(changedA, 0u64, 0u64) == "100"
+        dbA2.close()
+
+        // Scenario B: UPDATE without BACKUP, reopen and verify.
+        let dirB = std.path.join(base.clone(), "ckptdurB".clone())
+        let cfgB = lealone.common.default_config().with_persistence(true).with_base_dir(dirB)
+        let dbB = lealone.db.Database.open_persistent("ckptdurB", cfgB.clone())?
+        let sB = dbB.create_session()
+        lealone.sql.execute(mut dbB, mut sB, "CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v VARCHAR(200))")?
+        lealone.sql.execute(mut dbB, mut sB, "INSERT INTO t SELECT X, 'v'||X FROM SYSTEM_RANGE(1, 2000)")?
+        let updB = lealone.sql.execute(mut dbB, mut sB, "UPDATE t SET v='changed'||id WHERE id <= 100")?
+        assert updB.changes == 100u64
+        dbB.close_session(mut sB)
+        dbB.close()
+        let dbB2 = lealone.db.Database.open_persistent("ckptdurB", cfgB)?
+        let sB2 = dbB2.create_session()
+        let totalB = lealone.sql.execute(mut dbB2, mut sB2, "SELECT COUNT(*) FROM t")?
+        assert ckpt_text(totalB, 0u64, 0u64) == "2000"
+        let changedB = lealone.sql.execute(mut dbB2, mut sB2, "SELECT COUNT(*) FROM t WHERE v LIKE 'changed%'")?
+        assert ckpt_text(changedB, 0u64, 0u64) == "100"
+        dbB2.close()
+    }
+}
+
+test "CHECKPOINT SYNC and close with open session preserve later updates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-ckpt2-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        // Scenario C: CHECKPOINT SYNC then UPDATE, reopen and verify.
+        let dirC = std.path.join(base.clone(), "ckptdurC".clone())
+        let cfgC = lealone.common.default_config().with_persistence(true).with_base_dir(dirC)
+        let dbC = lealone.db.Database.open_persistent("ckptdurC", cfgC.clone())?
+        let sC = dbC.create_session()
+        lealone.sql.execute(mut dbC, mut sC, "CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v VARCHAR(200))")?
+        lealone.sql.execute(mut dbC, mut sC, "INSERT INTO t SELECT X, 'v'||X FROM SYSTEM_RANGE(1, 2000)")?
+        lealone.sql.execute(mut dbC, mut sC, "CHECKPOINT SYNC")?
+        let updC = lealone.sql.execute(mut dbC, mut sC, "UPDATE t SET v='changed'||id WHERE id <= 100")?
+        assert updC.changes == 100u64
+        dbC.close_session(mut sC)
+        dbC.close()
+        let dbC2 = lealone.db.Database.open_persistent("ckptdurC", cfgC)?
+        let sC2 = dbC2.create_session()
+        let totalC = lealone.sql.execute(mut dbC2, mut sC2, "SELECT COUNT(*) FROM t")?
+        assert ckpt_text(totalC, 0u64, 0u64) == "2000"
+        let changedC = lealone.sql.execute(mut dbC2, mut sC2, "SELECT COUNT(*) FROM t WHERE v LIKE 'changed%'")?
+        assert ckpt_text(changedC, 0u64, 0u64) == "100"
+        dbC2.close()
+
+        // Scenario E: closing while another session is still open must still persist updates.
+        let dirE = std.path.join(base.clone(), "ckptdurE".clone())
+        let cfgE = lealone.common.default_config().with_persistence(true).with_base_dir(dirE)
+        let dbE = lealone.db.Database.open_persistent("ckptdurE", cfgE.clone())?
+        let sE = dbE.create_session()
+        lealone.sql.execute(mut dbE, mut sE, "CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v VARCHAR(200))")?
+        lealone.sql.execute(mut dbE, mut sE, "INSERT INTO t SELECT X, 'v'||X FROM SYSTEM_RANGE(1, 2000)")?
+        let backupE = std.path.join(base.clone(), "ckptdurE.zip".clone())
+        lealone.sql.execute(mut dbE, mut sE, "BACKUP TO '${backupE}'")?
+        let updE = lealone.sql.execute(mut dbE, mut sE, "UPDATE t SET v='changed'||id WHERE id <= 100")?
+        assert updE.changes == 100u64
+        let internal = dbE.create_session()
+        dbE.close()
+        let _ = internal
+        let dbE2 = lealone.db.Database.open_persistent("ckptdurE", cfgE)?
+        let sE2 = dbE2.create_session()
+        let totalE = lealone.sql.execute(mut dbE2, mut sE2, "SELECT COUNT(*) FROM t")?
+        assert ckpt_text(totalE, 0u64, 0u64) == "2000"
+        let changedE = lealone.sql.execute(mut dbE2, mut sE2, "SELECT COUNT(*) FROM t WHERE v LIKE 'changed%'")?
+        assert ckpt_text(changedE, 0u64, 0u64) == "100"
+        dbE2.close()
+    }
+}
+
+test "checkpoint durability backup and update after many rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-ckpt3-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let dirD = std.path.join(base.clone(), "ckptdurD".clone())
+        let cfgD = lealone.common.default_config().with_persistence(true).with_base_dir(dirD)
+        let db = lealone.db.Database.open_persistent("ckptdurD", cfgD.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v VARCHAR(300))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t SELECT X, repeat('d', 200)||X FROM SYSTEM_RANGE(1, 20000)")?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT SYNC")?
+        let backup = std.path.join(base.clone(), "ckptdurD.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${backup}'")?
+        let upd = lealone.sql.execute(mut db, mut s, "UPDATE t SET v='changed'||id WHERE id <= 50 or id between 9000 and 9050 or id > 19950")?
+        assert upd.changes == 151u64
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("ckptdurD", cfgD)?
+        let s2 = db2.create_session()
+        let total = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM t")?
+        assert ckpt_text(total, 0u64, 0u64) == "20000"
+        let changed = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM t WHERE v LIKE 'changed%'")?
+        assert ckpt_text(changed, 0u64, 0u64) == "151"
+        db2.close()
+    }
+}

@@ -1,0 +1,613 @@
+/// Multi-scheduler request loop: each scheduler is a single-threaded task loop with its own
+/// session table, bound to a shared locked Database. Sessions stay affine to one scheduler.
+namespace lealone.server;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct SchedulerStats {
+    pub scheduler_id: u64,
+    pub handled: u64,
+    pub active_sessions: u64,
+    pub queued: u64,
+    pub index_rebuild_ticks: u64 = 0u64,
+}
+
+pub enum ServerJob {
+    /// Legacy/default-session execute (session id 0).
+    Execute {
+        sql: str,
+        reply: std.sync.Sink<lealone.net.Response>,
+    },
+    /// Open a new affine session on this scheduler; replies with its session id.
+    OpenSession {
+        reply: std.sync.Sink<u64>,
+    },
+    /// Execute SQL on a specific affine session owned by this scheduler.
+    ExecuteSession {
+        session_id: u64,
+        sql: str,
+        reply: std.sync.Sink<lealone.net.Response>,
+    },
+    /// Execute a prepared-statement batch on an affine session.
+    Batch {
+        session_id: u64,
+        sql: str,
+        params: Vec<Vec<lealone.common.Value>>,
+        reply: std.sync.Sink<lealone.net.Response>,
+    },
+    /// Close an affine session; replies with 1 when closed and 0 when unknown.
+    CloseSession {
+        session_id: u64,
+        reply: std.sync.Sink<u64>,
+    },
+    Stats {
+        reply: std.sync.Sink<SchedulerStats>,
+    },
+    Shutdown,
+}
+
+fn execute_and_return_session(
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    move s: lealone.db.Session,
+    sql: str,
+) -> (lealone.net.Response, lealone.db.Session) needs { std.sys.Clock,  std.sys.Fs } {
+    // Cooperative lock wait: while waiting for a row lock, release the shared
+    // Database mutex between 10ms retries so the holder session on another
+    // scheduler can commit/unlock and wake this waiter before LOCK_TIMEOUT.
+    let cur = s
+    let saved_retry = cur.lock_wait_retry
+    cur.lock_wait_retry = true
+    let timeout_ms = cur.lock_timeout
+    let timer = std.time.Timer.start()
+    let resp = lealone.net.Response.Error { msg: "".clone() }
+    let done = false
+    while !done {
+        let pair = shared_db.with_mutex(|mut db: lealone.db.Database| -> (lealone.net.Response, lealone.db.Session) {
+            let r = handle_request(mut db, mut cur, lealone.net.Request.Execute { sql: sql.clone() })
+            (r, cur)
+        })
+        resp = pair.0
+        cur = pair.1
+        match resp {
+            .Error { msg } => {
+                if msg == "Lock wait retry" {
+                    if timeout_ms == 0u64 || timer.elapsed_ms() >= timeout_ms {
+                        let tx_id = cur.tx.id
+                        let _ = shared_db.with_mutex(|mut db: lealone.db.Database| -> bool {
+                            lealone.aote.AOTransactionEngine.clear_wait_locks(mut db.engine, tx_id)
+                            true
+                        })
+                        resp = lealone.net.Response.Error { msg: "Timeout trying to lock table".clone() }
+                        done = true
+                    } else {
+                        std.time.sleep(std.time.nanos(10_000_000u64))
+                    }
+                } else {
+                    done = true
+                }
+            },
+            _ => done = true,
+        }
+    }
+    cur.lock_wait_retry = saved_retry
+    (resp, cur)
+}
+
+fn execute_batch_and_return_session(
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    move s: lealone.db.Session,
+    sql: str,
+    params: Vec<Vec<lealone.common.Value>>,
+) -> (lealone.net.Response, lealone.db.Session) needs { std.sys.Clock,  std.sys.Fs } {
+    let cur = s
+    let saved_retry = cur.lock_wait_retry
+    cur.lock_wait_retry = true
+    let timeout_ms = cur.lock_timeout
+    let timer = std.time.Timer.start()
+    let resp = lealone.net.Response.Error { msg: "".clone() }
+    let done = false
+    while !done {
+        let pair = shared_db.with_mutex(|mut db: lealone.db.Database| -> (lealone.net.Response, lealone.db.Session) {
+            let req = lealone.net.Request.Batch { sql: sql.clone(), params: params.clone() }
+            let r = handle_request(mut db, mut cur, req)
+            (r, cur)
+        })
+        resp = pair.0
+        cur = pair.1
+        match resp {
+            .Error { msg } => {
+                if msg == "Lock wait retry" {
+                    if timeout_ms == 0u64 || timer.elapsed_ms() >= timeout_ms {
+                        let tx_id = cur.tx.id
+                        let _ = shared_db.with_mutex(|mut db: lealone.db.Database| -> bool {
+                            lealone.aote.AOTransactionEngine.clear_wait_locks(mut db.engine, tx_id)
+                            true
+                        })
+                        resp = lealone.net.Response.Error { msg: "Timeout trying to lock table".clone() }
+                        done = true
+                    } else {
+                        std.time.sleep(std.time.nanos(10_000_000u64))
+                    }
+                } else {
+                    done = true
+                }
+            },
+            _ => done = true,
+        }
+    }
+    cur.lock_wait_retry = saved_retry
+    (resp, cur)
+}
+
+fn execute_job_batch(
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    mut sessions: std.Map<u64, lealone.db.Session>,
+    session_id: u64,
+    sql: str,
+    params: Vec<Vec<lealone.common.Value>>,
+    move reply: std.sync.Sink<lealone.net.Response>,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    match sessions.remove(session_id) {
+        .Some(s) => {
+            let (resp, s_back) = execute_batch_and_return_session(shared_db, move s, sql, params)
+            sessions.insert(session_id, move s_back)
+            let _ = reply.send(resp)
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+            true
+        },
+        .None => {
+            let _ = reply.send(lealone.net.Response.Error { msg: "unknown session" })
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+            false
+        },
+    }
+}
+
+fn close_affine_session(
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    move s: lealone.db.Session,
+) {
+    let closed = shared_db.with_mutex(|mut db: lealone.db.Database| -> lealone.db.Session {
+        db.close_session(mut s)
+        s
+    })
+    let _ = closed
+}
+
+fn execute_job(
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    mut sessions: std.Map<u64, lealone.db.Session>,
+    session_id: u64,
+    sql: str,
+    move reply: std.sync.Sink<lealone.net.Response>,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    match sessions.remove(session_id) {
+        .Some(s) => {
+            let (resp, s_back) = execute_and_return_session(shared_db, move s, sql)
+            sessions.insert(session_id, move s_back)
+            let _ = reply.send(resp)
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+            true
+        },
+        .None => {
+            let _ = reply.send(lealone.net.Response.Error { msg: "unknown session" })
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+            false
+        },
+    }
+}
+
+fn scheduler_periodic_index_tick(
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+) -> bool needs { std.sys.Fs } {
+    shared_db.with_mutex(|mut db: lealone.db.Database| -> bool {
+        if lealone.db.Database.building_index_count(db) == 0u64 { return false }
+        let _ = try {
+            lealone.db.Database.advance_index_builds(mut db, 8192u64)?
+            true
+        } catch {
+            _ => false,
+        }
+        true
+    })
+}
+
+pub fn scheduler_loop(
+    id: u64,
+    shared_db: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    inbox: std.sync.Channel<ServerJob>,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } {
+    let sessions: std.Map<u64, lealone.db.Session> = std.Map.new()
+    let default_s = shared_db.with_mutex(|mut db: lealone.db.Database| -> lealone.db.Session {
+        db.create_session()
+    })
+    sessions.insert(0u64, move default_s)
+    shared_db.with_mutex(|mut db: lealone.db.Database| -> bool {
+        db.scheduler_index_task = true
+        true
+    })
+    let next_session_id = 1u64
+    let handled = 0u64
+    let index_rebuild_ticks = 0u64
+    let periodic_interval_ms = 10u64
+    let last_tick_ms = std.perf.now_ns() / 1_000_000u64
+    let running = true
+    while running {
+        // Java scheduler AsyncPeriodicTask for IndexRebuilder: run due periodic
+        // work on the scheduler thread even when no SQL jobs are arriving.
+        let now_ms = std.perf.now_ns() / 1_000_000u64
+        if now_ms >= last_tick_ms + periodic_interval_ms {
+            last_tick_ms = now_ms
+            if scheduler_periodic_index_tick(shared_db) {
+                index_rebuild_ticks += 1u64
+            }
+        }
+        match inbox.recv_timeout(10_000_000u64) {
+            .Ok(job) => match job {
+                ServerJob.Shutdown => running = false,
+                ServerJob.Stats { reply } => {
+                    let st = SchedulerStats {
+                        scheduler_id: id,
+                        handled,
+                        active_sessions: sessions.len(),
+                        queued: inbox.len(),
+                        index_rebuild_ticks,
+                    }
+                    let _ = reply.send(st)
+                    std.sync.Sink.release<SchedulerStats>(move reply)
+                },
+                ServerJob.Execute { sql, reply } => {
+                    let done = execute_job(shared_db, mut sessions, 0u64, sql, move reply)
+                    if done { handled += 1u64 }
+                },
+                ServerJob.OpenSession { reply } => {
+                    let s = shared_db.with_mutex(|mut db: lealone.db.Database| -> lealone.db.Session {
+                        db.create_session()
+                    })
+                    let sid = next_session_id
+                    next_session_id += 1u64
+                    sessions.insert(sid, move s)
+                    let _ = reply.send(sid)
+                    std.sync.Sink.release<u64>(move reply)
+                    handled += 1u64
+                },
+                ServerJob.ExecuteSession { session_id, sql, reply } => {
+                    let done = execute_job(shared_db, mut sessions, session_id, sql, move reply)
+                    if done { handled += 1u64 }
+                },
+                ServerJob.Batch { session_id, sql, params, reply } => {
+                    let done = execute_job_batch(shared_db, mut sessions, session_id, sql, params, move reply)
+                    if done { handled += 1u64 }
+                },
+                ServerJob.CloseSession { session_id, reply } => {
+                    let closed = match sessions.remove(session_id) {
+                        .Some(s) => {
+                            close_affine_session(shared_db, move s)
+                            1u64
+                        },
+                        .None => 0u64,
+                    }
+                    let _ = reply.send(closed)
+                    std.sync.Sink.release<u64>(move reply)
+                    handled += 1u64
+                },
+            },
+            .Err(err) => match err {
+                std.sync.RecvTimeoutError.Timeout => {},
+                std.sync.RecvTimeoutError.Closed => running = false,
+            },
+        }
+    }
+    // Close all remaining affine sessions (including the default one).
+    shared_db.with_mutex(|mut db: lealone.db.Database| {
+        for sid in 0..next_session_id {
+            match sessions.remove(sid) {
+                .Some(s) => db.close_session(mut s),
+                .None => {},
+            }
+        }
+    })
+    handled
+}
+
+pub fn release_job(move job: ServerJob) {
+    match job {
+        ServerJob.Execute { sql: _, reply } => {
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+        },
+        ServerJob.OpenSession { reply } => {
+            std.sync.Sink.release<u64>(move reply)
+        },
+        ServerJob.ExecuteSession { session_id: _, sql: _, reply } => {
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+        },
+        ServerJob.Batch { session_id: _, sql: _, params: _, reply } => {
+            std.sync.Sink.release<lealone.net.Response>(move reply)
+        },
+        ServerJob.CloseSession { session_id: _, reply } => {
+            std.sync.Sink.release<u64>(move reply)
+        },
+        ServerJob.Stats { reply } => {
+            std.sync.Sink.release<SchedulerStats>(move reply)
+        },
+        ServerJob.Shutdown => {},
+    }
+}
+
+fn send_job(
+    inbox: std.sync.Channel<ServerJob>,
+    move job: ServerJob,
+) -> bool {
+    match inbox.send(move job) {
+        .Ok(_) => true,
+        .Err(err) => {
+            match err {
+                std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => {
+                    release_job(move item)
+                },
+            }
+            false
+        },
+    }
+}
+
+fn try_send_job(
+    inbox: std.sync.Channel<ServerJob>,
+    move job: ServerJob,
+) -> bool {
+    match inbox.try_send(move job) {
+        .Ok(_) => true,
+        .Err(err) => {
+            match err {
+                std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => {
+                    release_job(move item)
+                },
+            }
+            false
+        },
+    }
+}
+
+/// Async submit: returns the reply channel immediately; caller can do other work first.
+pub fn submit_sql_async(
+    inbox: std.sync.Channel<ServerJob>,
+    sql: str,
+) -> std.sync.Channel<lealone.net.Response> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<lealone.net.Response>(1u64)
+    let sink = reply.sink()
+    if !send_job(inbox, ServerJob.Execute { sql: sql.clone(), reply: sink }) {
+        let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+        fail lealone.common.io("scheduler mailbox closed")
+    }
+    reply
+}
+
+/// Non-blocking submit: fails when a bounded scheduler inbox is full instead of waiting.
+pub fn try_submit_sql_async(
+    inbox: std.sync.Channel<ServerJob>,
+    sql: str,
+) -> std.sync.Channel<lealone.net.Response> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<lealone.net.Response>(1u64)
+    let sink = reply.sink()
+    if !try_send_job(inbox, ServerJob.Execute { sql: sql.clone(), reply: sink }) {
+        let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+        fail lealone.common.io("scheduler mailbox full or closed")
+    }
+    reply
+}
+
+pub fn recv_response(move reply: std.sync.Channel<lealone.net.Response>) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let resp: lealone.net.Response = try {
+        reply.recv()?
+    } catch {
+        std.sync.ChannelClosed { .. } => {
+            let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+            fail lealone.common.io("scheduler reply closed")
+        },
+    }
+    let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+    resp
+}
+
+/// Receive a scheduler reply with a timeout. On timeout the reply channel is consumed and
+/// the scheduler's late send is ignored.
+pub fn recv_response_timeout(
+    move reply: std.sync.Channel<lealone.net.Response>,
+    timeout_ns: u64,
+) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match reply.recv_timeout(timeout_ns) {
+        .Ok(resp) => {
+            let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+            resp
+        },
+        .Err(err) => {
+            let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+            match err {
+                std.sync.RecvTimeoutError.Timeout => fail lealone.common.timeout("scheduler request timed out"),
+                std.sync.RecvTimeoutError.Closed => fail lealone.common.io("scheduler reply closed"),
+            }
+        },
+    }
+}
+
+/// Client-side helper: submit one SQL request to a scheduler mailbox and wait for its response.
+pub fn submit_sql(
+    inbox: std.sync.Channel<ServerJob>,
+    sql: str,
+) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = submit_sql_async(inbox, sql)?
+    recv_response(move reply)?
+}
+
+pub fn submit_sql_timeout(
+    inbox: std.sync.Channel<ServerJob>,
+    sql: str,
+    timeout_ns: u64,
+) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = submit_sql_async(inbox, sql)?
+    recv_response_timeout(move reply, timeout_ns)?
+}
+
+pub fn try_submit_sql(
+    inbox: std.sync.Channel<ServerJob>,
+    sql: str,
+) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = try_submit_sql_async(inbox, sql)?
+    recv_response(move reply)?
+}
+
+/// Open a new affine session on a scheduler; returns its scheduler-local session id.
+pub fn open_session_async(
+    inbox: std.sync.Channel<ServerJob>,
+) -> std.sync.Channel<u64> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<u64>(1u64)
+    let sink = reply.sink()
+    if !send_job(inbox, ServerJob.OpenSession { reply: sink }) {
+        let _ = std.sync.Channel.into_vec<u64>(move reply)
+        fail lealone.common.io("scheduler mailbox closed")
+    }
+    reply
+}
+
+pub fn recv_session_id(move reply: std.sync.Channel<u64>) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let sid: u64 = try {
+        reply.recv()?
+    } catch {
+        std.sync.ChannelClosed { .. } => {
+            let _ = std.sync.Channel.into_vec<u64>(move reply)
+            fail lealone.common.io("scheduler session reply closed")
+        },
+    }
+    let _ = std.sync.Channel.into_vec<u64>(move reply)
+    sid
+}
+
+pub fn open_session(
+    inbox: std.sync.Channel<ServerJob>,
+) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = open_session_async(inbox)?
+    recv_session_id(move reply)?
+}
+
+pub fn execute_session_async(
+    inbox: std.sync.Channel<ServerJob>,
+    session_id: u64,
+    sql: str,
+) -> std.sync.Channel<lealone.net.Response> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<lealone.net.Response>(1u64)
+    let sink = reply.sink()
+    if !send_job(inbox, ServerJob.ExecuteSession { session_id, sql: sql.clone(), reply: sink }) {
+        let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+        fail lealone.common.io("scheduler mailbox closed")
+    }
+    reply
+}
+
+pub fn execute_session_batch_async(
+    inbox: std.sync.Channel<ServerJob>,
+    session_id: u64,
+    sql: str,
+    params: Vec<Vec<lealone.common.Value>>,
+) -> std.sync.Channel<lealone.net.Response> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<lealone.net.Response>(1u64)
+    let sink = reply.sink()
+    if !send_job(inbox, ServerJob.Batch { session_id, sql: sql.clone(), params: params.clone(), reply: sink }) {
+        let _ = std.sync.Channel.into_vec<lealone.net.Response>(move reply)
+        fail lealone.common.io("scheduler mailbox closed")
+    }
+    reply
+}
+
+pub fn execute_session(
+    inbox: std.sync.Channel<ServerJob>,
+    session_id: u64,
+    sql: str,
+) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = execute_session_async(inbox, session_id, sql)?
+    recv_response(move reply)?
+}
+
+pub fn execute_session_timeout(
+    inbox: std.sync.Channel<ServerJob>,
+    session_id: u64,
+    sql: str,
+    timeout_ns: u64,
+) -> lealone.net.Response needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = execute_session_async(inbox, session_id, sql)?
+    recv_response_timeout(move reply, timeout_ns)?
+}
+
+pub fn close_session(
+    inbox: std.sync.Channel<ServerJob>,
+    session_id: u64,
+) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<u64>(1u64)
+    let sink = reply.sink()
+    if !send_job(inbox, ServerJob.CloseSession { session_id, reply: sink }) {
+        let _ = std.sync.Channel.into_vec<u64>(move reply)
+        fail lealone.common.io("scheduler mailbox closed")
+    }
+    recv_session_id(move reply)?
+}
+
+pub fn query_stats(
+    inbox: std.sync.Channel<ServerJob>,
+) -> SchedulerStats needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let reply = std.sync.Channel.new<SchedulerStats>(1u64)
+    let sink = reply.sink()
+    if !send_job(inbox, ServerJob.Stats { reply: sink }) {
+        let _ = std.sync.Channel.into_vec<SchedulerStats>(move reply)
+        fail lealone.common.io("scheduler mailbox closed")
+    }
+    let st: SchedulerStats = try {
+        reply.recv()?
+    } catch {
+        std.sync.ChannelClosed { .. } => {
+            let _ = std.sync.Channel.into_vec<SchedulerStats>(move reply)
+            fail lealone.common.io("scheduler stats reply closed")
+        },
+    }
+    let _ = std.sync.Channel.into_vec<SchedulerStats>(move reply)
+    st
+}
+
+/// Number of jobs currently waiting in a scheduler inbox (backpressure signal).
+pub fn inbox_pending(inbox: std.sync.Channel<ServerJob>) -> u64 {
+    inbox.len()
+}
+
+/// Round-robin scheduler selection helper.
+pub fn round_robin_index(counter: u64, scheduler_count: u64) -> u64 {
+    if scheduler_count == 0u64 { 0u64 } else { counter % scheduler_count }
+}
+
+/// Least-loaded scheduler selection helper over pending-queue lengths (ties pick the lowest index).
+pub fn least_loaded_index(pending: [u64]) -> u64 {
+    if pending.len() == 0u64 { return 0u64 }
+    let best = 0u64
+    let best_load = pending[0]
+    for i in 1..pending.len() {
+        if pending[i] < best_load {
+            best = i
+            best_load = pending[i]
+        }
+    }
+    best
+}
+
+/// Small round-robin scheduler selector that remembers the next slot.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct SchedulerSelector {
+    pub scheduler_count: u64,
+    pub next: u64,
+}
+
+pub fn SchedulerSelector.new(scheduler_count: u64) -> SchedulerSelector {
+    SchedulerSelector { scheduler_count, next: 0u64 }
+}
+
+pub fn SchedulerSelector.next_index(mut sel: SchedulerSelector) -> u64 {
+    if sel.scheduler_count == 0u64 { return 0u64 }
+    let idx = sel.next % sel.scheduler_count
+    sel.next += 1u64
+    idx
+}

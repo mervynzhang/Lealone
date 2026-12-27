@@ -1,0 +1,124 @@
+namespace lealone.sql.tests;
+
+priv fn ct_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "WITH non-recursive multiple CTEs columns and INSERT SELECT" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cte1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, qty INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (1, 'a', 10), (2, 'b', 3), (3, 'c', 7)")?
+        let r = lealone.sql.execute(mut db, mut s, "WITH big AS (SELECT id, name FROM items WHERE qty >= 5) SELECT name FROM big ORDER BY id")?
+        assert r.rows.len() == 2u64
+        assert ct_text(r, 0u64, 0u64) == "a"
+        assert ct_text(r, 1u64, 0u64) == "c"
+        let r2 = lealone.sql.execute(mut db, mut s, "WITH nums(a, b) AS (SELECT 2, 3) SELECT a + b AS s FROM nums")?
+        assert ct_text(r2, 0u64, 0u64) == "5"
+        let r3 = lealone.sql.execute(mut db, mut s, "WITH a AS (SELECT id, qty FROM items WHERE qty > 2), b AS (SELECT id, qty * 2 AS dq FROM a) SELECT id, dq FROM b ORDER BY dq")?
+        assert r3.rows.len() == 3u64
+        assert ct_text(r3, 0u64, 1u64) == "6"
+        assert ct_text(r3, 1u64, 1u64) == "14"
+        assert ct_text(r3, 2u64, 1u64) == "20"
+        let r4 = lealone.sql.execute(mut db, mut s, "WITH pairs AS (SELECT id AS aid, qty FROM items) SELECT i.name, p.qty FROM items i JOIN pairs p ON i.id = p.aid WHERE p.qty < 5")?
+        assert r4.rows.len() == 1u64 && ct_text(r4, 0u64, 0u64) == "b"
+        let empty = lealone.sql.execute(mut db, mut s, "WITH e AS (SELECT id FROM items WHERE id = 99) SELECT COUNT(*) FROM e")?
+        assert ct_text(empty, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE out_items (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "WITH src AS (SELECT id, name FROM items WHERE qty > 5) INSERT INTO out_items SELECT id, name FROM src")?
+        let ins = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM out_items")?
+        assert ct_text(ins, 0u64, 0u64) == "2"
+        db.close()
+    }
+}
+
+test "WITH RECURSIVE numbers graph and recursive join" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cte2", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT x FROM cnt ORDER BY x")?
+        assert r.rows.len() == 5u64
+        assert ct_text(r, 0u64, 0u64) == "1"
+        assert ct_text(r, 4u64, 0u64) == "5"
+        let r2 = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION SELECT x + 3 FROM cnt WHERE x < 8) SELECT x FROM cnt ORDER BY x")?
+        assert r2.rows.len() == 4u64
+        assert ct_text(r2, 2u64, 0u64) == "7"
+        assert ct_text(r2, 3u64, 0u64) == "10"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE edges (id INT PRIMARY KEY, parent INT, child INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO edges VALUES (1, 1, 2), (2, 1, 4), (3, 2, 3), (4, 4, 5)")?
+        let g = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE reach(id) AS (SELECT 1 UNION SELECT e.child FROM edges e JOIN reach r ON e.parent = r.id) SELECT id FROM reach ORDER BY id")?
+        assert g.rows.len() == 5u64
+        assert ct_text(g, 0u64, 0u64) == "1"
+        assert ct_text(g, 4u64, 0u64) == "5"
+        let cte_union = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3) SELECT x FROM cnt UNION ALL SELECT 99 ORDER BY 1")?
+        assert cte_union.rows.len() == 4u64
+        db.close()
+    }
+}
+
+test "CteTest Java CTE VALUES bodies outer VALUES/TABLE and table command" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cte_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS CteView")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS CteTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE CteTest(pk int NOT NULL PRIMARY KEY, name varchar(10), v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CteTest(pk, name, v) VALUES(1, 'a', 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CteTest(pk, name, v) VALUES(2, 'a', 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CteTest(pk, name, v) VALUES(3, 'b', 30)")?
+
+        let r1 = lealone.sql.execute(mut db, mut s, "WITH x AS (SELECT 1) SELECT * FROM x")?
+        assert r1.rows.len() == 1u64 && ct_text(r1, 0u64, 0u64) == "1"
+        let r2 = lealone.sql.execute(mut db, mut s, "WITH x AS (SELECT 1 AS a) SELECT x.a FROM x")?
+        assert r2.rows.len() == 1u64 && ct_text(r2, 0u64, 0u64) == "1"
+        let ex = lealone.sql.execute(mut db, mut s, "EXPLAIN WITH x AS (SELECT 1 AS a) SELECT a FROM x")?
+        assert ex.rows.len() == 1u64
+        let r3 = lealone.sql.execute(mut db, mut s, "WITH x AS (SELECT 1 AS a) SELECT x1.a, x2.a FROM x x1, x x2")?
+        assert r3.rows.len() == 1u64 && ct_text(r3.clone(), 0u64, 0u64) == "1" && ct_text(r3, 0u64, 1u64) == "1"
+        let r4 = lealone.sql.execute(mut db, mut s, "WITH x(a, b) AS (SELECT 1, 2) SELECT b FROM x WHERE a = 1")?
+        assert r4.rows.len() == 1u64 && ct_text(r4, 0u64, 0u64) == "2"
+        let r5 = lealone.sql.execute(mut db, mut s, "WITH x AS (SELECT name, sum(v) s FROM CteTest GROUP BY name) SELECT s FROM x WHERE name = 'a'")?
+        assert r5.rows.len() == 1u64 && ct_text(r5, 0u64, 0u64) == "30"
+        let r6 = lealone.sql.execute(mut db, mut s, "WITH x AS (VALUES(1), (2)) SELECT * FROM x")?
+        assert r6.rows.len() == 2u64
+        let r7 = lealone.sql.execute(mut db, mut s, "WITH x(a) AS (VALUES(1), (2)) SELECT a FROM x WHERE a > 1")?
+        assert r7.rows.len() == 1u64 && ct_text(r7, 0u64, 0u64) == "2"
+        let r8 = lealone.sql.execute(mut db, mut s, "WITH x AS (SELECT 1) VALUES(2)")?
+        assert r8.rows.len() == 1u64 && ct_text(r8, 0u64, 0u64) == "2"
+        let r9 = lealone.sql.execute(mut db, mut s, "WITH x AS (SELECT 1) TABLE CteTest")?
+        assert r9.rows.len() == 3u64
+        let rt = lealone.sql.execute(mut db, mut s, "TABLE CteTest")?
+        assert rt.rows.len() == 3u64 && rt.columns.len() == 3u64
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW CteView AS SELECT pk FROM CteTest WHERE pk = 2")?
+        let rv = lealone.sql.execute(mut db, mut s, "TABLE CteView")?
+        assert rv.rows.len() == 1u64 && ct_text(rv, 0u64, 0u64) == "2"
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "TABLE NoSuchTable")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "CteTest recursive CTE on table" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cte_java_rec", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE CteTest(pk int NOT NULL PRIMARY KEY, name varchar(10), v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CteTest(pk, name, v) VALUES(1, 'a', 10), (2, 'a', 20), (3, 'b', 30)")?
+        let r = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE r(n) AS (SELECT pk FROM CteTest UNION ALL SELECT n + 10 FROM r WHERE n < 3) SELECT n FROM r")?
+        assert r.rows.len() == 5u64
+        assert ct_text(r.clone(), 0u64, 0u64) == "1" && ct_text(r.clone(), 4u64, 0u64) == "12"
+        let r2 = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r")?
+        assert r2.rows.len() == 5u64
+        assert ct_text(r2.clone(), 0u64, 0u64) == "1" && ct_text(r2, 4u64, 0u64) == "5"
+        db.close_session(mut s)
+        db.close()
+    }
+}

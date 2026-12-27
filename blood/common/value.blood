@@ -1,0 +1,114 @@
+/// Value hierarchy shared by db, aose, aote, net and client.
+namespace lealone.common;
+
+/// The core SQL/storage value variants.
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Decimal { digits: str, scale: i64 },
+    Text(str),
+    Bytes(Vec<u8>),
+    Enum { ordinal: i64, label: str },
+    Array(Vec<Value>),
+}
+
+pub fn enum_value(ordinal: i64, label: str) -> Value {
+    Value.Enum { ordinal, label: label.clone() }
+}
+
+pub fn null() -> Value { Value.Null }
+
+pub fn bool(v: bool) -> Value { Value.Bool(v) }
+
+pub fn int(v: i64) -> Value { Value.Int(v) }
+
+pub fn real(v: f64) -> Value { Value.Real(v) }
+
+pub fn text(v: str) -> Value { Value.Text(v.clone()) }
+
+pub fn bytes(v: [u8]) -> Value {
+    let out = std.bytes.Bytes.with_capacity(v.len)
+    out.push_bytes(v)
+    Value.Bytes(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is Value.Null
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        Value.Bool(b) => Option.Some(b),
+        _ => Option.None,
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        Value.Int(i) => Option.Some(i),
+        Value.Enum { ordinal, .. } => Option.Some(ordinal),
+        _ => Option.None,
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        Value.Real(f) => Option.Some(f),
+        Value.Decimal { .. } => Option.Some(decimal_to_f64(v.clone())),
+        Value.Int(i) => Option.Some(i.to_f64()),
+        Value.Enum { ordinal, .. } => Option.Some(ordinal.to_f64()),
+        _ => Option.None,
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        Value.Text(s) => Option.Some(s.clone()),
+        Value.Enum { label, .. } => Option.Some(label.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn Value.as_bytes(v: Value) -> Option<Vec<u8>> {
+    match v {
+        Value.Bytes(b) => Option.Some(b.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn Value.as_array(v: Value) -> Option<Vec<Value>> {
+    match v {
+        Value.Array(a) => Option.Some(a.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn Value.array(move items: Vec<Value>) -> Value {
+    Value.Array(move items)
+}
+
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        Value.Null => "NULL",
+        Value.Bool(b) => if b { "true" } else { "false" },
+        Value.Int(i) => std.text.show(i),
+        Value.Real(f) => std.text.show(f),
+        Value.Decimal { .. } => lealone.common.decimal_to_text(v.clone()),
+        Value.Text(s) => s.clone(),
+        Value.Bytes(b) => std.text.show(b.len()),
+        Value.Enum { label, .. } => label.clone(),
+        Value.Array(a) => {
+            let out = "["
+            let n = a.len()
+            for i in 0..n {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, Value.to_text(a[i].clone()))
+            }
+            std.text.push(mut out, "]")
+            out
+        },
+    }
+}

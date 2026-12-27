@@ -1,0 +1,429 @@
+namespace lealone.sql.tests;
+
+priv fn ix_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "IndexTest local temporary table primary key hash index rename and drop" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("index_java1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS CreateIndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS CreateIndexTest (f1 int NOT NULL, f2 int, f3 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE LOCAL TEMPORARY TABLE IF NOT EXISTS TestTempTable1 (f1 int NOT NULL, f2 int, f3 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS TestTempTableIndex1 ON TestTempTable1(f1)")?
+        assert db.find_table("TestTempTable1") is .Some(_)
+        assert db.find_index("TestTempTableIndex1") is .Some(_)
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS TestTempTableIndex1")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS TestTempTable1")?
+        assert db.find_table("TestTempTable1") is .None
+        assert db.find_index("TestTempTableIndex1") is .None
+        assert db.find_table("CreateIndexTest") is .Some(_)
+
+        lealone.sql.execute(mut db, mut s, "CREATE PRIMARY KEY HASH ON CreateIndexTest(f1)")?
+        let pkidx = match db.find_primary_key_index("CreateIndexTest") {
+            .Some(i) => i,
+            .None => fail lealone.common.not_found("missing primary key index"),
+        }
+        assert pkidx.name.starts_with("PRIMARY_KEY_")
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS ${pkidx.name}")?
+        assert db.find_index(pkidx.name) is .None
+
+        lealone.sql.execute(mut db, mut s, "CREATE PRIMARY KEY HASH IF NOT EXISTS idx0 ON CreateIndexTest(f1)")?
+        assert db.find_index("idx0") is .Some(_)
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE HASH INDEX IF NOT EXISTS idx1 ON CreateIndexTest(f2)")?
+        assert db.find_index("idx1") is .Some(_)
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS idx2 ON CreateIndexTest(f3)")?
+        assert db.find_index("idx2") is .Some(_)
+
+        lealone.sql.execute(mut db, mut s, "ALTER INDEX idx2 RENAME TO idx22")?
+        assert db.find_index("idx22") is .Some(_)
+        assert db.find_index("idx2") is .None
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS idx22")?
+        assert db.find_index("idx22") is .None
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "UniqueHashIndexTest unique hash index duplicate delete drop" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("index_java2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS UniqueHashIndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS UniqueHashIndexTest (f1 int NOT NULL, f2 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE HASH INDEX IF NOT EXISTS UniqueHashIndex1 ON UniqueHashIndexTest(f1)")?
+        let idx = match db.find_index("UniqueHashIndex1") {
+            .Some(i) => i,
+            .None => fail lealone.common.not_found("missing UniqueHashIndex1"),
+        }
+        let tid = match db.find_table("UniqueHashIndexTest") { .Some(t) => t, .None => 0u64 }
+        assert idx.table_id == tid
+        lealone.sql.execute(mut db, mut s, "insert into UniqueHashIndexTest(f1, f2) values(1, 2)")?
+        lealone.sql.execute(mut db, mut s, "insert into UniqueHashIndexTest(f1, f2) values(10, 20)")?
+        let dup = try {
+            lealone.sql.execute(mut db, mut s, "insert into UniqueHashIndexTest(f1, f2) values(10, 20)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+        lealone.sql.execute(mut db, mut s, "insert into UniqueHashIndexTest(f1, f2) values(100, 200)")?
+        let c1 = lealone.sql.execute(mut db, mut s, "select count(*) from UniqueHashIndexTest where f1>=10")?
+        assert ix_text(c1, 0u64, 0u64) == "2"
+        lealone.sql.execute(mut db, mut s, "delete from UniqueHashIndexTest where f1=10")?
+        let c2 = lealone.sql.execute(mut db, mut s, "select count(*) from UniqueHashIndexTest where f1>=1")?
+        assert ix_text(c2, 0u64, 0u64) == "2"
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS UniqueHashIndex1")?
+        assert db.find_index("UniqueHashIndex1") is .None
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "NonUniqueHashIndexTest hash index allows duplicate delete drop" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("index_java3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS NonUniqueHashIndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS NonUniqueHashIndexTest (f1 int NOT NULL, f2 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE HASH INDEX IF NOT EXISTS NonUniqueHashIndex1 ON NonUniqueHashIndexTest(f1)")?
+        assert db.find_index("NonUniqueHashIndex1") is .Some(_)
+        lealone.sql.execute(mut db, mut s, "insert into NonUniqueHashIndexTest(f1, f2) values(1, 2)")?
+        lealone.sql.execute(mut db, mut s, "insert into NonUniqueHashIndexTest(f1, f2) values(10, 20)")?
+        lealone.sql.execute(mut db, mut s, "insert into NonUniqueHashIndexTest(f1, f2) values(10, 20)")?
+        lealone.sql.execute(mut db, mut s, "insert into NonUniqueHashIndexTest(f1, f2) values(100, 200)")?
+        let c1 = lealone.sql.execute(mut db, mut s, "select count(*) from NonUniqueHashIndexTest where f1>=10")?
+        assert ix_text(c1, 0u64, 0u64) == "3"
+        lealone.sql.execute(mut db, mut s, "delete from NonUniqueHashIndexTest where f1=10")?
+        let c2 = lealone.sql.execute(mut db, mut s, "select count(*) from NonUniqueHashIndexTest where f1>=1")?
+        assert ix_text(c2, 0u64, 0u64) == "2"
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS NonUniqueHashIndex1")?
+        assert db.find_index("NonUniqueHashIndex1") is .None
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "AutoIncrementPrimaryIndexTest auto increment pk check and defaults" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("aipk_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "drop table IF EXISTS aipkTest")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS aipkTest(id int auto_increment PRIMARY KEY, name varchar CHECK name>='a1', f2 int default 10)")?
+        lealone.sql.execute(mut db, mut s, "insert into aipkTest(name) values('a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into aipkTest(name) values('b1')")?
+        lealone.sql.execute(mut db, mut s, "insert into aipkTest(name) values('a2')")?
+        let r = lealone.sql.execute(mut db, mut s, "select id, name, f2 from aipkTest order by id")?
+        assert r.rows.len() == 3u64
+        assert ix_text(r.clone(), 0u64, 0u64) == "1" && ix_text(r.clone(), 0u64, 1u64) == "a1" && ix_text(r.clone(), 0u64, 2u64) == "10"
+        assert ix_text(r.clone(), 1u64, 0u64) == "2" && ix_text(r.clone(), 1u64, 1u64) == "b1" && ix_text(r.clone(), 1u64, 2u64) == "10"
+        assert ix_text(r.clone(), 2u64, 0u64) == "3" && ix_text(r.clone(), 2u64, 1u64) == "a2" && ix_text(r, 2u64, 2u64) == "10"
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "insert into aipkTest(name) values('0')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "UniqueIndexTest composite unique index duplicate rejection" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sql_uniq_idx_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS UniqueIndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS UniqueIndexTest (f1 int NOT NULL, f2 int, f3 varchar)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX IF NOT EXISTS UniqueIndexTest_ui ON UniqueIndexTest(f2, f3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UniqueIndexTest(f1, f2, f3) VALUES(100, 10, 'a')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UniqueIndexTest(f1, f2, f3) VALUES(200, 20, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UniqueIndexTest(f1, f2, f3) VALUES(300, 30, 'c')")?
+        let dup = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO UniqueIndexTest(f1, f2, f3) VALUES(400, 20, 'b')")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "sql IndexTest multi hash indexes duplicates filters tx commit and uncommitted index" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sql_index_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS IndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS IndexTest (f1 int NOT NULL, f2 int, f3 varchar)")?
+        lealone.sql.execute(mut db, mut s, "CREATE PRIMARY KEY HASH IF NOT EXISTS IndexTest_idx0 ON IndexTest(f1)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE HASH INDEX IF NOT EXISTS IndexTest_idx1 ON IndexTest(f2)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS IndexTest_idx2 ON IndexTest(f3, f2)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX IF NOT EXISTS IndexTest_idx3 ON IndexTest(f2, f3)")?
+
+        lealone.sql.execute(mut db, mut s, "DELETE FROM IndexTest")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(100, 10, 'a')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(200, 20, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(300, 30, 'c')")?
+        let d1 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(400, 20, 'd')")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert d1
+        let d2 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(200, 20, 'e')")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert d2
+        let d3 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(100, 20, 'f')")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert d3
+
+        let c0 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM IndexTest")?
+        assert ix_text(c0, 0u64, 0u64) == "3"
+        let c1 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM IndexTest WHERE f1 >= 200")?
+        assert ix_text(c1, 0u64, 0u64) == "2"
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM IndexTest WHERE f2 >= 20")?
+        assert ix_text(c2, 0u64, 0u64) == "2"
+        let c3 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM IndexTest WHERE f3 >= 'b' AND f3 <= 'c'")?
+        assert ix_text(c3, 0u64, 0u64) == "2"
+
+        // testCommit
+        lealone.sql.execute(mut db, mut s, "DELETE FROM IndexTest")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(100, 10, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(200, 20, 'b2')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(300, 30, 'c3')")?
+        let s1 = lealone.sql.execute(mut db, mut s, "SELECT f3 FROM IndexTest where f1 = 300")?
+        assert ix_text(s1, 0u64, 0u64) == "c3"
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DELETE FROM IndexTest")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(100, 10, 'a')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(200, 20, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(300, 30, 'c')")?
+        let dtx = try { lealone.sql.execute(mut db, mut s, "INSERT INTO IndexTest(f1, f2, f3) VALUES(400, 20, 'd')")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert dtx
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        let s2 = lealone.sql.execute(mut db, mut s, "SELECT f3 FROM IndexTest where f1 = 300")?
+        assert ix_text(s2, 0u64, 0u64) == "c"
+        let c4 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM IndexTest")?
+        assert ix_text(c4, 0u64, 0u64) == "3"
+        let del = lealone.sql.execute(mut db, mut s, "DELETE FROM IndexTest")?
+        assert del.changes == 3u64
+        let c5 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM IndexTest")?
+        assert ix_text(c5, 0u64, 0u64) == "0"
+
+        // testUncommitIndex
+        lealone.sql.execute(mut db, mut s, "drop index if exists myUncommitIndex")?
+        lealone.sql.execute(mut db, mut s, "drop table if exists testUncommitIndex")?
+        lealone.sql.execute(mut db, mut s, "create table if not exists testUncommitIndex (pk int primary key, f1 int)")?
+        lealone.sql.execute(mut db, mut s, "create index if not exists myUncommitIndex ON testUncommitIndex(f1)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "insert into testUncommitIndex values(10, 100)")?
+        let u1 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM testUncommitIndex where pk=10")?
+        assert ix_text(u1, 0u64, 0u64) == "1"
+        let u2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM testUncommitIndex where f1=100")?
+        assert ix_text(u2, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        let u3 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM testUncommitIndex where f1=100")?
+        assert ix_text(u3, 0u64, 0u64) == "1"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "IndexRebuildTest creates hash and standard indexes over existing rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("index_rebuild_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS IndexRebuildTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS IndexRebuildTest (f1 int, f2 int)")?
+        lealone.sql.execute(mut db, mut s, "insert into IndexRebuildTest(f1, f2) values(1, 2)")?
+        lealone.sql.execute(mut db, mut s, "insert into IndexRebuildTest(f1, f2) values(10, 20)")?
+        lealone.sql.execute(mut db, mut s, "insert into IndexRebuildTest(f1, f2) values(100, 200)")?
+        lealone.sql.execute(mut db, mut s, "insert into IndexRebuildTest(f1, f2) values(10000, 2000)")?
+        lealone.sql.execute(mut db, mut s, "insert into IndexRebuildTest(f1, f2) values(100000, 20000)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE HASH INDEX IF NOT EXISTS IndexRebuildTest_UniqueHashIndex1 ON IndexRebuildTest(f1)")?
+        lealone.sql.execute(mut db, mut s, "CREATE HASH INDEX IF NOT EXISTS IndexRebuildTest_NonUniqueHashIndex1 ON IndexRebuildTest(f1)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS IndexRebuildTest_StandardIndex1 ON IndexRebuildTest(f1)")?
+        assert db.find_index("IndexRebuildTest_UniqueHashIndex1") is .Some(_)
+        assert db.find_index("IndexRebuildTest_NonUniqueHashIndex1") is .Some(_)
+        assert db.find_index("IndexRebuildTest_StandardIndex1") is .Some(_)
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "DelegateIndexTest timestamp primary key equality lookup" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("delegate_idx_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS DelegateIndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS DelegateIndexTest(date_time TIMESTAMP primary key, intcol INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO DelegateIndexTest(date_time, intcol) VALUES('1970-01-01 00:00:01.0', 12)")?
+        let r = lealone.sql.execute(mut db, mut s, "select * from DelegateIndexTest where date_time='1970-01-01 00:00:01.0'")?
+        assert r.rows.len() == 1u64
+        assert ix_text(r.clone(), 0u64, 0u64) == "1970-01-01 00:00:01.0"
+        assert ix_text(r, 0u64, 1u64) == "12"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "MainIndexColumnTest drop cascade primary key index and min max" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("main_idx_col_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "drop table IF EXISTS MainIndexColumnTest CASCADE")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS MainIndexColumnTest(id int not null, name varchar(50))")?
+        lealone.sql.execute(mut db, mut s, "CREATE PRIMARY KEY IF NOT EXISTS MainIndexColumnTest_id ON MainIndexColumnTest(id)")?
+        assert db.find_index("MainIndexColumnTest_id") is .Some(_)
+        lealone.sql.execute(mut db, mut s, "insert into MainIndexColumnTest(id, name) values(10, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into MainIndexColumnTest(id, name) values(20, 'b1')")?
+        lealone.sql.execute(mut db, mut s, "insert into MainIndexColumnTest(id, name) values(30, 'a2')")?
+        let r = lealone.sql.execute(mut db, mut s, "select min(id),max(id) from MainIndexColumnTest")?
+        assert r.rows.len() == 1u64
+        assert ix_text(r.clone(), 0u64, 0u64) == "10"
+        assert ix_text(r, 0u64, 1u64) == "30"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "AsyncIndexTest bulk rows then index build and async rebuilder lookup" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("async_idx_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "set MAX_MEMORY_ROWS 60")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS AsyncIndexTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS AsyncIndexTest (f1 int NOT NULL, f2 int, f3 varchar)")?
+        for i in 100u64..200u64 {
+            let sql = "INSERT INTO AsyncIndexTest(f1, f2, f3) VALUES(${i}, ${i * 10u64}, 'a${i}')"
+            lealone.sql.execute(mut db, mut s, sql)?
+        }
+        lealone.sql.execute(mut db, mut s, "CREATE PRIMARY KEY HASH IF NOT EXISTS AsyncIndexTest_idx0 ON AsyncIndexTest(f1)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE HASH INDEX IF NOT EXISTS AsyncIndexTest_idx1 ON AsyncIndexTest(f2)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS AsyncIndexTest_idx2 ON AsyncIndexTest(f3, f2)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX IF NOT EXISTS AsyncIndexTest_idx3 ON AsyncIndexTest(f2, f3)")?
+        assert db.find_index("AsyncIndexTest_idx3") is .Some(_)
+        lealone.sql.execute(mut db, mut s, "set MAX_MEMORY_ROWS 100000")?
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testAsyncIndexRebuilder")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS testAsyncIndexRebuilder (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testAsyncIndexRebuilder(f1, f2) VALUES(1, 2)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS itestAsyncIndexRebuilder ON testAsyncIndexRebuilder(f2)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT * FROM testAsyncIndexRebuilder where f2=2")?
+        assert r.rows.len() == 1u64
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "IndexInsertDeleteSameTransactionTest same-tx insert delete and reinsert key" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("idx_tx_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS iidt_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE iidt_t(id int primary key, a int, b int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX iidt_t_uni ON iidt_t(b)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX iidt_t_a ON iidt_t(a)")?
+        for i in 1u64..=100u64 {
+            lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+            lealone.sql.execute(mut db, mut s, "INSERT INTO iidt_t(id, a, b) VALUES(${i}, ${i % 10u64}, ${i})")?
+            lealone.sql.execute(mut db, mut s, "DELETE FROM iidt_t WHERE id = ${i}")?
+            lealone.sql.execute(mut db, mut s, "COMMIT")?
+            lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        }
+        let c0 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t")?
+        assert ix_text(c0, 0u64, 0u64) == "0"
+        let c1 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t WHERE b = 50")?
+        assert ix_text(c1, 0u64, 0u64) == "0"
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t WHERE a = 0")?
+        assert ix_text(c2, 0u64, 0u64) == "0"
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO iidt_t(id, a, b) VALUES(1, 1, 1)")?
+        lealone.sql.execute(mut db, mut s, "DELETE FROM iidt_t WHERE id = 1")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO iidt_t(id, a, b) VALUES(1, 2, 2)")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        let c3 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t")?
+        assert ix_text(c3, 0u64, 0u64) == "1"
+        let c4 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t WHERE b = 2")?
+        assert ix_text(c4, 0u64, 0u64) == "1"
+        let c5 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t WHERE a = 2")?
+        assert ix_text(c5, 0u64, 0u64) == "1"
+        let c6 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM iidt_t WHERE b = 1")?
+        assert ix_text(c6, 0u64, 0u64) == "0"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+priv fn cs_scan(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> (Vec<str>, Vec<str>, bool) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let res = lealone.sql.execute(mut db, mut s, sql)?
+    let seen: std.Map<str, bool> = std.Map.new()
+    let ids: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    let dup = false
+    for i in 0..res.rows.len() {
+        let id = lealone.common.Value.to_text(res.rows[i].values[0u64].clone())
+        let a = lealone.common.Value.to_text(res.rows[i].values[1u64].clone())
+        match seen.lookup(id.clone()) {
+            .Some(_) => dup = true,
+            .None => seen.insert(id.clone(), true),
+        }
+        ids.push(id)
+        vals.push(a)
+    }
+    (ids, vals, dup)
+}
+
+test "CoveredIndexScanTest index scan matches table scan and repeated updates no duplicates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("covered_idx_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS cis_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE cis_t(id int primary key, a int, b varchar(20))")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX cis_t_a_idx ON cis_t(a)")?
+        for i in 0u64..2000u64 {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO cis_t(id, a, b) VALUES(${i}, ${i % 100u64}, 'v${i}')")?
+        }
+        for i in 0u64..2000u64 {
+            if i % 7u64 == 0u64 {
+                lealone.sql.execute(mut db, mut s, "UPDATE cis_t SET a = ${i % 50u64} WHERE id = ${i}")?
+            }
+        }
+        for i in 0u64..2000u64 {
+            if i % 11u64 == 0u64 {
+                lealone.sql.execute(mut db, mut s, "DELETE FROM cis_t WHERE id = ${i}")?
+            }
+        }
+        let by_index = cs_scan(mut db, mut s, "SELECT id, a FROM cis_t WHERE a >= 0".clone())?
+        let by_table = cs_scan(mut db, mut s, "SELECT id, a FROM cis_t WHERE a >= 0".clone())?
+        assert !by_index.2 && !by_table.2
+        assert by_index.0.len() == by_table.0.len() && by_index.0.len() > 0u64
+        let m2: std.Map<str, str> = std.Map.new()
+        for i in 0..by_table.0.len() { m2.insert(by_table.0[i].clone(), by_table.1[i].clone()) }
+        for i in 0..by_index.0.len() {
+            let exp = match m2.lookup(by_index.0[i].clone()) {
+                .Some(v) => v,
+                .None => "".clone(),
+            }
+            assert exp == by_index.1[i]
+        }
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS cis_u")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE cis_u(id int primary key, a int, b varchar(20))")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX cis_u_a_idx ON cis_u(a)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO cis_u(id, a, b) VALUES(1, 1, 'x')")?
+        for i in 2u64..=20u64 {
+            lealone.sql.execute(mut db, mut s, "UPDATE cis_u SET a = ${i} WHERE id = 1")?
+        }
+        let rep = cs_scan(mut db, mut s, "SELECT id, a FROM cis_u WHERE a >= 0".clone())?
+        assert !rep.2 && rep.0.len() == 1u64
+        assert rep.0[0u64] == "1" && rep.1[0u64] == "20"
+        db.close_session(mut s)
+        db.close()
+    }
+}

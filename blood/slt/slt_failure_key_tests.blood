@@ -1,0 +1,32 @@
+namespace lealone.slt.tests;
+
+priv fn fk_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn fk_make_failure(subtype: str, full_sql: str) -> lealone.slt.Failure {
+    let f = lealone.slt.Failure.new()
+    f.subtype = subtype.clone()
+    f.sql = if full_sql.len() <= 500u64 { full_sql.clone() } else { "${fk_slice(full_sql.clone(), 0u64, 500u64)}..." }
+    f.sql_full = Option.Some(full_sql.clone())
+    f
+}
+
+test "SltFailure key uses full SQL not clipped display SQL" {
+    let head = "SELECT col0 FROM tab0 WHERE "
+    while head.len() < 600u64 {
+        std.text.push(mut head, "col1 + ")
+    }
+    let full_a = "${head}1"
+    let full_b = "${head}2"
+    let a = fk_make_failure("exception".clone(), full_a.clone())
+    let b = fk_make_failure("exception".clone(), full_b.clone())
+    assert lealone.slt.Failure.key(a.clone()) != lealone.slt.Failure.key(b.clone())
+    assert lealone.slt.Failure.key(a.clone()) == lealone.slt.Failure.key(fk_make_failure("exception".clone(), full_a.clone()))
+    assert a.sql.len() < full_a.len()
+    assert full_a.len() > 500u64
+    assert lealone.slt.Failure.signature(a.clone()).starts_with("exception\t")
+    assert lealone.slt.Failure.gated(a.clone())
+}

@@ -1,0 +1,22 @@
+namespace lealone.fs.tests;
+
+test "FileUtils create directories delete recursive and config base dir fallback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-futils-${std.sys.Clock.now()}"
+        let nested = std.path.join(std.path.join(base.clone(), "a".clone()), "b".clone())
+        lealone.fs.FileUtils.create_directories(nested.clone())?
+        let f1 = std.path.join(nested.clone(), "x.txt".clone())
+        std.sys.Fs.write_atomic(f1.clone(), std.bytes.of_str("x").view_of())?
+        assert lealone.fs.FileUtils.exists(nested.clone())
+        assert lealone.fs.FileUtils.exists(f1.clone())
+        lealone.fs.FileUtils.delete_recursive(base.clone())?
+        assert !lealone.fs.FileUtils.exists(base.clone())
+        assert !lealone.fs.FileUtils.exists(f1)
+        // deleting a missing path is a no-op
+        lealone.fs.FileUtils.delete_recursive(base.clone())?
+        let cfg0 = lealone.common.default_config()
+        assert lealone.common.Config.base_dir_or(cfg0.clone(), "/tmp/default".clone()) == "/tmp/default"
+        let cfg1 = cfg0.with_base_dir("/tmp/custom".clone())
+        assert lealone.common.Config.base_dir_or(cfg1, "/tmp/default".clone()) == "/tmp/custom"
+    }
+}

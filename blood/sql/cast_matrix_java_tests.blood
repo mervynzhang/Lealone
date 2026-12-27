@@ -1,0 +1,170 @@
+namespace lealone.sql.tests;
+
+priv fn cm_val(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    if r.rows.len() == 0u64 || r.rows[0].values.len() == 0u64 { return lealone.common.Value.Null }
+    r.rows[0].values[0].clone()
+}
+
+priv fn cm_text(v: lealone.common.Value) -> str {
+    lealone.common.Value.to_text(v)
+}
+
+priv fn cm_num_eq(v: lealone.common.Value, expected: f64) -> bool {
+    let got = match v {
+        lealone.common.Value.Int(i) => i.to_f64(),
+        lealone.common.Value.Real(f) => f,
+        lealone.common.Value.Decimal { .. } => lealone.common.decimal_to_f64(v.clone()),
+        _ => return false,
+    }
+    std.f64.abs(got - expected) <= 0.000000001f64
+}
+
+priv fn cm_code(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> i32 needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let _ = lealone.sql.execute(mut db, mut s, sql.clone())?
+        0i32
+    } catch {
+        err => lealone.common.DbError.error_code(err),
+    }
+}
+
+test "CastMatrixTest numbers strings decimals floats integer ranges and metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cast_java_1", lealone.common.default_config())
+        let s = db.create_session()
+
+        // numberToStringAndBack
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(123 AS VARCHAR)")?) == "123"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(-1 AS VARCHAR)")?) == "-1"
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST('123' AS INT)")?, 123.0f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST('-123' AS INT)")?, -123.0f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(' 12 ' AS INT)")?, 12.0f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST('1.5' AS DOUBLE)")?, 1.5f64)
+
+        // stringToNumberErrors
+        assert cm_code(mut db, mut s, "SELECT CAST('' AS INT)") == 22018
+        assert cm_code(mut db, mut s, "SELECT CAST('' AS BIGINT)") == 22018
+        assert cm_code(mut db, mut s, "SELECT CAST('   ' AS INT)") == 22018
+        assert cm_code(mut db, mut s, "SELECT CAST('12abc' AS INT)") == 22018
+        assert cm_code(mut db, mut s, "SELECT CAST('abc' AS DOUBLE)") == 22018
+
+        // decimalCasts
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(1.999 AS DECIMAL(5,2))")?, 2.0f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(1.999 AS DECIMAL(5,0))")?, 2.0f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(1.234 AS DECIMAL(10,3))")?, 1.234f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(1.2345678901 AS DECIMAL(20,10))")?, 1.2345678901f64)
+        // BigDecimal("12345678901234567890"): exact 20-digit decimal value.
+        let big = cm_val(mut db, mut s, "SELECT CAST(12345678901234567890 AS DECIMAL(20,0))")?
+        match big {
+            lealone.common.Value.Decimal { digits, scale } => {
+                assert digits == "12345678901234567890" && scale == 0i64
+            },
+            _ => assert false,
+        }
+        let d52 = cm_val(mut db, mut s, "SELECT CAST(1.999 AS DECIMAL(5,2))")?
+        match d52 {
+            lealone.common.Value.Decimal { digits, scale } => {
+                assert digits == "200" && scale == 2i64
+                assert lealone.common.decimal_to_text(lealone.common.Value.Decimal { digits, scale }) == "2.00"
+            },
+            _ => assert false,
+        }
+
+        // decimalOverflowErrors
+        assert cm_code(mut db, mut s, "SELECT CAST(999.99 AS DECIMAL(3,1))") == 22003
+        assert cm_code(mut db, mut s, "SELECT CAST(1e40 AS DECIMAL(5,2))") == 22003
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS cm_dec")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE cm_dec(d decimal(4,2))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO cm_dec VALUES(99.99)")?
+        assert cm_code(mut db, mut s, "INSERT INTO cm_dec VALUES(999.99)") == 22001
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT d FROM cm_dec")?, 99.99f64)
+        lealone.sql.execute(mut db, mut s, "DROP TABLE cm_dec")?
+
+        // floatingPointToDecimal
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(CAST(1.23456789 AS DOUBLE) AS DECIMAL(10,4))")?, 1.2346f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(CAST(1.005 AS REAL) AS DECIMAL(10,2))")?, 1.01f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(CAST(1.005 AS DECIMAL(10,3)) AS DECIMAL(10,2))")?, 1.01f64)
+
+        // integerRangeCasts
+        assert cm_code(mut db, mut s, "SELECT CAST(200 AS TINYINT)") == 22003
+        assert cm_code(mut db, mut s, "SELECT CAST(12345678901234567890 AS BIGINT)") == 22003
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(-128 AS TINYINT)")?, -128.0f64)
+        assert cm_num_eq(cm_val(mut db, mut s, "SELECT CAST(127 AS TINYINT)")?, 127.0f64)
+
+        // decimalCastKeepsDeclaredPrecision metadata
+        let meta = lealone.sql.execute(mut db, mut s, "SELECT CAST(1.999 AS DECIMAL(5,2))")?
+        assert meta.column_type_name(0u64) == Option.Some("DECIMAL(5,2)".clone())
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "CastMatrixTest temporal uuid boolean null string length casts" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cast_java_2", lealone.common.default_config())
+        let s = db.create_session()
+
+        // temporalCasts
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(CAST('2020-01-02' AS DATE) AS VARCHAR)")?) == "2020-01-02"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(CAST(CAST('2020-01-02 03:04:05' AS TIMESTAMP) AS DATE) AS VARCHAR)")?) == "2020-01-02"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(CAST(CAST('2020-01-02 03:04:05' AS TIMESTAMP) AS TIME) AS VARCHAR)")?) == "03:04:05"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(CAST('2020-01-02 03:04:05' AS TIMESTAMP) AS VARCHAR)")?) == "2020-01-02 03:04:05.0"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(CAST(CAST('2020-01-02T03:04:05' AS TIMESTAMP) AS DATE) AS VARCHAR)")?) == "2020-01-02"
+        assert cm_code(mut db, mut s, "SELECT CAST('2020-13-01' AS DATE)") == 22007
+
+        // uuidCasts and invalidUuidStringIsRejected
+        let uuid = "550e8400-e29b-41d4-a716-446655440000".clone()
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(CAST('${uuid}' AS UUID) AS VARCHAR)")?) == uuid
+        assert cm_code(mut db, mut s, "SELECT CAST('zz' AS UUID)") == 22018
+        assert cm_code(mut db, mut s, "SELECT CAST('abc' AS UUID)") == 22018
+
+        // booleanCasts
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(TRUE AS VARCHAR)")?) == "TRUE"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(FALSE AS VARCHAR)")?) == "FALSE"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('true' AS BOOLEAN)")?) == "true"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('T' AS BOOLEAN)")?) == "true"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('F' AS BOOLEAN)")?) == "false"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(1 AS BOOLEAN)")?) == "true"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(0 AS BOOLEAN)")?) == "false"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('yes' AS BOOLEAN)")?) == "true"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(123 AS BOOLEAN)")?) == "true"
+
+        // nullAndStringLengthCasts
+        assert cm_val(mut db, mut s, "SELECT CAST(NULL AS INT)")?.is_null()
+        assert cm_val(mut db, mut s, "SELECT CAST(NULL AS VARCHAR)")?.is_null()
+        assert cm_val(mut db, mut s, "SELECT CAST(NULL AS DATE)")?.is_null()
+        assert cm_val(mut db, mut s, "SELECT CAST(NULL AS UUID)")?.is_null()
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('abcdef' AS VARCHAR(2))")?) == "ab"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('abc' AS VARCHAR(10))")?) == "abc"
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "CastMatrixTest CHAR cast pads to declared length and truncates longer values" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cast_java_char", lealone.common.default_config())
+        let s = db.create_session()
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('abc' AS CHAR(5))")?) == "abc  "
+        assert cm_text(cm_val(mut db, mut s, "SELECT CHAR_LENGTH(CAST('abc' AS CHAR(5)))")?) == "5"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST(1 AS CHAR(3))")?) == "1  "
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('abcdef' AS CHAR(3))")?) == "abc"
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('ab' AS CHARACTER(4))")?) == "ab  "
+        // VARCHAR/CHARACTER VARYING remains variable-length (no space padding).
+        assert cm_text(cm_val(mut db, mut s, "SELECT CAST('ab' AS VARCHAR(4))")?) == "ab"
+        assert cm_val(mut db, mut s, "SELECT CAST(NULL AS CHAR(5))")?.is_null()
+        db.close_session(mut s)
+        db.close()
+    }
+}

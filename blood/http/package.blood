@@ -1,0 +1,15 @@
+/// Lealone HTTP server core: HTTP request/response codecs, router, template engine and
+/// rule-based HTTP server engine (mirrors lealone-http core shapes).
+Package {
+    name: "http"
+    caps: [.Net, .Clock, .Scheduler, .Fs]
+    test_caps: [.Net, .Clock, .Scheduler, .Fs]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "net", caps: [.Net, .Clock, .Scheduler] }
+    ]
+    batches: [
+        Batch { name: "http", include: ["http/*.blood"], exclude: ["http/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["http/*_tests.blood"] }
+    ]
+}

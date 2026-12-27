@@ -1,0 +1,43 @@
+/// NetBuffer: a named accumulating packet buffer, mirroring Lealone's NetBuffer shape.
+namespace lealone.net;
+
+pub struct NetBuffer {
+    pub id: u64,
+    priv bytes: std.bytes.Bytes,
+}
+
+pub fn NetBuffer.new(id: u64) -> NetBuffer {
+    NetBuffer { id, bytes: std.bytes.Bytes.new() }
+}
+
+pub fn NetBuffer.with_capacity(id: u64, cap: u64) -> NetBuffer {
+    NetBuffer { id, bytes: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn NetBuffer.len(b: NetBuffer) -> u64 {
+    b.bytes.len()
+}
+
+pub fn NetBuffer.is_empty(b: NetBuffer) -> bool {
+    b.bytes.is_empty()
+}
+
+pub fn NetBuffer.clear(mut b: NetBuffer) {
+    b.bytes.clear()
+}
+
+pub fn NetBuffer.append(mut b: NetBuffer, data: [u8]) {
+    b.bytes.push_bytes(data)
+}
+
+pub fn NetBuffer.append_byte(mut b: NetBuffer, x: u8) {
+    b.bytes.push_byte(x)
+}
+
+pub fn NetBuffer.view_of(b: NetBuffer) -> [u8] {
+    b.bytes.view_of()
+}
+
+pub fn NetBuffer.into_vec(move b: NetBuffer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move b.bytes)
+}

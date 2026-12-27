@@ -1,0 +1,1157 @@
+/// sqllogictest script parser and minimal embedded SQL runner.
+namespace lealone.slt;
+
+struct SltRec {
+    line: i64,
+    conds: Vec<(str, str)>,
+    rec_type: str,
+    arg: str,
+    sort: str,
+    label: str,
+    sql: str,
+    expected: Vec<str>,
+}
+
+fn slt_strip_cr(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == '\r' {
+        slt_slice(s.clone(), 0u64, s.len() - 1u64)
+    } else {
+        s.clone()
+    }
+}
+
+fn slt_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+    }
+    true
+}
+
+fn slt_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn slt_inc_skip(mut v: Vec<(str, i64)>, key: str) {
+    for i in 0..v.len() {
+        if v[i].0 == key {
+            v[i] = (key.clone(), v[i].1 + 1i64)
+            return ()
+        }
+    }
+    v.push((key.clone(), 1i64))
+}
+
+fn slt_sort_skips(mut v: Vec<(str, i64)>) {
+    let n = v.len()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        let lim = n - i
+        while j + 1u64 < lim {
+            if v[j].0 > v[j + 1u64].0 {
+                let tmp = v[j].clone()
+                v[j] = v[j + 1u64].clone()
+                v[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn slt_header_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+        if i >= s.len() { break }
+        let start = i
+        while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1u64 }
+        out.push(slt_slice(s.clone(), start, i))
+    }
+    out
+}
+
+fn slt_line_len(s: str) -> u64 {
+    let n = s.len()
+    if n > 0u64 && s.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+}
+
+fn slt_blank_range(s: str, n: u64) -> bool {
+    for i in 0..n {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+    }
+    true
+}
+
+fn slt_starts_trimmed_range(s: str, n: u64, prefix: str) -> bool {
+    let i = 0u64
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') { i += 1u64 }
+    if i + prefix.len() > n { return false }
+    for j in 0..prefix.len() {
+        if s.byte(i + j) != prefix.byte(j) { return false }
+    }
+    true
+}
+
+fn slt_header_tokens_range(s: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' { i += 1u64 }
+        out.push(slt_slice(s, start, i))
+    }
+    out
+}
+
+fn slt_clip_sql(s: str, n: u64) -> str {
+    let out = ""
+    let pending_space = false
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if out.len() > 0u64 { pending_space = true }
+        } else {
+            if pending_space { std.text.push(mut out, " ") }
+            pending_space = false
+            if out.len() >= n {
+                std.text.push(mut out, "...")
+                return out
+            }
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn slt_parse_hashed_expected(s: str) -> Option<(i64, str)> {
+    let n = s.len()
+    while n > 0u64 && (s.byte(n - 1u64) == ' ' || s.byte(n - 1u64) == '\t') { n -= 1u64 }
+    let i = 0u64
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+    let d0 = i
+    let val = 0i64
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        val = val * 10i64 + (s.byte(i).to_i64() - 48i64)
+        i += 1u64
+    }
+    if i == d0 { return Option.None }
+    let marker = " values hashing to "
+    if i + marker.len() >= n { return Option.None }
+    for k in 0..marker.len() {
+        if s.byte(i + k) != marker.byte(k) { return Option.None }
+    }
+    let hstart = i + marker.len()
+    if n - hstart != 32u64 { return Option.None }
+    for k in hstart..n {
+        let b = s.byte(k)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return Option.None }
+    }
+    Option.Some((val, slt_slice(s, hstart, n)))
+}
+
+fn slt_parse_records(lines: Vec<str>) -> Vec<SltRec> {
+    let recs: Vec<SltRec> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let llen = slt_line_len(line)
+        if slt_blank_range(line, llen) || slt_starts_trimmed_range(line, llen, "#".clone()) {
+            i += 1u64
+            continue
+        }
+        let rec = SltRec {
+            line: (i + 1u64).to_i64(),
+            conds: Vec.new(),
+            rec_type: "".clone(),
+            arg: "".clone(),
+            sort: "nosort".clone(),
+            label: "".clone(),
+            sql: "".clone(),
+            expected: Vec.new(),
+        }
+        while i < lines.len() {
+            let cur = lines[i]
+            let clen = slt_line_len(cur)
+            if !slt_starts_trimmed_range(cur, clen, "skipif".clone())
+                && !slt_starts_trimmed_range(cur, clen, "onlyif".clone()) { break }
+            let ck = slt_header_tokens_range(cur, clen)
+            if ck.len() >= 2u64 { rec.conds.push((ck[0u64].clone(), ck[1u64].clone())) }
+            i += 1u64
+            while i < lines.len() && slt_starts_trimmed_range(lines[i], slt_line_len(lines[i]), "#".clone()) { i += 1u64 }
+        }
+        if i >= lines.len() { break }
+        let head_raw = lines[i]
+        let head_len = slt_line_len(head_raw)
+        let hash_pos = 0u64
+        let has_hash = false
+        for k in 0..head_len {
+            if !has_hash && head_raw.byte(k) == '#' {
+                hash_pos = k
+                has_hash = true
+            }
+        }
+        let head_end = if has_hash { hash_pos } else { head_len }
+        let tokens = slt_header_tokens_range(head_raw, head_end)
+        if tokens.len() == 0u64 { i += 1u64; continue }
+        let head0 = tokens[0].clone()
+        if head0 == "halt" {
+            rec.rec_type = "halt".clone()
+            recs.push(rec)
+            i += 1u64
+            continue
+        }
+        if head0 == "hash-threshold" {
+            rec.rec_type = "hash-threshold".clone()
+            if tokens.len() > 1u64 { rec.arg = tokens[1].clone() }
+            recs.push(rec)
+            i += 1u64
+            continue
+        }
+        if head0 == "statement" {
+            rec.rec_type = "statement".clone()
+            if tokens.len() > 1u64 { rec.arg = tokens[1].clone() }
+            i += 1u64
+            let sqltext = ""
+            while i < lines.len() {
+                let l = lines[i]
+                let ll = slt_line_len(l)
+                if slt_blank_range(l, ll) { break }
+                if slt_starts_trimmed_range(l, ll, "#".clone()) { i += 1u64; continue }
+                if sqltext.len() > 0u64 { std.text.push(mut sqltext, "\n") }
+                if ll == l.len() { std.text.push(mut sqltext, l) } else { std.text.push(mut sqltext, slt_slice(l, 0u64, ll)) }
+                i += 1u64
+            }
+            rec.sql = sqltext
+            recs.push(rec)
+            continue
+        }
+        if head0 == "query" {
+            rec.rec_type = "query".clone()
+            if tokens.len() > 1u64 { rec.arg = tokens[1].clone() }
+            for k in 2..tokens.len() {
+                let tok = tokens[k].clone()
+                if tok == "nosort" || tok == "rowsort" || tok == "valuesort" {
+                    rec.sort = tok
+                } else if slt_starts_with(tok.clone(), "label".clone()) {
+                    rec.label = tok
+                }
+            }
+            i += 1u64
+            let sqltext = ""
+            let divider = false
+            while i < lines.len() {
+                let l = lines[i]
+                let ll = slt_line_len(l)
+                if slt_blank_range(l, ll) { break }
+                if slt_starts_trimmed_range(l, ll, "#".clone()) { i += 1u64; continue }
+                if ll == 4u64 && l.byte(0u64) == '-' && l.byte(1u64) == '-' && l.byte(2u64) == '-' && l.byte(3u64) == '-' {
+                    divider = true
+                    i += 1u64
+                    break
+                }
+                if sqltext.len() > 0u64 { std.text.push(mut sqltext, "\n") }
+                if ll == l.len() { std.text.push(mut sqltext, l) } else { std.text.push(mut sqltext, slt_slice(l, 0u64, ll)) }
+                i += 1u64
+            }
+            rec.sql = sqltext
+            if divider {
+                while i < lines.len() {
+                    let l = lines[i]
+                    let ll = slt_line_len(l)
+                    if slt_blank_range(l, ll) { break }
+                    if slt_starts_trimmed_range(l, ll, "#".clone()) { i += 1u64; continue }
+                    if ll == l.len() { rec.expected.push(l.clone()) } else { rec.expected.push(slt_slice(l, 0u64, ll)) }
+                    i += 1u64
+                }
+            }
+            recs.push(rec)
+            continue
+        }
+        i += 1u64
+    }
+    recs
+}
+
+fn slt_fixed3(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN".clone() }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 { return "Infinity".clone() }
+        return "-Infinity".clone()
+    }
+    let neg = x < 0.0
+    let a = if neg { -x } else { x }
+    if a > 9_000_000_000_000.0 { return "${x}".clone() }
+    let ri = std.f64.floor(a * 1000.0 + 0.5).to_i64()
+    let whole = ri / 1000i64
+    let frac = ri % 1000i64
+    let frac_s = if frac < 10i64 {
+        "00${frac}".clone()
+    } else if frac < 100i64 {
+        "0${frac}".clone()
+    } else {
+        "${frac}".clone()
+    }
+    let sign = if neg { "-" } else { "" }
+    "${sign}${whole}.${frac_s}".clone()
+}
+
+fn slt_render_value(v: lealone.common.Value, type_char: u8) -> str {
+    if v.is_null() { return "NULL".clone() }
+    if type_char == 'T' {
+        let txt = lealone.common.Value.to_text(v)
+        if txt.len() == 0u64 { return "(empty)".clone() }
+        let out = std.bytes.Bytes.with_capacity(txt.len())
+        for i in 0..txt.len() {
+            let b = txt.byte(i)
+            if b < ' ' || b > '~' { out.push_byte('@') } else { out.push_byte(b) }
+        }
+        std.bytes.to_str(out.view_of()) ?? ""
+    } else if type_char == 'I' {
+        if v is lealone.common.Value.Int(x) { return "${x}".clone() }
+        if v is lealone.common.Value.Bool(b) { return if b { "1".clone() } else { "0".clone() } }
+        match v.as_f64() {
+            .Some(f) => "${f.to_i64()}".clone(),
+            .None => lealone.common.Value.to_text(v),
+        }
+    } else {
+        match v.as_f64() {
+            .Some(f) => slt_fixed3(f),
+            .None => lealone.common.Value.to_text(v),
+        }
+    }
+}
+
+fn slt_make_failure(
+    rel_file: str,
+    r: SltRec,
+    kind: str,
+    subtype: str,
+    expected: str,
+    actual: str,
+    detail: str,
+) -> Failure {
+    Failure {
+        file: rel_file.clone(),
+        line: r.line,
+        kind: kind.clone(),
+        subtype: subtype.clone(),
+        sql: slt_clip_sql(r.sql.clone(), 500u64),
+        sql_full: Option.Some(r.sql.clone()),
+        expected: expected.clone(),
+        actual: actual.clone(),
+        detail: detail.clone(),
+        allow_rule: "".clone(),
+        sql_has_all: false,
+    }
+}
+
+fn slt_join3(v: Vec<str>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < v.len() && i < 3u64 {
+        if i > 0u64 { std.text.push(mut out, " | ") }
+        std.text.push(mut out, v[i].clone())
+        i += 1u64
+    }
+    if v.len() > 3u64 {
+        if out.len() > 0u64 { std.text.push(mut out, " | ") }
+        std.text.push(mut out, "...(${v.len()} total)")
+    }
+    out
+}
+
+fn slt_md5_bytes(bytes: [u8]) -> str {
+    let dig = std.crypto.md5(bytes)
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16u64 {
+        let v = dig[i].to_u64()
+        out.push_byte(digits.byte(v >> 4u64))
+        out.push_byte(digits.byte(v & 15u64))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn slt_md5_flat(flat: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(flat.len() * 8u64)
+    for i in 0..flat.len() {
+        buf.push_str(flat[i])
+        buf.push_byte('\n')
+    }
+    slt_md5_bytes(buf.view_of())
+}
+
+pub fn SltRunner.run_file(
+    path: str,
+    rel_file: str,
+    db_name: str,
+) -> FileResult needs { std.sys.Fs, std.sys.Clock } {
+    SltRunner.run_file_timed(path, rel_file, db_name, -1i64)
+}
+
+pub fn SltRunner.run_file_with_timeout(
+    path: str,
+    rel_file: str,
+    db_name: str,
+    timeout_sec: i64,
+) -> FileResult needs { std.sys.Fs, std.sys.Clock } {
+    let timeout_ms = if timeout_sec > 0i64 { timeout_sec * 1000i64 } else { -1i64 }
+    SltRunner.run_file_timed(path, rel_file, db_name, timeout_ms)
+}
+
+pub fn SltRunner.run_file_with_timeout_ms(
+    path: str,
+    rel_file: str,
+    db_name: str,
+    timeout_ms: i64,
+) -> FileResult needs { std.sys.Fs, std.sys.Clock } {
+    SltRunner.run_file_timed(path, rel_file, db_name, timeout_ms)
+}
+
+pub fn SltRunner.run_file_concurrent_timeout_ms(
+    path: str,
+    rel_file: str,
+    db_name: str,
+    timeout_ms: i64,
+) -> FileResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let timeout_ns = if timeout_ms >= 0i64 { timeout_ms.to_u64() * 1_000_000u64 } else { 0u64 }
+    let res: FileResult = scope {
+        let cancel_token = std.tasks.scope_token()
+        let ch = std.sync.Channel.new<FileResult>(1u64)
+        let task = fork {
+            let r = SltRunner.run_file(path.clone(), rel_file.clone(), db_name.clone())
+            let _ = ch.send(r)
+            1u64
+        }
+        let outcome = match ch.recv_timeout(timeout_ns) {
+            .Ok(r) => {
+                let _ = task.join_ok()
+                r
+            },
+            .Err(_) => {
+                std.tasks.CancelToken.cancel(cancel_token)
+                let r = FileResult.new()
+                r.file = rel_file.clone()
+                r.timeout = true
+                r.ms = if timeout_ms < 0i64 { 0i64 } else { timeout_ms }
+                r.status = "TIMEOUT".clone()
+                let _ = task.join_ok()
+                r
+            },
+        }
+        let _ = std.sync.Channel.into_vec<FileResult>(move ch)
+        outcome
+    }
+    res
+}
+
+fn SltRunner.run_file_timed(
+    path: str,
+    rel_file: str,
+    db_name: str,
+    timeout_ms: i64,
+) -> FileResult needs { std.sys.Fs, std.sys.Clock } {
+    let res = FileResult.new()
+    let timer = std.time.Timer.start()
+    let timed_out = false
+    res.file = rel_file.clone()
+    let raw = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            res.setup_error = "cannot read ${path}".clone()
+            return res
+        },
+    }
+    let text = match (try std.bytes.to_str(raw.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => {
+            res.setup_error = "cannot decode ${path}".clone()
+            return res
+        },
+    }
+    let recs = slt_parse_records(slt_split_char(text, '\n'))
+    res.records = recs.len().to_i64()
+    let db = lealone.db.Database.open(db_name.clone(), lealone.common.default_config())
+    let s = db.create_session()
+    let executed = 0i64
+    let skipped = 0i64
+    let skipped_by: Vec<(str, i64)> = Vec.new()
+    let q_total = 0i64
+    let q_pass = 0i64
+    let q_fail = 0i64
+    let q_exception = 0i64
+    let q_row_count = 0i64
+    let q_value = 0i64
+    let q_hash = 0i64
+    let q_column_count = 0i64
+    let label_checks = 0i64
+    let label_fails = 0i64
+    let labels: std.Map<str, str> = std.Map.new<str, str>()
+    let stmt_ok_pass = 0i64
+    let stmt_ok_fail = 0i64
+    let stmt_err_pass = 0i64
+    let stmt_err_fail = 0i64
+    let ri = 0u64
+    while ri < recs.len() {
+        if (ri & 15u64) == 0u64 {
+            if std.tasks.scope_cancelled() {
+                timed_out = true
+                break
+            }
+            if timeout_ms >= 0i64 && timer.elapsed_ms() >= timeout_ms.to_u64() {
+                timed_out = true
+                break
+            }
+        }
+        let rec = recs[ri]
+        ri += 1u64
+        let skip = false
+        for ci in 0..rec.conds.len() {
+            let c0 = rec.conds[ci].0.clone()
+            let c1 = rec.conds[ci].1.clone()
+            let lc = slt_lower_str(c1.clone())
+            let ours = lc == "postgresql" || lc == "lealone"
+            if (c0 == "skipif" && ours) || (c0 == "onlyif" && !ours) {
+                skip = true
+                slt_inc_skip(mut skipped_by, "${c0} ${c1}")
+                break
+            }
+        }
+        if skip {
+            skipped += 1i64
+            continue
+        }
+        executed += 1i64
+        if rec.rec_type == "halt" { break }
+        if rec.rec_type == "hash-threshold" { continue }
+        if rec.rec_type == "statement" {
+            let expect_error = rec.arg == "error"
+            let got_error = false
+            let detail = ""
+            try {
+                let _ = lealone.sql.execute(mut db, mut s, rec.sql)?
+            } catch {
+                err => {
+                    got_error = true
+                    detail = lealone.common.DbError.message(err)
+                },
+            }
+            if expect_error {
+                if got_error {
+                    stmt_err_pass += 1i64
+                } else {
+                    stmt_err_fail += 1i64
+                    let f = slt_make_failure(rel_file.clone(), rec.clone(), "statement".clone(), "expected_error_got_ok".clone(), "error".clone(), "ok".clone(), "".clone())
+                    res.failures.push(f)
+                }
+            } else {
+                if !got_error {
+                    stmt_ok_pass += 1i64
+                } else {
+                    stmt_ok_fail += 1i64
+                    let f = slt_make_failure(rel_file.clone(), rec.clone(), "statement".clone(), "stmt_error".clone(), "ok".clone(), "error".clone(), detail.clone())
+                    res.failures.push(f)
+                }
+            }
+            continue
+        }
+        if rec.rec_type != "query" { continue }
+        q_total += 1i64
+        let types = rec.arg
+        let hashed = false
+        let want_n = -1i64
+        let want_hash = ""
+        if rec.expected.len() == 1u64 {
+            match slt_parse_hashed_expected(rec.expected[0]) {
+                .Some(pair) => {
+                    hashed = true
+                    want_n = pair.0
+                    want_hash = pair.1
+                },
+                .None => {},
+            }
+        }
+        let qres: Option<lealone.sql.QueryResult> = Option.None
+        let qerr = ""
+        try {
+            let qr = lealone.sql.execute(mut db, mut s, rec.sql)?
+            qres = Option.Some(qr)
+        } catch {
+            err => { qerr = lealone.common.DbError.message(err) }
+        }
+        let f: Option<Failure> = Option.None
+        match qres {
+            .None => {
+                q_exception += 1i64
+                let expv = slt_join3(rec.expected.clone())
+                f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "exception".clone(), expv, "SQLException".clone(), qerr.clone()))
+            },
+            .Some(qr) => {
+                if qr.columns.len() != types.len() {
+                    q_column_count += 1i64
+                    f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "column_count".clone(), "types=${types}", "columns=${qr.columns.len()}", "type-string length != result column count".clone()))
+                } else {
+                    let ncols = types.len()
+                    if ncols == 1u64 && qr.rows.len() == 1u64 && !hashed && rec.label.len() == 0u64 && rec.expected.len() == 1u64 {
+                        let vals = qr.rows[0u64].values.view_of()
+                        let v = if vals.len() > 0u64 { vals[0] } else { lealone.common.Value.Null }
+                        let sm = slt_render_value(v, types.byte(0u64))
+                        if rec.expected[0u64] != sm {
+                            q_value += 1i64
+                            let expv = "[0] ${rec.expected[0u64]}"
+                            let actv = "[0] ${sm}  (all: ${sm})"
+                            f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "value".clone(), expv, actv, "type=${types} sort=${rec.sort}"))
+                        }
+                    } else if hashed && rec.label.len() == 0u64 && ncols > 1u64 && rec.sort == "rowsort" {
+                        let rowbufs: Vec<str> = Vec.with_capacity(qr.rows.len())
+                        for rowi in 0..qr.rows.len() {
+                            let vals = qr.rows[rowi].values.view_of()
+                            let rb = std.bytes.Bytes.with_capacity(ncols * 8u64)
+                            for c in 0..ncols {
+                                let v = if c < vals.len() { vals[c] } else { lealone.common.Value.Null }
+                                rb.push_str(slt_render_value(v, types.byte(c)))
+                                rb.push_byte('\n')
+                            }
+                            rowbufs.push(std.bytes.to_str(rb.view_of()) ?? "")
+                        }
+                        if rowbufs.len() > 1u64 { rowbufs.sort() }
+                        let mdbuf = std.bytes.Bytes.with_capacity(qr.rows.len() * ncols * 8u64)
+                        for i in 0..rowbufs.len() { mdbuf.push_str(rowbufs[i]) }
+                        let hash = slt_md5_bytes(mdbuf.view_of())
+                        let flatlen = qr.rows.len() * ncols
+                        if want_n != flatlen.to_i64() || want_hash != hash {
+                            q_hash += 1i64
+                            let flat: Vec<str> = Vec.new()
+                            for i in 0..rowbufs.len() {
+                                let rb = rowbufs[i]
+                                let start = 0u64
+                                for k in 0..=rb.len() {
+                                    if k == rb.len() || rb.byte(k) == '\n' {
+                                        if k > start {
+                                            let outb = std.bytes.Bytes.with_capacity(k - start)
+                                            for p in start..k { outb.push_byte(rb.byte(p)) }
+                                            flat.push(std.bytes.to_str(outb.view_of()) ?? "")
+                                        }
+                                        start = k + 1u64
+                                    }
+                                }
+                            }
+                            let expv = "${want_n} values md5=${want_hash}"
+                            let actv = "${flatlen} values md5=${hash} first: ${slt_join3(flat.clone())}"
+                            f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "hash_mismatch".clone(), expv, actv, "type=${types} sort=${rec.sort}"))
+                        }
+                    } else {
+                    let flat: Vec<str> = Vec.new()
+                    if ncols == 1u64 {
+                        flat = Vec.with_capacity(qr.rows.len())
+                        for rowi in 0..qr.rows.len() {
+                            let vals = qr.rows[rowi].values.view_of()
+                            let v = if vals.len() > 0u64 { vals[0] } else { lealone.common.Value.Null }
+                            flat.push(slt_render_value(v, types.byte(0u64)))
+                        }
+                        if (rec.sort == "rowsort" || rec.sort == "valuesort") && flat.len() > 1u64 {
+                            flat.sort()
+                        }
+                    } else {
+                        let rendered_rows: Vec<Vec<str>> = Vec.with_capacity(qr.rows.len())
+                        for rowi in 0..qr.rows.len() {
+                            let vals = qr.rows[rowi].values.view_of()
+                            let rr: Vec<str> = Vec.with_capacity(ncols)
+                            for c in 0..ncols {
+                                let v = if c < vals.len() { vals[c] } else { lealone.common.Value.Null }
+                                rr.push(slt_render_value(v, types.byte(c)))
+                            }
+                            rendered_rows.push(rr)
+                        }
+                        if rec.sort == "rowsort" {
+                            rendered_rows.sort()
+                            for ri in 0..rendered_rows.len() {
+                                let rr = rendered_rows[ri].clone()
+                                for c in 0..rr.len() { flat.push(rr[c].clone()) }
+                            }
+                        } else if rec.sort == "valuesort" {
+                            for ri in 0..rendered_rows.len() {
+                                let rr = rendered_rows[ri].clone()
+                                for c in 0..rr.len() { flat.push(rr[c].clone()) }
+                            }
+                            flat.sort()
+                        } else {
+                            for ri in 0..rendered_rows.len() {
+                                let rr = rendered_rows[ri].clone()
+                                for c in 0..rr.len() { flat.push(rr[c].clone()) }
+                            }
+                        }
+                    }
+                    let hash = if hashed || rec.label.len() > 0u64 { slt_md5_flat(flat) } else { "".clone() }
+                    if rec.label.len() > 0u64 {
+                        label_checks += 1i64
+                        match labels.lookup(rec.label.clone()) {
+                            .Some(prev_hash) => {
+                                if prev_hash != hash {
+                                    label_fails += 1i64
+                                    let lf = slt_make_failure(rel_file.clone(), rec.clone(), "label".clone(), "label_mismatch".clone(), "hash ${prev_hash}".clone(), "hash ${hash}".clone(), "label ${rec.label} sees different results".clone())
+                                    res.failures.push(lf)
+                                }
+                            },
+                            .None => { labels.insert(rec.label.clone(), hash.clone()) },
+                        }
+                    }
+                    if hashed {
+                        if want_n != flat.len().to_i64() || want_hash != hash {
+                            q_hash += 1i64
+                            let expv = "${want_n} values md5=${want_hash}"
+                            let actv = "${flat.len()} values md5=${hash} first: ${slt_join3(flat.clone())}"
+                            f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "hash_mismatch".clone(), expv, actv, "type=${types} sort=${rec.sort}"))
+                        }
+                    } else if rec.expected.len() == 0u64 {
+                        if flat.len() > 0u64 {
+                            q_row_count += 1i64
+                            f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "row_count".clone(), "0 rows".clone(), "${flat.len()} values: ${slt_join3(flat.clone())}", "expected empty result".clone()))
+                        }
+                    } else if rec.expected.len() != flat.len() {
+                        q_row_count += 1i64
+                        let expv = "${rec.expected.len()} values: ${slt_join3(rec.expected.clone())}"
+                        let actv = "${flat.len()} values: ${slt_join3(flat.clone())}"
+                        f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "row_count".clone(), expv, actv, "type=${types} sort=${rec.sort}"))
+                    } else {
+                        let i = 0u64
+                        let mismatch = false
+                        while i < flat.len() && !mismatch {
+                            if rec.expected[i] != flat[i] {
+                                mismatch = true
+                                q_value += 1i64
+                                let expv = "[${i}] ${rec.expected[i]}"
+                                let actv = "[${i}] ${flat[i]}  (all: ${slt_join3(flat.clone())})"
+                                f = Option.Some(slt_make_failure(rel_file.clone(), rec.clone(), "query".clone(), "value".clone(), expv, actv, "type=${types} sort=${rec.sort}"))
+                            }
+                            i += 1u64
+                        }
+                    }
+                    }
+                }
+            },
+        }
+        match f {
+            .Some(fail) => {
+                res.failures.push(fail)
+                q_fail += 1i64
+            },
+            .None => { q_pass += 1i64 },
+        }
+    }
+    if timed_out {
+        db.close_session(mut s)
+        db.close()
+        res.timeout = true
+        res.ms = timer.elapsed_ms().to_i64()
+        res.status = "TIMEOUT".clone()
+        return res
+    }
+    slt_sort_skips(mut skipped_by)
+    res.skipped_by = skipped_by
+    res.executed = executed
+    res.skipped = skipped
+    res.q_total = q_total
+    res.q_pass = q_pass
+    res.q_fail = q_fail
+    res.q_exception = q_exception
+    res.q_row_count = q_row_count
+    res.q_value = q_value
+    res.q_hash = q_hash
+    res.q_column_count = q_column_count
+    res.label_checks = label_checks
+    res.label_fails = label_fails
+    res.stmt_ok_pass = stmt_ok_pass
+    res.stmt_ok_fail = stmt_ok_fail
+    res.stmt_err_pass = stmt_err_pass
+    res.stmt_err_fail = stmt_err_fail
+    db.close_session(mut s)
+    db.close()
+    res
+}
+
+pub fn SltRunner.db_name_for(rel_file: str) -> str {
+    let s = "slt_"
+    for i in 0..rel_file.len() {
+        let b = rel_file.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '/' {
+            let out = std.bytes.Bytes.with_capacity(1u64)
+            if b == '/' || b == '.' || b == '-' { out.push_byte('_') } else { out.push_byte(b) }
+            std.text.push(mut s, std.bytes.to_str(out.view_of()) ?? "")
+        } else {
+            std.text.push(mut s, "_")
+        }
+    }
+    s
+}
+
+pub fn SltRunner.slug_for(rel_file: str) -> str {
+    let base = if rel_file.len() >= 5u64 && slt_slice(rel_file.clone(), rel_file.len() - 5u64, rel_file.len()) == ".test" {
+        slt_slice(rel_file.clone(), 0u64, rel_file.len() - 5u64)
+    } else {
+        rel_file.clone()
+    }
+    let out = ""
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if b == '/' || b == '\\' {
+            std.text.push(mut out, "_")
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        } else {
+            std.text.push(mut out, "_")
+        }
+    }
+    out
+}
+
+fn slt_fs_write(path: str, content: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content.clone()).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("slt write failed: ${path}"),
+    }
+}
+
+fn slt_fs_read(path: str) -> str needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("slt read failed: ${path}"),
+    }
+    match (try std.bytes.to_str(raw.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => fail lealone.common.io("slt decode failed: ${path}"),
+    }
+}
+
+fn slt_tsv_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' { std.text.push(mut out, "\\\\") }
+        else if b == '\t' { std.text.push(mut out, "\\t") }
+        else if b == '\n' { std.text.push(mut out, "\\n") }
+        else if b == '\r' { std.text.push(mut out, "\\r") }
+        else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        }
+    }
+    out
+}
+
+fn slt_json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { std.text.push(mut out, "\\\"") }
+        else if b == '\\' { std.text.push(mut out, "\\\\") }
+        else if b == '\n' { std.text.push(mut out, "\\n") }
+        else if b == '\r' { std.text.push(mut out, "\\r") }
+        else if b == '\t' { std.text.push(mut out, "\\t") }
+        else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        }
+    }
+    out
+}
+
+pub fn SltRunner.json_for(r: FileResult) -> str {
+    let sb = "{\"file\":\"${slt_json_escape(r.file.clone())}\""
+    sb = "${sb},\"records\":${r.records}"
+    sb = "${sb},\"executed\":${r.executed}"
+    sb = "${sb},\"skipped\":${r.skipped}"
+    sb = "${sb},\"queries\":${r.q_total}"
+    sb = "${sb},\"pass\":${r.q_pass}"
+    sb = "${sb},\"fail\":${r.q_fail}"
+    sb = "${sb},\"fail_exception\":${r.q_exception}"
+    sb = "${sb},\"fail_value\":${r.q_value}"
+    sb = "${sb},\"fail_row_count\":${r.q_row_count}"
+    sb = "${sb},\"fail_hash\":${r.q_hash}"
+    sb = "${sb},\"fail_column_count\":${r.q_column_count}"
+    sb = "${sb},\"stmt_ok_pass\":${r.stmt_ok_pass}"
+    sb = "${sb},\"stmt_ok_fail\":${r.stmt_ok_fail}"
+    sb = "${sb},\"stmt_err_pass\":${r.stmt_err_pass}"
+    sb = "${sb},\"stmt_err_fail\":${r.stmt_err_fail}"
+    sb = "${sb},\"label_checks\":${r.label_checks}"
+    sb = "${sb},\"label_fails\":${r.label_fails}"
+    sb = "${sb},\"allowlisted\":${r.allowlisted}"
+    sb = "${sb},\"unexpected\":${r.unexpected}"
+    sb = "${sb},\"baseline\":${r.baseline}"
+    sb = "${sb},\"delta\":${r.delta}"
+    sb = "${sb},\"status\":\"${slt_json_escape(r.status.clone())}\""
+    sb = "${sb},\"timeout\":${r.timeout}"
+    sb = "${sb},\"ms\":${r.ms}"
+    sb = "${sb},\"setup_error\":\"${slt_json_escape(r.setup_error.clone())}\""
+    sb = "${sb},\"skipped_by\":{"
+    let first_skip = true
+    for si in 0..r.skipped_by.len() {
+        if !first_skip { sb = "${sb}," }
+        first_skip = false
+        sb = "${sb}\"${slt_json_escape(r.skipped_by[si].0.clone())}\":${r.skipped_by[si].1}"
+    }
+    sb = "${sb}}}"
+    sb
+}
+
+pub fn SltRunner.write_report(out_dir: str, results: Vec<FileResult>) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("slt report mkdir failed: ${out_dir}"),
+    }
+    let summary = "file\tqueries\tpass\tfail\tallowlisted\tunexpected\tbaseline\tdelta\tstmt_fail\tskipped\tms\tstatus\n"
+    let fails = "file\tline\tkind\tsubtype\tallow_rule\tsql\texpected\tactual\tdetail\n"
+    for ri in 0..results.len() {
+        let r = results[ri].clone()
+        let slug = SltRunner.slug_for(r.file.clone())
+        let json_path = std.path.join(out_dir.clone(), "${slug}.json".clone())
+        slt_fs_write(json_path, "${SltRunner.json_for(r.clone())}\n")?
+        summary = "${summary}${r.file}\t${r.q_total}\t${r.q_pass}\t${r.gated_fail}\t${r.allowlisted}\t${r.unexpected}\t${r.baseline}\t${r.delta}\t${r.stmt_ok_fail + r.stmt_err_fail}\t${r.skipped}\t${r.ms}\t${r.status}\n"
+        for fi in 0..r.failures.len() {
+            let f = r.failures[fi].clone()
+            fails = "${fails}${f.file}\t${f.line}\t${f.kind}\t${f.subtype}\t${f.allow_rule}\t${slt_tsv_escape(f.sql.clone())}\t${slt_tsv_escape(f.expected.clone())}\t${slt_tsv_escape(f.actual.clone())}\t${slt_tsv_escape(f.detail.clone())}\n"
+        }
+    }
+    slt_fs_write(std.path.join(out_dir.clone(), "summary.tsv".clone()), summary)?
+    slt_fs_write(std.path.join(out_dir.clone(), "failures.tsv".clone()), fails)?
+}
+
+pub fn SltRunner.read_file_list(list_file: str) -> Vec<str> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let text = slt_fs_read(list_file)?
+    let out: Vec<str> = Vec.new()
+    for i in 0..slt_split_char(text, '\n').len() {
+        let line = slt_trim(slt_split_char(text.clone(), '\n')[i].clone())
+        if line.len() > 0u64 && !slt_starts_with(line.clone(), "#".clone()) {
+            out.push(line)
+        }
+    }
+    out
+}
+
+pub fn SltRunner.reset_base_dir(base_dir: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let text = base_dir.clone()
+    let has_slt = false
+    let low = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        one.push_byte(lb)
+        std.text.push(mut low, std.bytes.to_str(one.view_of()) ?? "")
+    }
+    let limit = if low.len() >= 3u64 { low.len() - 2u64 } else { 0u64 }
+    for i in 0..limit {
+        if slt_slice(low.clone(), i, i + 3u64) == "slt" { has_slt = true }
+    }
+    if !has_slt { fail lealone.common.io("refusing to delete ${base_dir} (path does not contain 'slt')") }
+    let ex = try { std.sys.Fs.exists(base_dir.clone())? } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("slt base dir exists failed"),
+    }
+    if ex {
+        try { std.sys.Fs.remove_tree(base_dir.clone())? } catch {
+            std.sys.IoError { .. } => fail lealone.common.io("slt base dir remove failed"),
+        }
+    }
+    try { std.sys.Fs.make_dir_all(base_dir.clone())? } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("slt base dir mkdir failed"),
+    }
+}
+
+pub fn SltRunner.parse_args(args: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a.len() < 2u64 || a.byte(0u64) != '-' || a.byte(1u64) != '-' { continue }
+        let eq = 0u64
+        let has_eq = false
+        for j in 2..a.len() {
+            if !has_eq && a.byte(j) == '=' { eq = j; has_eq = true }
+        }
+        if has_eq {
+            out.push((slt_slice(a.clone(), 2u64, eq), slt_slice(a.clone(), eq + 1u64, a.len())))
+        } else {
+            out.push((slt_slice(a.clone(), 2u64, a.len()), "true".clone()))
+        }
+    }
+    out
+}
+
+fn slt_arg(args: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i].0 == key { return Option.Some(args[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn SltRunner.run_files(
+    suite_dir: str,
+    files: Vec<str>,
+    out_dir: str,
+    baseline: Baseline,
+) -> Vec<FileResult> needs { std.sys.Fs, std.sys.Clock } fails { lealone.common.DbError } {
+    SltRunner.run_files_with_timeout(suite_dir, files, out_dir, baseline, -1i64)?
+}
+
+fn slt_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ex = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !ex { return false }
+    let st = try { std.sys.Fs.stat(path.clone())? } catch { std.sys.IoError { .. } => return false }
+    match st.kind {
+        std.sys.FileKind.Dir => true,
+        _ => false,
+    }
+}
+
+fn slt_sort_strings(mut v: Vec<str>) {
+    let n = v.len()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        let lim = n - i
+        while j + 1u64 < lim {
+            if v[j] > v[j + 1u64] {
+                let tmp = v[j].clone()
+                v[j] = v[j + 1u64].clone()
+                v[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn slt_collect_test_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let dir = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("slt list failed: ${dir}"),
+    }
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        let child = if rel.len() == 0u64 { nm.clone() } else { "${rel}/${nm}" }
+        match entries[i].kind {
+            std.sys.FileKind.Dir => slt_collect_test_files(root.clone(), child, mut out)?,
+            std.sys.FileKind.File => {
+                if nm.len() >= 5u64 && slt_slice(nm.clone(), nm.len() - 5u64, nm.len()) == ".test" {
+                    out.push(child)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn SltRunner.run_files_with_rules(
+    suite_dir: str,
+    files: Vec<str>,
+    out_dir: str,
+    rules: Vec<Rule>,
+    baseline: Baseline,
+    timeout_sec: i64,
+) -> Vec<FileResult> needs { std.sys.Fs, std.sys.Clock } fails { lealone.common.DbError } {
+    let results: Vec<FileResult> = Vec.new()
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let path = std.path.join(suite_dir.clone(), rel.clone())
+        let ex = try { std.sys.Fs.exists(path.clone())? } catch {
+            std.sys.IoError { .. } => fail lealone.common.io("slt file exists failed: ${path}"),
+        }
+        if !ex {
+            let r = FileResult.new()
+            r.file = rel.clone()
+            r.setup_error = "file not found: ${path}".clone()
+            r.status = "MISSING".clone()
+            results.push(r)
+        } else {
+            let r = SltRunner.run_file_with_timeout(path, rel.clone(), SltRunner.db_name_for(rel.clone()), timeout_sec)
+            results.push(r)
+        }
+    }
+    SltBaseline.classify_with_rules(mut results, rules, baseline)
+    SltRunner.write_report(out_dir, results.clone())?
+    results
+}
+
+pub fn SltRunner.run_files_with_timeout(
+    suite_dir: str,
+    files: Vec<str>,
+    out_dir: str,
+    baseline: Baseline,
+    timeout_sec: i64,
+) -> Vec<FileResult> needs { std.sys.Fs, std.sys.Clock } fails { lealone.common.DbError } {
+    SltRunner.run_files_with_rules(suite_dir, files, out_dir, Vec.new(), baseline, timeout_sec)?
+}
+
+pub fn SltRunner.run_cli(args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let parsed = SltRunner.parse_args(args)
+    match slt_arg(parsed.clone(), "help".clone()) {
+        .Some(_) => return 0i64,
+        .None => {},
+    }
+    let dir = match slt_arg(parsed.clone(), "dir".clone()) { .Some(v) => v, .None => "/tmp/sqllogictest/test".clone() }
+    let out_dir = match slt_arg(parsed.clone(), "out".clone()) { .Some(v) => v, .None => "target/slt-report".clone() }
+    // Java SltRunner.main skips the run when the sqllogictest suite directory is missing.
+    if !slt_is_dir(dir.clone()) { return 0i64 }
+    match slt_arg(parsed.clone(), "base-dir".clone()) {
+        .Some(bd) => try { SltRunner.reset_base_dir(bd)? } catch { _ => {} },
+        .None => {},
+    }
+    let files: Vec<str> = match slt_arg(parsed.clone(), "files".clone()) {
+        .Some(fl) => try { SltRunner.read_file_list(fl.clone())? } catch { _ => Vec.new() },
+        .None => {
+            let discovered: Vec<str> = Vec.new()
+            try { slt_collect_test_files(dir.clone(), "".clone(), mut discovered)? } catch { _ => {} }
+            slt_sort_strings(mut discovered)
+            discovered
+        },
+    }
+    let rules = match slt_arg(parsed.clone(), "allowlist".clone()) {
+        .Some(al) => {
+            let exists = try { std.sys.Fs.exists(al.clone())? } catch { std.sys.IoError { .. } => false }
+            if exists { try { SltBaseline.load_allowlist_file(al.clone())? } catch { _ => Vec.new() } } else { Vec.new() }
+        },
+        .None => Vec.new(),
+    }
+    let baseline = match slt_arg(parsed.clone(), "baseline".clone()) {
+        .Some(bl) => {
+            let exists = try { std.sys.Fs.exists(bl.clone())? } catch { std.sys.IoError { .. } => false }
+            if exists { try { SltBaseline.load_baseline_file(bl.clone())? } catch { _ => Baseline.new() } } else { Baseline.new() }
+        },
+        .None => Baseline.new(),
+    }
+    let timeout_sec = match slt_arg(parsed.clone(), "timeout".clone()) {
+        .Some(v) => try { slt_parse_i64(v)? } catch { _ => 120i64 },
+        .None => 120i64,
+    }
+    let results = try {
+        SltRunner.run_files_with_rules(dir.clone(), files.clone(), out_dir.clone(), rules.clone(), baseline.clone(), timeout_sec)?
+    } catch {
+        _ => Vec.new(),
+    }
+    let table = SltBaseline.delta_table(results.clone(), true)
+    let delta_path = std.path.join(out_dir.clone(), "delta.txt".clone())
+    try { slt_fs_write(delta_path, table)? } catch { _ => {} }
+    SltBaseline.regressions(results, true).len().to_i64()
+}

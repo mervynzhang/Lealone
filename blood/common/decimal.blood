@@ -1,0 +1,640 @@
+/// Exact arbitrary-precision decimal (BigDecimal-style) helpers for Value.Decimal.
+/// Representation: signed canonical integer `digits` plus non-negative `scale`.
+namespace lealone.common;
+
+fn dec_push_byte(mut s: str, b: u8) {
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(b)
+    std.text.push(mut s, std.bytes.to_str(one.view_of()) ?? "")
+}
+
+fn dec_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn dec_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    dec_slice(s, a, b)
+}
+
+fn dec_is_zero_digits(d: str) -> bool {
+    let start = if d.len() > 0u64 && (d.byte(0u64) == '-' || d.byte(0u64) == '+') { 1u64 } else { 0u64 }
+    for i in start..d.len() {
+        if d.byte(i) != '0' { return false }
+    }
+    true
+}
+
+pub fn decimal_norm_digits(raw: str) -> str {
+    let neg = false
+    let start = 0u64
+    if raw.len() > 0u64 && (raw.byte(0u64) == '-' || raw.byte(0u64) == '+') {
+        neg = raw.byte(0u64) == '-'
+        start = 1u64
+    }
+    let i = start
+    while i < raw.len() && raw.byte(i) == '0' { i += 1u64 }
+    if i >= raw.len() { return "0".clone() }
+    let out = if neg { "-" } else { "" }
+    for k in i..raw.len() {
+        let b = raw.byte(k)
+        if b < '0' || b > '9' { continue }
+        dec_push_byte(mut out, b)
+    }
+    if dec_is_zero_digits(out.clone()) { return "0".clone() }
+    out
+}
+
+fn dec_abs_digits(d: str) -> str {
+    if d.len() > 0u64 && d.byte(0u64) == '-' { dec_slice(d, 1u64, d.len()) } else { d.clone() }
+}
+
+fn dec_sign_digits(d: str) -> i64 {
+    if dec_is_zero_digits(d.clone()) { return 0i64 }
+    if d.len() > 0u64 && d.byte(0u64) == '-' { -1i64 } else { 1i64 }
+}
+
+fn dec_append_zeros(d: str, n: u64) -> str {
+    let out = d.clone()
+    for _ in 0..n { dec_push_byte(mut out, '0') }
+    out
+}
+
+fn dec_cmp_mag(a: str, b: str) -> i64 {
+    let aa = decimal_norm_digits(a.clone())
+    let bb = decimal_norm_digits(b.clone())
+    let an = dec_abs_digits(aa.clone())
+    let bn = dec_abs_digits(bb.clone())
+    if an.len() < bn.len() { return -1i64 }
+    if an.len() > bn.len() { return 1i64 }
+    for i in 0..an.len() {
+        if an.byte(i) < bn.byte(i) { return -1i64 }
+        if an.byte(i) > bn.byte(i) { return 1i64 }
+    }
+    0i64
+}
+
+fn dec_add_mag(a: str, b: str) -> str {
+    let aa = dec_abs_digits(a)
+    let bb = dec_abs_digits(b)
+    let la = aa.len()
+    let lb = bb.len()
+    let n = if la > lb { la } else { lb }
+    let out: Vec<u8> = Vec.with_capacity(n + 1u64)
+    for _ in 0..(n + 1u64) { out.push(0u8) }
+    let ia = la
+    let ib = lb
+    let pos = n + 1u64
+    let carry = 0u32
+    while pos > 0u64 {
+        pos -= 1u64
+        let da = if ia > 0u64 { ia -= 1u64; aa.byte(ia).to_u32() - 48u32 } else { 0u32 }
+        let db = if ib > 0u64 { ib -= 1u64; bb.byte(ib).to_u32() - 48u32 } else { 0u32 }
+        let sum = da + db + carry
+        out[pos] = (sum % 10u32).to_u8() + 48u8
+        carry = sum / 10u32
+        if ia == 0u64 && ib == 0u64 && carry == 0u32 && pos > 0u64 {
+            // remaining leading slots stay zero and are stripped below
+        }
+    }
+    let s = ""
+    let started = false
+    for i in 0..out.len() {
+        let b = out[i]
+        if !started && b == 48u8 { continue }
+        started = true
+        dec_push_byte(mut s, b)
+    }
+    if s.len() == 0u64 { "0".clone() } else { s }
+}
+
+fn dec_sub_mag(a: str, b: str) -> str {
+    let aa = dec_abs_digits(a)
+    let bb = dec_abs_digits(b)
+    let la = aa.len()
+    let lb = bb.len()
+    let out: Vec<u8> = Vec.with_capacity(la)
+    for _ in 0..la { out.push(0u8) }
+    let ia = la
+    let ib = lb
+    let borrow = 0i32
+    let pos = la
+    while pos > 0u64 {
+        pos -= 1u64
+        let dv = if ia > 0u64 { ia -= 1u64; aa.byte(ia).to_i32() - 48i32 } else { 0i32 }
+        let sv = if ib > 0u64 { ib -= 1u64; bb.byte(ib).to_i32() - 48i32 } else { 0i32 }
+        let mut_dv = dv - sv - borrow
+        borrow = 0i32
+        if mut_dv < 0i32 {
+            mut_dv += 10i32
+            borrow = 1i32
+        }
+        out[pos] = mut_dv.to_u8() + 48u8
+    }
+    let s = ""
+    let started = false
+    for i in 0..out.len() {
+        let b = out[i]
+        if !started && b == 48u8 { continue }
+        started = true
+        dec_push_byte(mut s, b)
+    }
+    if s.len() == 0u64 { "0".clone() } else { s }
+}
+
+fn dec_mul_mag(a: str, b: str) -> str {
+    let aa = dec_abs_digits(a)
+    let bb = dec_abs_digits(b)
+    if dec_is_zero_digits(aa.clone()) || dec_is_zero_digits(bb.clone()) { return "0".clone() }
+    let la = aa.len()
+    let lb = bb.len()
+    let out: Vec<u32> = Vec.with_capacity(la + lb)
+    for _ in 0..(la + lb) { out.push(0u32) }
+    let i = la
+    while i > 0u64 {
+        i -= 1u64
+        let da = aa.byte(i).to_u32() - 48u32
+        let j = lb
+        while j > 0u64 {
+            j -= 1u64
+            let db = bb.byte(j).to_u32() - 48u32
+            let idx = i + j + 1u64
+            let cur = out[idx] + da * db
+            out[idx] = cur % 10u32
+            let carry = cur / 10u32
+            let cidx = idx - 1u64
+            out[cidx] = out[cidx] + carry
+        }
+    }
+    // Normalize carries.
+    let idx = out.len()
+    while idx > 1u64 {
+        idx -= 1u64
+        let carry = out[idx] / 10u32
+        out[idx] = out[idx] % 10u32
+        out[idx - 1u64] = out[idx - 1u64] + carry
+    }
+    let s = ""
+    let started = false
+    for m in 0..out.len() {
+        let d = out[m] % 10u32
+        if !started && d == 0u32 { continue }
+        started = true
+        dec_push_byte(mut s, d.to_u8() + 48u8)
+    }
+    if s.len() == 0u64 { "0".clone() } else { s }
+}
+
+fn dec_mul_small_mag(a: str, m: u32) -> str {
+    if m == 0u32 || dec_is_zero_digits(a.clone()) { return "0".clone() }
+    let aa = dec_abs_digits(a)
+    let out: Vec<u8> = Vec.with_capacity(aa.len() + 4u64)
+    let i = aa.len()
+    let carry = 0u32
+    while i > 0u64 {
+        i -= 1u64
+        let d = aa.byte(i).to_u32() - 48u32
+        let v = d * m + carry
+        out.push((v % 10u32).to_u8() + 48u8)
+        carry = v / 10u32
+    }
+    while carry > 0u32 {
+        out.push((carry % 10u32).to_u8() + 48u8)
+        carry = carry / 10u32
+    }
+    let s = ""
+    let k = out.len()
+    while k > 0u64 {
+        k -= 1u64
+        dec_push_byte(mut s, out[k])
+    }
+    s
+}
+
+fn dec_divmod_mag(a: str, b: str) -> (str, str) {
+    let aa = dec_abs_digits(a)
+    let bb = dec_abs_digits(b)
+    let q = ""
+    let rem = "0".clone()
+    for i in 0..aa.len() {
+        let digit = aa.byte(i)
+        let next_rem = rem.clone()
+        dec_push_byte(mut next_rem, digit)
+        rem = decimal_norm_digits(next_rem)
+        let qd = 0u32
+        while dec_cmp_mag(rem.clone(), bb.clone()) >= 0i64 && qd < 9u32 {
+            // qd can be up to 9; subtract with borrow via compare loop
+            let d1 = rem.clone()
+            let d2 = bb.clone()
+            if dec_cmp_mag(d1.clone(), d2.clone()) < 0i64 { break }
+            // subtract magnitude
+            let rr = dec_sub_mag_signed(d1, d2)
+            rem = rr
+            qd += 1u32
+        }
+        dec_push_byte(mut q, qd.to_u8() + 48u8)
+    }
+    (decimal_norm_digits(q), decimal_norm_digits(rem))
+}
+
+fn dec_sub_mag_signed(a: str, b: str) -> str {
+    dec_sub_mag(a, b)
+}
+
+pub fn decimal_value(digits: str, scale: i64) -> Value {
+    let d = decimal_norm_digits(digits)
+    if scale < 0i64 {
+        Value.Decimal { digits: dec_append_zeros(d, (-scale).to_u64()), scale: 0i64 }
+    } else {
+        Value.Decimal { digits: d, scale }
+    }
+}
+
+pub fn decimal_from_int(i: i64) -> Value {
+    Value.Decimal { digits: std.text.show(i), scale: 0i64 }
+}
+
+pub fn decimal_from_text(text: str) -> Option<Value> {
+    let t = dec_trim(text)
+    if t.len() == 0u64 { return Option.None }
+    let i = 0u64
+    let neg = false
+    if t.byte(0u64) == '-' { neg = true; i = 1u64 }
+    else if t.byte(0u64) == '+' { i = 1u64 }
+    let digs = ""
+    let frac = 0u64
+    let seen_dot = false
+    let seen_digit = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            seen_digit = true
+            dec_push_byte(mut digs, b)
+            if seen_dot { frac += 1u64 }
+            i += 1u64
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit { return Option.None }
+    let exp = 0i64
+    if i < t.len() && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        i += 1u64
+        let eneg = false
+        if i < t.len() && (t.byte(i) == '+' || t.byte(i) == '-') {
+            eneg = t.byte(i) == '-'
+            i += 1u64
+        }
+        let ed = ""
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+            dec_push_byte(mut ed, t.byte(i))
+            i += 1u64
+        }
+        if ed.len() == 0u64 { return Option.None }
+        let ev: i64 = try { std.num.parse_i64(ed.clone())? } catch { _ => return Option.None }
+        exp = if eneg { -ev } else { ev }
+    }
+    if i != t.len() { return Option.None }
+    let digits_raw = if neg { "-${digs}" } else { digs.clone() }
+    let scale_i = frac.to_i64() - exp
+    if scale_i < 0i64 {
+        let d = decimal_norm_digits(digits_raw)
+        return Option.Some(Value.Decimal { digits: dec_append_zeros(d, (-scale_i).to_u64()), scale: 0i64 })
+    }
+    Option.Some(Value.Decimal { digits: decimal_norm_digits(digits_raw), scale: scale_i })
+}
+
+pub fn decimal_from_f64(f: f64) -> Option<Value> {
+    let s = std.text.show(f)
+    decimal_from_text(s)
+}
+
+pub fn Value.decimal_digits(v: Value) -> str {
+    match v {
+        Value.Decimal { digits, .. } => digits.clone(),
+        _ => "0".clone(),
+    }
+}
+
+pub fn Value.decimal_scale(v: Value) -> i64 {
+    match v {
+        Value.Decimal { scale, .. } => scale,
+        _ => 0i64,
+    }
+}
+
+pub fn Value.is_decimal(v: Value) -> bool {
+    match v {
+        Value.Decimal { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn decimal_to_text(v: Value) -> str {
+    match v {
+        Value.Decimal { digits, scale } => {
+            let d = decimal_norm_digits(digits)
+            if scale <= 0i64 { return dec_append_zeros(d, (-scale).to_u64()) }
+            let neg = d.len() > 0u64 && d.byte(0u64) == '-'
+            let abs = dec_abs_digits(d)
+            let sc = scale.to_u64()
+            let out = if neg { "-" } else { "" }
+            let alen = abs.len()
+            if alen <= sc {
+                std.text.push(mut out, "0.".clone())
+                for _ in 0..(sc - alen) { dec_push_byte(mut out, '0') }
+                std.text.push(mut out, abs)
+            } else {
+                let ilen = alen - sc
+                std.text.push(mut out, dec_slice(abs.clone(), 0u64, ilen))
+                std.text.push(mut out, ".".clone())
+                std.text.push(mut out, dec_slice(abs, ilen, alen))
+            }
+            out
+        },
+        _ => Value.to_text(v),
+    }
+}
+
+pub fn decimal_to_f64(v: Value) -> f64 {
+    let t = decimal_to_text(v)
+    let f: Option<f64> = try { Option.Some(std.num.parse_f64(t)?) } catch { _ => Option.None }
+    match f { .Some(x) => x, .None => 0.0f64 }
+}
+
+pub fn decimal_abs(v: Value) -> Value {
+    match v {
+        Value.Decimal { digits, scale } => {
+            let d = decimal_norm_digits(digits)
+            if dec_sign_digits(d.clone()) < 0i64 {
+                Value.Decimal { digits: dec_abs_digits(d), scale }
+            } else {
+                Value.Decimal { digits: d, scale }
+            }
+        },
+        _ => v,
+    }
+}
+
+pub fn decimal_neg(v: Value) -> Value {
+    match v {
+        Value.Decimal { digits, scale } => {
+            let d = decimal_norm_digits(digits)
+            let s = dec_sign_digits(d.clone())
+            if s == 0i64 { Value.Decimal { digits: "0".clone(), scale } }
+            else if s > 0i64 { Value.Decimal { digits: "-${d}", scale } }
+            else { Value.Decimal { digits: dec_abs_digits(d), scale } }
+        },
+        _ => v,
+    }
+}
+
+pub fn decimal_add(a: Value, b: Value) -> Value {
+    let da = a.decimal_digits()
+    let db = b.decimal_digits()
+    let sa = a.decimal_scale()
+    let sb = b.decimal_scale()
+    let scale = if sa > sb { sa } else { sb }
+    let aa = dec_append_zeros(da, (scale - sa).to_u64())
+    let bb = dec_append_zeros(db, (scale - sb).to_u64())
+    let signa = dec_sign_digits(aa.clone())
+    let signb = dec_sign_digits(bb.clone())
+    if signa == 0i64 { return Value.Decimal { digits: decimal_norm_digits(bb), scale } }
+    if signb == 0i64 { return Value.Decimal { digits: decimal_norm_digits(aa), scale } }
+    if signa == signb {
+        let mag = dec_add_mag(aa, bb)
+        let d = if signa < 0i64 { "-${mag}" } else { mag }
+        return Value.Decimal { digits: decimal_norm_digits(d), scale }
+    }
+    let mag_cmp = dec_cmp_mag(aa.clone(), bb.clone())
+    if mag_cmp == 0i64 { return Value.Decimal { digits: "0".clone(), scale } }
+    if mag_cmp > 0i64 {
+        let mag = dec_sub_mag(aa, bb)
+        let d = if signa < 0i64 { "-${mag}" } else { mag }
+        return Value.Decimal { digits: decimal_norm_digits(d), scale }
+    } else {
+        let mag = dec_sub_mag(bb, aa)
+        let d = if signb < 0i64 { "-${mag}" } else { mag }
+        return Value.Decimal { digits: decimal_norm_digits(d), scale }
+    }
+}
+
+pub fn decimal_sub(a: Value, b: Value) -> Value {
+    decimal_add(a, decimal_neg(b))
+}
+
+pub fn decimal_mul(a: Value, b: Value) -> Value {
+    let sa = a.decimal_scale()
+    let sb = b.decimal_scale()
+    let da = a.decimal_digits()
+    let db = b.decimal_digits()
+    let signa = dec_sign_digits(da.clone())
+    let signb = dec_sign_digits(db.clone())
+    let scale = sa + sb
+    if signa == 0i64 || signb == 0i64 {
+        return Value.Decimal { digits: "0".clone(), scale }
+    }
+    let mag = dec_mul_mag(da, db)
+    let d = if signa != signb { "-${mag}" } else { mag }
+    Value.Decimal { digits: decimal_norm_digits(d), scale }
+}
+
+pub fn decimal_div(a: Value, b: Value, result_scale: i64) -> Value {
+    let da = a.decimal_digits()
+    let db = b.decimal_digits()
+    let signa = dec_sign_digits(da.clone())
+    let signb = dec_sign_digits(db.clone())
+    let sa = a.decimal_scale()
+    let sb = b.decimal_scale()
+    if signb == 0i64 { return Value.Null }
+    if signa == 0i64 { return Value.Decimal { digits: "0".clone(), scale: 0i64 } }
+    let scale = if result_scale < 0i64 { 0i64 } else { result_scale }
+    let shift = sb - sa + scale
+    let mut_num = dec_abs_digits(da)
+    let mut_den = dec_abs_digits(db)
+    if shift >= 0i64 {
+        mut_num = dec_append_zeros(mut_num, shift.to_u64())
+    } else {
+        mut_den = dec_append_zeros(mut_den, (-shift).to_u64())
+    }
+    let (q, rem) = dec_divmod_mag(mut_num, mut_den.clone())
+    let twice_rem = dec_mul_small_mag(rem, 2u32)
+    let mut_q = q.clone()
+    if dec_cmp_mag(twice_rem, mut_den) >= 0i64 {
+        mut_q = dec_add_mag(mut_q, "1".clone())
+    }
+    if dec_sign_digits(mut_q.clone()) == 0i64 {
+        return Value.Decimal { digits: "0".clone(), scale: 0i64 }
+    }
+    // Strip trailing fractional zeros to canonical minimal scale.
+    let mut_d = mut_q
+    let mut_sc = scale
+    while mut_sc > 0i64 && mut_d.len() > 0u64 && mut_d.byte(mut_d.len() - 1u64) == '0' {
+        mut_d = dec_slice(mut_d, 0u64, mut_d.len() - 1u64)
+        mut_sc -= 1i64
+    }
+    if signa != signb { mut_d = "-${mut_d}" }
+    Value.Decimal { digits: decimal_norm_digits(mut_d), scale: mut_sc }
+}
+
+pub fn decimal_cmp(a: Value, b: Value) -> i64 {
+    let sa = a.decimal_scale()
+    let sb = b.decimal_scale()
+    let da = a.decimal_digits()
+    let db = b.decimal_digits()
+    let scale = if sa > sb { sa } else { sb }
+    let aa = decimal_norm_digits(dec_append_zeros(da, (scale - sa).to_u64()))
+    let bb = decimal_norm_digits(dec_append_zeros(db, (scale - sb).to_u64()))
+    let signa = dec_sign_digits(aa.clone())
+    let signb = dec_sign_digits(bb.clone())
+    if signa < signb { return -1i64 }
+    if signa > signb { return 1i64 }
+    if signa == 0i64 { return 0i64 }
+    let magc = dec_cmp_mag(aa, bb)
+    if signa < 0i64 { -magc } else { magc }
+}
+
+pub fn decimal_precision(v: Value) -> i64 {
+    let d = v.decimal_digits()
+    let abs = dec_abs_digits(decimal_norm_digits(d))
+    if dec_is_zero_digits(abs.clone()) { return 1i64 }
+    abs.len().to_i64()
+}
+
+pub fn decimal_round(v: Value, target: i64, truncate_only: bool) -> Value {
+    let d = decimal_norm_digits(v.decimal_digits())
+    let scale = v.decimal_scale()
+    if target >= scale {
+        return Value.Decimal { digits: dec_append_zeros(d, (target - scale).to_u64()), scale: target }
+    }
+    let drop = (scale - target).to_u64()
+    let neg = dec_sign_digits(d.clone()) < 0i64
+    let abs = dec_abs_digits(d)
+    let keep_len = if abs.len() > drop { abs.len() - drop } else { 0u64 }
+    let mut_kept = if keep_len > 0u64 { dec_slice(abs.clone(), 0u64, keep_len) } else { "".clone() }
+    let first_dropped = if keep_len < abs.len() { abs.byte(keep_len) } else { '0' }
+    if !truncate_only && first_dropped >= '5' {
+        mut_kept = dec_add_mag(mut_kept, "1".clone())
+    }
+    if mut_kept.len() == 0u64 { mut_kept = "0".clone() }
+    let nonzero = !dec_is_zero_digits(mut_kept.clone())
+    if target < 0i64 {
+        let out_d = dec_append_zeros(mut_kept, (-target).to_u64())
+        let signed = if neg && nonzero { "-${out_d}" } else { out_d }
+        return Value.Decimal { digits: decimal_norm_digits(signed), scale: 0i64 }
+    }
+    let signed = if neg && nonzero { "-${mut_kept}" } else { mut_kept }
+    Value.Decimal { digits: decimal_norm_digits(signed), scale: target }
+}
+
+pub fn decimal_to_i64_rounded(v: Value) -> Option<i64> {
+    let r = decimal_round(v, 0i64, false)
+    let t = decimal_to_text(r)
+    try { Option.Some(std.num.parse_i64(t)?) } catch { _ => Option.None }
+}
+
+fn dec_small_u32(s: str) -> u32 {
+    let v = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { v = v * 10u32 + (b - 48u8).to_u32() }
+    }
+    v
+}
+
+fn dec_bytes_from_mag(digits_abs: str) -> Vec<u8> {
+    let cur = decimal_norm_digits(digits_abs)
+    if cur == "0" { return Vec.new() }
+    let rev: Vec<u8> = Vec.new()
+    while cur != "0" {
+        let (q, r) = dec_divmod_mag(cur.clone(), "256".clone())
+        rev.push(dec_small_u32(r).to_u8())
+        cur = q
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Minimal BigInteger.toByteArray() two's-complement big-endian bytes.
+pub fn decimal_to_bigint_bytes(v: Value) -> Vec<u8> {
+    let d = decimal_norm_digits(v.decimal_digits())
+    if dec_is_zero_digits(d.clone()) {
+        let zero: Vec<u8> = Vec.new()
+        zero.push(0u8)
+        return zero
+    }
+    let neg = d.len() > 0u64 && d.byte(0u64) == '-'
+    let mag = dec_bytes_from_mag(dec_abs_digits(d))
+    if !neg {
+        if mag.len() > 0u64 && (mag[0u64] & 0x80u8) != 0u8 {
+            let out: Vec<u8> = Vec.with_capacity(mag.len() + 1u64)
+            out.push(0u8)
+            for i in 0..mag.len() { out.push(mag[i]) }
+            return out
+        }
+        return mag
+    }
+    let out: Vec<u8> = Vec.with_capacity(mag.len() + 1u64)
+    for i in 0..mag.len() { out.push(mag[i] ^ 0xffu8) }
+    let i = out.len()
+    let carry = 1u16
+    while i > 0u64 && carry > 0u16 {
+        i -= 1u64
+        let sum = out[i].to_u16() + carry
+        out[i] = (sum & 0xffu16).to_u8()
+        carry = sum >> 8u16
+    }
+    if out.len() > 0u64 && (out[0u64] & 0x80u8) == 0u8 {
+        let padded: Vec<u8> = Vec.with_capacity(out.len() + 1u64)
+        padded.push(0xffu8)
+        for k in 0..out.len() { padded.push(out[k]) }
+        return padded
+    }
+    out
+}
+
+/// Decode BigInteger two's-complement big-endian bytes into Value.Decimal.
+pub fn decimal_from_bigint_bytes(bytes: Vec<u8>, scale: i64) -> Value {
+    if bytes.len() == 0u64 {
+        return Value.Decimal { digits: "0".clone(), scale }
+    }
+    let neg = (bytes[0u64] & 0x80u8) != 0u8
+    let mag: Vec<u8> = Vec.with_capacity(bytes.len())
+    if neg {
+        for i in 0..bytes.len() { mag.push(bytes[i] ^ 0xffu8) }
+        let i = mag.len()
+        let carry = 1u16
+        while i > 0u64 && carry > 0u16 {
+            i -= 1u64
+            let sum = mag[i].to_u16() + carry
+            mag[i] = (sum & 0xffu16).to_u8()
+            carry = sum >> 8u16
+        }
+    } else {
+        for i in 0..bytes.len() { mag.push(bytes[i]) }
+    }
+    let d = "0"
+    for i in 0..mag.len() {
+        let m = dec_mul_small_mag(d.clone(), 256u32)
+        let bstr = std.text.show(mag[i].to_u64())
+        d = decimal_norm_digits(dec_add_mag(m, bstr))
+    }
+    if dec_is_zero_digits(d.clone()) {
+        return Value.Decimal { digits: "0".clone(), scale }
+    }
+    let signed = if neg { "-${d}" } else { d }
+    Value.Decimal { digits: decimal_norm_digits(signed), scale }
+}

@@ -1,0 +1,229 @@
+namespace lealone.sql.tests;
+
+test "DbTestBase DbObjectTestBase ConstraintTestBase IndexTestBase helpers" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        // DbTestBase.create_server_session through ServerSessionFactory known db list
+        let known: Vec<str> = Vec.new()
+        known.push("TSDB".clone())
+        let ss = lealone.sql.DbTestBase.create_server_session(known.clone(), "jdbc:lealone:tcp://localhost:9210/TSDB".clone())?
+        assert ss.status is lealone.db.SessionStatus.Open && ss.user == "admin"
+        let missing_code = try {
+            let _ = lealone.sql.DbTestBase.create_server_session(known, "jdbc:lealone:tcp://localhost:9210/NO_SUCH".clone())?
+            0i32
+        } catch { e => lealone.common.DbError.error_code(e) }
+        assert missing_code == 90013
+
+        let db = lealone.db.Database.open("tsbase_db", lealone.common.default_config())
+        let s = db.create_session()
+
+        // DbObjectTestBase update/query/get/find helpers
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "CREATE TABLE utest(pk varchar(100) PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")? == 0u64
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "INSERT INTO utest(pk, f1, f2, f3) VALUES('a', 'x', 'y', 7)")? == 1u64
+        let res = lealone.sql.DbObjectTestBase.execute_query(mut db, mut s, "SELECT f3, f1 FROM utest WHERE pk = 'a'")?
+        assert lealone.sql.DbObjectTestBase.result_int(res.clone(), 1u64) == 7i64
+        assert lealone.sql.DbObjectTestBase.result_string(res, 2u64) == "x"
+        assert lealone.sql.DbObjectTestBase.query_int(mut db, mut s, "SELECT f3 FROM utest WHERE pk = 'a'", 1u64)? == 7i64
+        assert lealone.sql.DbObjectTestBase.query_int(mut db, mut s, "SELECT f3 FROM utest WHERE pk = 'none'", 1u64)? == -1i64
+        match lealone.sql.DbObjectTestBase.query_string(mut db, mut s, "SELECT f1 FROM utest WHERE pk = 'a'", 1u64)? {
+            Option.Some(v) => assert v == "x",
+            Option.None => assert false,
+        }
+        assert lealone.sql.DbObjectTestBase.query_string(mut db, mut s, "SELECT f1 FROM utest WHERE pk = 'none'", 1u64)? is .None
+
+        let tid = match lealone.sql.DbObjectTestBase.find_table(db, "utest".clone()) {
+            Option.Some(t) => t,
+            Option.None => { assert false; 0u64 },
+        }
+        assert lealone.sql.DbObjectTestBase.find_table(db, "missing_tbl".clone()) is .None
+        match lealone.sql.DbObjectTestBase.find_meta(db, tid) {
+            Option.Some(meta) => {
+                assert meta.id == tid && meta.object_type == "TABLE" && meta.type_code == 8i32
+                assert meta.name == "utest" && meta.sql.contains("CREATE TABLE utest")
+            },
+            Option.None => assert false,
+        }
+        assert lealone.sql.DbObjectTestBase.find_meta(db, 9999u64) is Option.None
+
+        // find user and role
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "CREATE USER ts_u PASSWORD 'pw'")? == 0u64
+        match lealone.sql.DbObjectTestBase.find_user(db, "ts_u".clone()) {
+            Option.Some(u) => assert u.name == "ts_u",
+            Option.None => assert false,
+        }
+        assert lealone.sql.DbObjectTestBase.find_user(db, "nobody".clone()) is .None
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "CREATE ROLE ts_role")? == 0u64
+        match lealone.sql.DbObjectTestBase.find_role(db, "ts_role".clone()) {
+            Option.Some(rm) => assert rm.1 == "ts_role",
+            Option.None => assert false,
+        }
+        assert lealone.sql.DbObjectTestBase.find_role(db, "no_role".clone()) is .None
+
+        // ConstraintTestBase
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "CREATE TABLE ctest(id INT)")? == 0u64
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "ALTER TABLE ctest ADD CONSTRAINT c_uq UNIQUE(id)")? == 0u64
+        assert lealone.sql.ConstraintTestBase.constraint_found(db, "ctest".clone(), "c_uq".clone())
+        assert lealone.sql.ConstraintTestBase.constraint_not_found(db, "ctest".clone(), "c_nope".clone())
+        assert !lealone.sql.ConstraintTestBase.constraint_found(db, "ctest".clone(), "c_nope".clone())
+
+        // IndexTestBase
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "CREATE INDEX idx_utest_f1 ON utest(f1)")? == 0u64
+        assert lealone.sql.IndexTestBase.index_found(db, "utest".clone(), "idx_utest_f1".clone())
+        assert lealone.sql.IndexTestBase.get_index(db, "idx_utest_f1".clone()) is .Some(_)
+        assert lealone.sql.DbObjectTestBase.execute_update(mut db, mut s, "DROP INDEX idx_utest_f1")? == 0u64
+        assert lealone.sql.IndexTestBase.index_not_found(db, "utest".clone(), "idx_utest_f1".clone())
+        assert lealone.sql.IndexTestBase.get_index(db, "idx_utest_f1".clone()) is .None
+
+        // find_database through admin database
+        let adb = lealone.db.Database.open("lealone", lealone.common.default_config())
+        let as_ = adb.create_session()
+        assert lealone.sql.DbObjectTestBase.execute_update(mut adb, mut as_, "CREATE DATABASE IF NOT EXISTS ts_managed")? == 0u64
+        match lealone.sql.DbObjectTestBase.find_database(adb, "ts_managed".clone()) {
+            Option.Some(md) => assert md.name == "ts_managed",
+            Option.None => assert false,
+        }
+        assert lealone.sql.DbObjectTestBase.find_database(adb, "no_such_db".clone()) is .None
+
+        db.close_session(mut s)
+        db.close()
+        adb.close_session(mut as_)
+        adb.close()
+    }
+}
+
+test "SqlTestBase and SqlAssertTestBase helper APIs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("tssql_db", lealone.common.default_config())
+        let s = db.create_session()
+
+        lealone.sql.SqlTestBase.create_table(mut db, mut s, "tsql_t".clone())?
+        assert lealone.sql.SqlTestBase.execute_update(mut db, mut s, "INSERT INTO tsql_t(pk, f1, f2, f3) VALUES('p1', 'a', 'b', 1)")? == 1u64
+        let res = lealone.sql.SqlTestBase.execute_query(mut db, mut s, "SELECT 42, 1234567890123, 1.5, 'abc', TRUE FROM tsql_t")?
+        assert lealone.sql.SqlTestBase.result_int(res.clone(), 1u64) == 42i64
+        assert lealone.sql.SqlTestBase.result_long(res.clone(), 2u64) == 1234567890123i64
+        assert std.f64.abs(lealone.sql.SqlTestBase.result_double(res.clone(), 3u64) - 1.5f64) < 0.0000001f64
+        assert lealone.sql.SqlTestBase.result_string(res.clone(), 4u64) == "abc"
+        assert lealone.sql.SqlTestBase.result_bool(res.clone(), 5u64)
+        lealone.sql.SqlTestBase.close_result(res)
+        assert lealone.sql.SqlTestBase.try_execute_update(mut db, mut s, "INSERT INTO no_such_tbl VALUES(1)".clone()) is .Some(_)
+        assert lealone.sql.SqlTestBase.try_execute_update(mut db, mut s, "INSERT INTO tsql_t(pk, f3) VALUES('p2', 2)".clone()) is .None
+
+        // SqlAssertTestBase
+        let obj = lealone.sql.SqlAssertTestBase.query_object(mut db, mut s, "SELECT 1".clone())?
+        assert lealone.sql.SqlAssertTestBase.value_equals(lealone.common.Value.Int(1i64), obj)
+        assert lealone.sql.SqlAssertTestBase.value_equals(lealone.common.Value.Int(1i64), lealone.common.Value.Real(1.0f64))
+        assert lealone.sql.SqlAssertTestBase.value_equals(lealone.common.Value.Null, lealone.common.Value.Null)
+        assert !lealone.sql.SqlAssertTestBase.value_equals(lealone.common.Value.Int(1i64), lealone.common.Value.Null)
+        itm_assert_obj(lealone.sql.SqlAssertTestBase.query_object_col(mut db, mut s, "SELECT 'a', 2".clone(), 2u64)?, 2i64)?
+        assert lealone.sql.SqlAssertTestBase.assert_query_equals_num(mut db, mut s, "SELECT 1.0 / 2".clone(), 0.5f64)?
+        let no_row = try {
+            let _ = lealone.sql.SqlAssertTestBase.query_object(mut db, mut s, "SELECT 1 WHERE 0".clone())?
+            false
+        } catch { _ => true }
+        assert no_row
+        assert lealone.sql.SqlAssertTestBase.assert_sql_fails_code(mut db, mut s, "SELECT * FROM missing_ts_tbl".clone()) == 42102
+        assert lealone.sql.SqlAssertTestBase.assert_sql_fails_code(mut db, mut s, "SELECT 1 / 0".clone()) == 22012
+        assert lealone.sql.SqlAssertTestBase.assert_sql_ok(mut db, mut s, "SELECT 1".clone())?
+        assert !lealone.sql.SqlAssertTestBase.assert_sql_ok(mut db, mut s, "INSERT INTO tsql_t(pk, f3) VALUES('p3', 3)".clone())?
+        let plan = lealone.sql.SqlAssertTestBase.explain(mut db, mut s, "SELECT * FROM tsql_t WHERE f1 = 'a'".clone())?
+        assert plan.len() > 0u64
+        assert lealone.sql.SqlAssertTestBase.plan_contains(mut db, mut s, "SELECT * FROM tsql_t WHERE f1 = 'a'".clone(), "tableScan".clone())?
+        assert lealone.sql.SqlAssertTestBase.plan_not_contains(mut db, mut s, "SELECT * FROM tsql_t WHERE f1 = 'a'".clone(), "NONEXISTENT_INDEX".clone())?
+        let code = lealone.sql.SqlAssertTestBase.error_code_of(lealone.common.DbError.Closed)
+        assert code == 90007
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+priv fn itm_assert_obj(v: lealone.common.Value, expected: i64) -> () fails { lealone.common.DbError } {
+    match v.as_i64() {
+        Option.Some(x) => if x != expected { fail lealone.common.general("value mismatch") },
+        Option.None => fail lealone.common.general("not an integer"),
+    }
+    ()
+}
+
+test "DbObjectTestBase find_meta catalog metadata registry existing missing dropped" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("tsmeta_db", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE USER meta_user PASSWORD 'pw' ADMIN")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE meta_role")?
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA meta_schema AUTHORIZATION meta_user")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE meta_t(id int primary key, name varchar(20))")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX meta_idx ON meta_t(name)")?
+        let tid = match lealone.sql.DbObjectTestBase.find_table(db, "meta_t".clone()) {
+            Option.Some(t) => t,
+            Option.None => { assert false; 0u64 },
+        }
+        // Table metadata keyed by table id.
+        let tmeta = match lealone.sql.DbObjectTestBase.find_meta(db, tid) {
+            Option.Some(m) => m,
+            Option.None => { assert false; lealone.db.MetaRecord { id: 0u64, object_type: "".clone(), type_code: 0i32, name: "".clone(), parent: "".clone(), sql: "".clone() } },
+        }
+        assert tmeta.id == tid && tmeta.object_type == "TABLE" && tmeta.type_code == 8i32
+        assert tmeta.name == "meta_t" && tmeta.sql.contains("CREATE TABLE meta_t") && tmeta.sql.contains("name TEXT")
+        // Column metadata entries are keyed by object id and parented to table.
+        let cmeta = match lealone.sql.DbObjectTestBase.find_meta_in_parent(db, "COLUMN", "meta_t".clone(), "name".clone()) {
+            Option.Some(m) => m,
+            Option.None => { assert false; lealone.db.MetaRecord { id: 0u64, object_type: "".clone(), type_code: 0i32, name: "".clone(), parent: "".clone(), sql: "".clone() } },
+        }
+        assert cmeta.object_type == "COLUMN" && cmeta.type_code == 17i32 && cmeta.parent == "meta_t"
+        assert cmeta.sql.contains("name TEXT") && lealone.sql.DbObjectTestBase.find_meta(db, cmeta.id) is Option.Some(_)
+        let idmeta = match lealone.sql.DbObjectTestBase.find_meta_by_name(db, "INDEX", "meta_idx".clone()) {
+            Option.Some(m) => m,
+            Option.None => { assert false; lealone.db.MetaRecord { id: 0u64, object_type: "".clone(), type_code: 0i32, name: "".clone(), parent: "".clone(), sql: "".clone() } },
+        }
+        assert idmeta.object_type == "INDEX" && idmeta.type_code == 9i32 && idmeta.parent == "meta_t"
+        assert idmeta.sql.contains("INDEX meta_idx ON meta_t(name)")
+        // User / role / schema metadata entries.
+        let umeta = match lealone.sql.DbObjectTestBase.find_meta_by_name(db, "USER", "meta_user".clone()) {
+            Option.Some(m) => m,
+            Option.None => { assert false; lealone.db.MetaRecord { id: 0u64, object_type: "".clone(), type_code: 0i32, name: "".clone(), parent: "".clone(), sql: "".clone() } },
+        }
+        assert umeta.type_code == 1i32 && umeta.sql.contains("CREATE USER meta_user")
+        let rmeta = match lealone.sql.DbObjectTestBase.find_meta_by_name(db, "ROLE", "meta_role".clone()) {
+            Option.Some(m) => m,
+            Option.None => { assert false; lealone.db.MetaRecord { id: 0u64, object_type: "".clone(), type_code: 0i32, name: "".clone(), parent: "".clone(), sql: "".clone() } },
+        }
+        assert rmeta.type_code == 2i32 && rmeta.sql.contains("CREATE ROLE meta_role")
+        let smeta = match lealone.sql.DbObjectTestBase.find_meta_by_name(db, "SCHEMA", "meta_schema".clone()) {
+            Option.Some(m) => m,
+            Option.None => { assert false; lealone.db.MetaRecord { id: 0u64, object_type: "".clone(), type_code: 0i32, name: "".clone(), parent: "".clone(), sql: "".clone() } },
+        }
+        assert smeta.type_code == 7i32 && smeta.sql.contains("CREATE SCHEMA meta_schema AUTHORIZATION meta_user")
+        // Existing, missing and renamed metadata.
+        assert lealone.sql.DbObjectTestBase.find_meta(db, idmeta.id) is Option.Some(_)
+        assert lealone.sql.DbObjectTestBase.find_meta_by_name(db, "INDEX", "no_such_idx".clone()) is Option.None
+        assert lealone.sql.DbObjectTestBase.find_meta(db, 123456789u64) is Option.None
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE meta_t RENAME TO meta_t2")?
+        match lealone.sql.DbObjectTestBase.find_meta(db, tid) {
+            Option.Some(m) => assert m.object_type == "TABLE" && m.name == "meta_t2",
+            Option.None => assert false,
+        }
+        let renamed_col = match lealone.sql.DbObjectTestBase.find_meta_in_parent(db, "COLUMN", "meta_t2".clone(), "name".clone()) {
+            Option.Some(m) => m,
+            Option.None => { assert false; cmeta.clone() },
+        }
+        assert renamed_col.parent == "meta_t2" && renamed_col.id == cmeta.id && lealone.sql.DbObjectTestBase.find_meta(db, cmeta.id) is Option.Some(_)
+        // Dropped index metadata disappears while table metadata remains.
+        lealone.sql.execute(mut db, mut s, "DROP INDEX meta_idx")?
+        assert lealone.sql.DbObjectTestBase.find_meta(db, idmeta.id) is Option.None
+        assert lealone.sql.DbObjectTestBase.find_meta_by_name(db, "INDEX", "meta_idx".clone()) is Option.None
+        assert lealone.sql.DbObjectTestBase.find_meta(db, tid) is Option.Some(_)
+        // Dropped table removes table and column metadata.
+        lealone.sql.execute(mut db, mut s, "DROP TABLE meta_t2 CASCADE")?
+        assert lealone.sql.DbObjectTestBase.find_meta(db, tid) is Option.None
+        assert lealone.sql.DbObjectTestBase.find_meta(db, renamed_col.id) is Option.None
+        // Dropped user / role / schema metadata disappears.
+        lealone.sql.execute(mut db, mut s, "DROP SCHEMA meta_schema")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE meta_role")?
+        lealone.sql.execute(mut db, mut s, "DROP USER meta_user")?
+        assert lealone.sql.DbObjectTestBase.find_meta(db, umeta.id) is Option.None
+        assert lealone.sql.DbObjectTestBase.find_meta(db, rmeta.id) is Option.None
+        assert lealone.sql.DbObjectTestBase.find_meta(db, smeta.id) is Option.None
+        db.close_session(mut s)
+        db.close()
+    }
+}

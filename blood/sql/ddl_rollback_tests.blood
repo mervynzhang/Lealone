@@ -1,0 +1,162 @@
+namespace lealone.sql.tests;
+
+priv fn dr_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "DDL rollback CREATE DROP TABLE with commit and rollback paths" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ddlrb1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_keep (id INT PRIMARY KEY, v TEXT, extra INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t_keep VALUES (1, 'old', 7)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_tx (id INT PRIMARY KEY, v TEXT)")?
+        let rtx = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t_tx")?
+        assert dr_text(rtx, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let gone = try {
+            lealone.sql.execute(mut db, mut s, "SELECT * FROM t_tx")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert gone
+        let keep = lealone.sql.execute(mut db, mut s, "SELECT extra FROM t_keep WHERE id = 1")?
+        assert dr_text(keep, 0u64, 0u64) == "7"
+        // DROP + CREATE same name in one transaction, rollback restores original schema and data.
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE t_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_keep (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t_keep VALUES (2, 'new')")?
+        let rn = lealone.sql.execute(mut db, mut s, "SELECT v FROM t_keep WHERE id = 2")?
+        assert dr_text(rn, 0u64, 0u64) == "new"
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let oldc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t_keep")?
+        assert dr_text(oldc, 0u64, 0u64) == "1"
+        let olde = lealone.sql.execute(mut db, mut s, "SELECT extra FROM t_keep WHERE id = 1")?
+        assert dr_text(olde, 0u64, 0u64) == "7"
+        // Commit path keeps the replacement definition.
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE t_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_keep (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t_keep VALUES (3, 'three')")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        let newv = lealone.sql.execute(mut db, mut s, "SELECT v FROM t_keep WHERE id = 3")?
+        assert dr_text(newv, 0u64, 0u64) == "three"
+        let no_extra = try {
+            lealone.sql.execute(mut db, mut s, "SELECT extra FROM t_keep")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert no_extra
+        db.close()
+    }
+}
+
+test "DDL rollback ALIAS drop and recreate" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ddlrb2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP ALIAS IF EXISTS rb_a")?
+        lealone.sql.execute(mut db, mut s, "CREATE ALIAS rb_a FOR \"java.lang.Math.sqrt\"")?
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT rb_a(4.0)")?
+        assert dr_text(r1, 0u64, 0u64) == "2.0"
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP ALIAS rb_a")?
+        lealone.sql.execute(mut db, mut s, "CREATE ALIAS rb_a AS $$$$ String reverse(String s) { return new StringBuilder(s).reverse().toString(); } $$$$")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT rb_a('ab')")?
+        assert dr_text(r2, 0u64, 0u64) == "ba"
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT rb_a(9.0)")?
+        assert dr_text(r3, 0u64, 0u64) == "3.0"
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP ALIAS rb_a")?
+        lealone.sql.execute(mut db, mut s, "CREATE ALIAS rb_a AS $$$$ String reverse(String s) { return new StringBuilder(s).reverse().toString(); } $$$$")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT rb_a('cd')")?
+        assert dr_text(r4, 0u64, 0u64) == "dc"
+        db.close()
+    }
+}
+
+test "failed CREATE TABLE keeps prior table and transaction rollback removes created table" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ddlrb3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_keep (id INT PRIMARY KEY)")?
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_bad (id INT PRIMARY KEY, id INT)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        let kc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_keep")?
+        assert dr_text(kc, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_tx_ok (id INT PRIMARY KEY)")?
+        let bad2 = try {
+            lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_bad2 (id INT PRIMARY KEY, id INT)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert bad2
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let txgone = try {
+            lealone.sql.execute(mut db, mut s, "SELECT * FROM ctf_tx_ok")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert txgone
+        let kc2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_keep")?
+        assert dr_text(kc2, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_bad (id INT PRIMARY KEY, id2 INT)")?
+        let ok = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_bad")?
+        assert dr_text(ok, 0u64, 0u64) == "0"
+        db.close()
+    }
+}
+
+test "CreateTableFailureTest failed create keeps prior table and tx rollback isolation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ctf_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ctf_keep")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ctf_keep2")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ctf_bad")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ctf_tx_ok")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_keep(id int primary key)")?
+        let bad1 = try { lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_bad(id int primary key, id int)")?; false } catch { _ => true }
+        assert bad1
+        let exists_keep = try { lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_keep")?; true } catch { _ => false }
+        assert exists_keep
+        let exists_bad = try { lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_bad")?; true } catch { _ => false }
+        assert !exists_bad
+
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_keep2(id int primary key)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_tx_ok(id int primary key)")?
+        let bad2 = try { lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_bad(id int primary key, id int)")?; false } catch { _ => true }
+        assert bad2
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        let tx_gone = try { lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_tx_ok")?; false } catch { _ => true }
+        assert tx_gone
+        let keep2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_keep2")?
+        assert dr_text(keep2, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ctf_bad(id int primary key)")?
+        let ok_bad = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ctf_bad")?
+        assert dr_text(ok_bad, 0u64, 0u64) == "0"
+        db.close_session(mut s)
+        db.close()
+    }
+}

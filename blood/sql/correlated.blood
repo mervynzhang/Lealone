@@ -1,0 +1,1141 @@
+/// Correlated subquery support: materialize scalar/IN/EXISTS subqueries into hidden
+/// columns per outer row after binding outer references to literal values.
+namespace lealone.sql;
+
+pub enum SubqKind {
+    Sequence { name: str },
+    SequenceCurrent { name: str },
+    Scalar { query: Statement },
+    InBool { left: Operand, query: Statement, negated: bool },
+    ExistsBool { query: Statement, negated: bool },
+    QuantifiedBool { left: Operand, op: CompareOp, query: Statement, all: bool },
+}
+
+pub struct SubqSpec {
+    pub name: str,
+    pub kind: SubqKind,
+}
+
+fn operand_has_subquery(op: Operand) -> bool {
+    match op {
+        Operand.Subquery { .. } => true,
+        Operand.SequenceNext { .. } => true,
+        Operand.SequenceCurrent { .. } => true,
+        Operand.Unary { expr, .. } => operand_has_subquery(std.Box.view(expr)),
+        Operand.Binary { left, right, .. } => operand_has_subquery(std.Box.view(left)) || operand_has_subquery(std.Box.view(right)),
+        Operand.Func { args, .. } => {
+            for i in 0..args.len() { if operand_has_subquery(args[i]) { return true } }
+            false
+        },
+        Operand.Cast { expr, .. } => operand_has_subquery(std.Box.view(expr)),
+        Operand.Case { whens, else_expr } => {
+            for i in 0..whens.len() {
+                if expr_has_subquery(std.Box.view(whens[i].0)) || operand_has_subquery(std.Box.view(whens[i].1)) { return true }
+            }
+            match else_expr {
+                .Some(eb) => operand_has_subquery(std.Box.view(eb)),
+                .None => false,
+            }
+        },
+        Operand.Array { items } => {
+            for i in 0..items.len() { if operand_has_subquery(items[i].clone()) { return true } }
+            false
+        },
+        Operand.BoolExpr { expr } => expr_has_subquery(std.Box.get(expr).clone()),
+        _ => false,
+    }
+}
+
+fn expr_has_subquery(e: Expr) -> bool {
+    match e {
+        Expr.Compare { left, right, .. } => operand_has_subquery(left) || operand_has_subquery(right),
+        Expr.IsNull { left, .. } => operand_has_subquery(left),
+        Expr.Like { left, pattern, escape, .. } => {
+            if operand_has_subquery(left) || operand_has_subquery(pattern) { return true }
+            match escape {
+                .Some(eb) => operand_has_subquery(eb),
+                .None => false,
+            }
+        },
+        Expr.InList { left, values, .. } => {
+            if operand_has_subquery(left) { return true }
+            for i in 0..values.len() { if operand_has_subquery(values[i]) { return true } }
+            false
+        },
+        Expr.InSubquery { .. } => true,
+        Expr.Exists { .. } => true,
+        Expr.QuantifiedSubquery { .. } => true,
+        Expr.Between { left, low, high, .. } => operand_has_subquery(left) || operand_has_subquery(low) || operand_has_subquery(high),
+        Expr.Truthy { expr } => operand_has_subquery(expr),
+        Expr.And { left, right } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr.Or { left, right } => expr_has_subquery(left) || expr_has_subquery(right),
+        Expr.Not { expr } => expr_has_subquery(expr),
+    }
+}
+
+fn items_have_subquery(items: Vec<SelectItem>, filter: Option<Expr>, having: Option<Expr>) -> bool {
+    for i in 0..items.len() {
+        if items[i] is SelectItem.Expr { expr, .. } {
+            if operand_has_subquery(expr) { return true }
+        }
+    }
+    match filter {
+        .Some(e) => if expr_has_subquery(e) { return true },
+        .None => {},
+    }
+    match having {
+        .Some(e) => if expr_has_subquery(e) { return true },
+        .None => {},
+    }
+    false
+}
+
+fn tr_operand_subq(op: Operand, path: str, mut specs: Vec<SubqSpec>) -> Operand fails { lealone.common.DbError } {
+    match op.clone() {
+        Operand.Subquery { query } => {
+            let nm = "__subq_${path}_${specs.len()}"
+            specs.push(SubqSpec { name: nm.clone(), kind: SubqKind.Scalar { query: std.Box.get(query).clone() } })
+            Operand.Column { name: nm }
+        },
+        Operand.SequenceNext { name } => {
+            let nm = "__subq_${path}_${specs.len()}"
+            specs.push(SubqSpec { name: nm.clone(), kind: SubqKind.Sequence { name: name.clone() } })
+            Operand.Column { name: nm }
+        },
+        Operand.SequenceCurrent { name } => {
+            let nm = "__subq_${path}_${specs.len()}"
+            specs.push(SubqSpec { name: nm.clone(), kind: SubqKind.SequenceCurrent { name: name.clone() } })
+            Operand.Column { name: nm }
+        },
+        Operand.Column { name } => Operand.Column { name: name.clone() },
+        Operand.QualifiedColumn { table, name } => Operand.QualifiedColumn { table: table.clone(), name: name.clone() },
+        Operand.Aggregate { kind, column } => Operand.Aggregate { kind, column: column.clone() },
+        Operand.Literal { value } => Operand.Literal { value: value.clone() },
+        Operand.Unary { op: uop, expr } => {
+            let inner = tr_operand_subq(std.Box.get(expr).clone(), "${path}u", mut specs)?
+            Operand.Unary { op: uop, expr: std.Box.new(move inner) }
+        },
+        Operand.Binary { op: bop, left, right } => {
+            let l = tr_operand_subq(std.Box.get(left).clone(), "${path}l", mut specs)?
+            let r = tr_operand_subq(std.Box.get(right).clone(), "${path}r", mut specs)?
+            Operand.Binary { op: bop, left: std.Box.new(move l), right: std.Box.new(move r) }
+        },
+        Operand.Func { name, args } => {
+            let nargs: Vec<Operand> = Vec.new()
+            for i in 0..args.len() {
+                nargs.push(tr_operand_subq(args[i].clone(), "${path}f${i}", mut specs)?)
+            }
+            Operand.Func { name: name.clone(), args: nargs }
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let inner = tr_operand_subq(std.Box.get(expr).clone(), "${path}c", mut specs)?
+            Operand.Cast { expr: std.Box.new(move inner), kind, type_spec: type_spec.clone() }
+        },
+        Operand.Case { whens, else_expr } => {
+            let nw: Vec<(std.Box<Expr>, std.Box<Operand>)> = Vec.new()
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                let c = tr_expr_subq(std.Box.get(cb).clone(), "${path}w${i}", mut specs)?
+                let v = tr_operand_subq(std.Box.get(vb).clone(), "${path}t${i}", mut specs)?
+                nw.push((std.Box.new(move c), std.Box.new(move v)))
+            }
+            let ne: Option<std.Box<Operand>> = match else_expr {
+                .Some(eb) => Option.Some(std.Box.new(tr_operand_subq(std.Box.get(eb).clone(), "${path}e", mut specs)?)),
+                .None => Option.None,
+            }
+            Operand.Case { whens: nw, else_expr: ne }
+        },
+        Operand.Array { items } => {
+            let nitems: Vec<Operand> = Vec.new()
+            for i in 0..items.len() {
+                nitems.push(tr_operand_subq(items[i].clone(), "${path}a${i}", mut specs)?)
+            }
+            Operand.Array { items: nitems }
+        },
+        Operand.BoolExpr { expr } => {
+            let be = tr_expr_subq(std.Box.get(expr).clone(), "${path}b", mut specs)?
+            Operand.BoolExpr { expr: std.Box.new(move be) }
+        },
+    }
+}
+
+fn tr_expr_subq(e: Expr, path: str, mut specs: Vec<SubqSpec>) -> Expr fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, op, right } => {
+            let l = tr_operand_subq(left, "${path}l", mut specs)?
+            let r = tr_operand_subq(right, "${path}r", mut specs)?
+            Expr.Compare { left: l, op, right: r }
+        },
+        Expr.IsNull { left, negated } => {
+            let l = tr_operand_subq(left, "${path}l", mut specs)?
+            Expr.IsNull { left: l, negated }
+        },
+        Expr.Like { left, pattern, escape, negated } => {
+            let l = tr_operand_subq(left, "${path}l", mut specs)?
+            let p = tr_operand_subq(pattern, "${path}p", mut specs.clone())?
+            let e: Option<Operand> = match escape {
+                .Some(eb) => Option.Some(tr_operand_subq(eb, "${path}e", mut specs)?),
+                .None => Option.None,
+            }
+            Expr.Like { left: l, pattern: p, escape: e, negated }
+        },
+        Expr.InList { left, values, negated } => {
+            let l = tr_operand_subq(left, "${path}l", mut specs)?
+            let vs: Vec<Operand> = Vec.new()
+            for i in 0..values.len() {
+                vs.push(tr_operand_subq(values[i].clone(), "${path}v${i}", mut specs)?)
+            }
+            Expr.InList { left: l, values: vs, negated }
+        },
+        Expr.InSubquery { left, query, negated } => {
+            let l = tr_operand_subq(left, "${path}il", mut specs)?
+            let nm = "__subq_${path}_${specs.len()}"
+            specs.push(SubqSpec {
+                name: nm.clone(),
+                kind: SubqKind.InBool { left: l, query: std.Box.get(query).clone(), negated },
+            })
+            Expr.Truthy { expr: Operand.Column { name: nm } }
+        },
+        Expr.Exists { query, negated } => {
+            let nm = "__subq_${path}_${specs.len()}"
+            specs.push(SubqSpec {
+                name: nm.clone(),
+                kind: SubqKind.ExistsBool { query: std.Box.get(query).clone(), negated },
+            })
+            Expr.Truthy { expr: Operand.Column { name: nm } }
+        },
+        Expr.QuantifiedSubquery { left, op, query, all } => {
+            let l = tr_operand_subq(left, "${path}ql", mut specs)?
+            let nm = "__subq_${path}_${specs.len()}"
+            specs.push(SubqSpec {
+                name: nm.clone(),
+                kind: SubqKind.QuantifiedBool { left: l, op, query: std.Box.get(query).clone(), all },
+            })
+            Expr.Truthy { expr: Operand.Column { name: nm } }
+        },
+        Expr.Between { left, low, high, negated } => {
+            let l = tr_operand_subq(left, "${path}l", mut specs)?
+            let lo = tr_operand_subq(low, "${path}lo", mut specs)?
+            let hi = tr_operand_subq(high, "${path}hi", mut specs)?
+            Expr.Between { left: l, low: lo, high: hi, negated }
+        },
+        Expr.Truthy { expr } => {
+            let x = tr_operand_subq(expr, "${path}t", mut specs)?
+            Expr.Truthy { expr: x }
+        },
+        Expr.And { left, right } => {
+            let l = tr_expr_subq(left, "${path}l", mut specs)?
+            let r = tr_expr_subq(right, "${path}r", mut specs)?
+            Expr.And { left: l, right: r }
+        },
+        Expr.Or { left, right } => {
+            let l = tr_expr_subq(left, "${path}l", mut specs)?
+            let r = tr_expr_subq(right, "${path}r", mut specs)?
+            Expr.Or { left: l, right: r }
+        },
+        Expr.Not { expr } => {
+            let x = tr_expr_subq(expr, "${path}n", mut specs)?
+            Expr.Not { expr: x }
+        },
+    }
+}
+
+fn outer_lookup_exact(rt: lealone.db.RowType, row: lealone.db.Row, name: str) -> Option<lealone.common.Value> {
+    match rt.column_index(name.clone()) {
+        .Some(i) => if i < row.values.len() { Option.Some(row.values[i].clone()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn outer_lookup_bare(rt: lealone.db.RowType, row: lealone.db.Row, name: str) -> Option<lealone.common.Value> {
+    match outer_lookup_exact(rt.clone(), row.clone(), name.clone()) {
+        .Some(v) => return Option.Some(v),
+        .None => {},
+    }
+    let suffix = ".${name}"
+    let hits = 0u64
+    let val = lealone.common.Value.Null
+    for i in 0..rt.columns.len() {
+        let cn = rt.columns[i].name.clone()
+        if cn.len() > suffix.len() {
+            let mut_eq = true
+            let off = cn.len() - suffix.len()
+            for j in 0..suffix.len() {
+                if cn.byte(off + j) != suffix.byte(j) { mut_eq = false }
+            }
+            if mut_eq {
+                hits += 1u64
+                if i < row.values.len() { val = row.values[i].clone() }
+            }
+        }
+    }
+    if hits == 1u64 { Option.Some(val) } else { Option.None }
+}
+
+fn list_has_ci(items: Vec<str>, name: str) -> bool {
+    for i in 0..items.len() {
+        if eq_ci(items[i].clone(), name.clone()) { return true }
+    }
+    false
+}
+
+fn list_has_exact(items: Vec<str>, name: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].clone() == name.clone() { return true }
+    }
+    false
+}
+
+fn inner_table_columns(
+    db: lealone.db.Database,
+    table: str,
+    alias: str,
+    mut cols: Vec<str>,
+    mut aliases: Vec<str>,
+) fails { lealone.common.DbError } {
+    if table.len() == 0u64 { return () }
+    if alias.len() == 0u64 || alias == table {
+        aliases.push(table.clone())
+    } else {
+        aliases.push(alias.clone())
+    }
+    match db.find_table(table.clone()) {
+        .Some(tid) => {
+            match db.table_row_type(tid)? {
+                .Some(rt) => {
+                    for i in 0..rt.columns.len() { cols.push(rt.columns[i].name.clone()) }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    ()
+}
+
+fn bind_outer_operand(
+    db: lealone.db.Database,
+    op: Operand,
+    inner_cols: Vec<str>,
+    inner_aliases: Vec<str>,
+    outer_rt: lealone.db.RowType,
+    outer_row: lealone.db.Row,
+    outer_aliases: Vec<str>,
+) -> Operand fails { lealone.common.DbError } {
+    match op.clone() {
+        Operand.Column { name } => {
+            if list_has_exact(inner_cols.clone(), name.clone()) {
+                return Operand.Column { name }
+            }
+            match outer_lookup_bare(outer_rt, outer_row, name.clone()) {
+                .Some(v) => Operand.Literal { value: v },
+                .None => Operand.Column { name },
+            }
+        },
+        Operand.QualifiedColumn { table, name } => {
+            if list_has_ci(inner_aliases.clone(), table.clone()) {
+                return Operand.QualifiedColumn { table, name }
+            }
+            let canon = "${table}.${name}"
+            match outer_lookup_exact(outer_rt.clone(), outer_row.clone(), canon) {
+                .Some(v) => return Operand.Literal { value: v },
+                .None => {},
+            }
+            if list_has_ci(outer_aliases.clone(), table.clone()) {
+                match outer_lookup_exact(outer_rt, outer_row, name.clone()) {
+                    .Some(v) => return Operand.Literal { value: v },
+                    .None => {},
+                }
+            }
+            Operand.QualifiedColumn { table, name }
+        },
+        Operand.Subquery { query } => {
+            let b = bind_outer_stmt(db, std.Box.get(query).clone(), outer_rt, outer_row, outer_aliases)?
+            Operand.Subquery { query: std.Box.new(b) }
+        },
+        Operand.SequenceNext { name } => Operand.SequenceNext { name: name.clone() },
+        Operand.SequenceCurrent { name } => Operand.SequenceCurrent { name: name.clone() },
+        Operand.Aggregate { kind, column } => Operand.Aggregate { kind, column: column.clone() },
+        Operand.Literal { value } => Operand.Literal { value: value.clone() },
+        Operand.Unary { op: uop, expr } => {
+            let inner = bind_outer_operand(db, std.Box.get(expr).clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            Operand.Unary { op: uop, expr: std.Box.new(move inner) }
+        },
+        Operand.Binary { op: bop, left, right } => {
+            let l = bind_outer_operand(db, std.Box.get(left).clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_operand(db, std.Box.get(right).clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt, outer_row, outer_aliases)?
+            Operand.Binary { op: bop, left: std.Box.new(move l), right: std.Box.new(move r) }
+        },
+        Operand.Func { name, args } => {
+            let nargs: Vec<Operand> = Vec.new()
+            for i in 0..args.len() {
+                nargs.push(bind_outer_operand(db, args[i].clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?)
+            }
+            Operand.Func { name: name.clone(), args: nargs }
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let inner = bind_outer_operand(db, std.Box.get(expr).clone(), inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Operand.Cast { expr: std.Box.new(move inner), kind, type_spec: type_spec.clone() }
+        },
+        Operand.Case { whens, else_expr } => {
+            let nw: Vec<(std.Box<Expr>, std.Box<Operand>)> = Vec.new()
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                let c = bind_outer_expr(db, std.Box.get(cb).clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+                let v = bind_outer_operand(db, std.Box.get(vb).clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+                nw.push((std.Box.new(move c), std.Box.new(move v)))
+            }
+            let ne: Option<std.Box<Operand>> = match else_expr {
+                .Some(eb) => Option.Some(std.Box.new(bind_outer_operand(db, std.Box.get(eb).clone(), inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?)),
+                .None => Option.None,
+            }
+            Operand.Case { whens: nw, else_expr: ne }
+        },
+        Operand.Array { items } => {
+            let nitems: Vec<Operand> = Vec.new()
+            for i in 0..items.len() {
+                nitems.push(bind_outer_operand(db, items[i].clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?)
+            }
+            Operand.Array { items: nitems }
+        },
+        Operand.BoolExpr { expr } => {
+            let be = bind_outer_expr(db, std.Box.get(expr).clone(), inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Operand.BoolExpr { expr: std.Box.new(move be) }
+        },
+    }
+}
+
+fn bind_outer_expr(
+    db: lealone.db.Database,
+    e: Expr,
+    inner_cols: Vec<str>,
+    inner_aliases: Vec<str>,
+    outer_rt: lealone.db.RowType,
+    outer_row: lealone.db.Row,
+    outer_aliases: Vec<str>,
+) -> Expr fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, op, right } => {
+            let l = bind_outer_operand(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_operand(db, right, inner_cols.clone(), inner_aliases.clone(), outer_rt, outer_row, outer_aliases)?
+            Expr.Compare { left: l, op, right: r }
+        },
+        Expr.IsNull { left, negated } => {
+            let l = bind_outer_operand(db, left, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Expr.IsNull { left: l, negated }
+        },
+        Expr.Like { left, pattern, escape, negated } => {
+            let l = bind_outer_operand(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let p = bind_outer_operand(db, pattern, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let e: Option<Operand> = match escape {
+                .Some(eb) => Option.Some(bind_outer_operand(db, eb, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?),
+                .None => Option.None,
+            }
+            Expr.Like { left: l, pattern: p, escape: e, negated }
+        },
+        Expr.InList { left, values, negated } => {
+            let l = bind_outer_operand(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let vs: Vec<Operand> = Vec.new()
+            for i in 0..values.len() {
+                vs.push(bind_outer_operand(db, values[i].clone(), inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?)
+            }
+            Expr.InList { left: l, values: vs, negated }
+        },
+        Expr.InSubquery { left, query, negated } => {
+            let l = bind_outer_operand(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let q = bind_outer_stmt(db, std.Box.get(query).clone(), outer_rt, outer_row, outer_aliases)?
+            Expr.InSubquery { left: l, query: std.Box.new(move q), negated }
+        },
+        Expr.Exists { query, negated } => {
+            let q = bind_outer_stmt(db, std.Box.get(query).clone(), outer_rt, outer_row, outer_aliases)?
+            Expr.Exists { query: std.Box.new(move q), negated }
+        },
+        Expr.QuantifiedSubquery { left, op, query, all } => {
+            let l = bind_outer_operand(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let q = bind_outer_stmt(db, std.Box.get(query).clone(), outer_rt, outer_row, outer_aliases)?
+            Expr.QuantifiedSubquery { left: l, op, query: std.Box.new(move q), all }
+        },
+        Expr.Between { left, low, high, negated } => {
+            let l = bind_outer_operand(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let lo = bind_outer_operand(db, low, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let hi = bind_outer_operand(db, high, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Expr.Between { left: l, low: lo, high: hi, negated }
+        },
+        Expr.Truthy { expr } => {
+            let x = bind_outer_operand(db, expr, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Expr.Truthy { expr: x }
+        },
+        Expr.And { left, right } => {
+            let l = bind_outer_expr(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_expr(db, right, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Expr.And { left: l, right: r }
+        },
+        Expr.Or { left, right } => {
+            let l = bind_outer_expr(db, left, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_expr(db, right, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Expr.Or { left: l, right: r }
+        },
+        Expr.Not { expr } => {
+            let x = bind_outer_expr(db, expr, inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?
+            Expr.Not { expr: x }
+        },
+    }
+}
+
+fn bind_outer_stmt(
+    db: lealone.db.Database,
+    stmt: Statement,
+    outer_rt: lealone.db.RowType,
+    outer_row: lealone.db.Row,
+    outer_aliases: Vec<str>,
+) -> Statement fails { lealone.common.DbError } {
+    match stmt.clone() {
+        Statement.Select { table, columns, filter } => {
+            let inner_cols: Vec<str> = Vec.new()
+            let inner_aliases: Vec<str> = Vec.new()
+            inner_table_columns(db, table.clone(), table.clone(), mut inner_cols, mut inner_aliases)?;
+            let nf: Option<Expr> = match filter {
+                .Some(e) => Option.Some(bind_outer_expr(db, expr_of_filter(e), inner_cols, inner_aliases, outer_rt, outer_row, outer_aliases)?),
+                .None => Option.None,
+            };
+            match nf {
+                .Some(e) => {
+                    match simple_filter_from_expr(e.clone()) {
+                        .Some(f) => Statement.Select { table, columns, filter: Option.Some(f) },
+                        .None => {
+                            // Keep as SelectQuery when rewritten filter is no longer simple.
+                            let items: Vec<SelectItem> = Vec.new()
+                            for i in 0..columns.len() {
+                                if columns[i] == "*" { items.push(SelectItem.Star) }
+                                else { items.push(SelectItem.Column { name: columns[i].clone(), alias: Option.None }) }
+                            }
+                            Statement.SelectQuery {
+                                table, table_alias: "", derived: Option.None, joins: Vec.new(), items,
+                                distinct: false, filter: Option.Some(e), group_by: Vec.new(),
+                                having: Option.None, order_by: Vec.new(), limit: Option.None, offset: 0u64,
+                            }
+                        },
+                    }
+                },
+                .None => Statement.Select { table, columns, filter: Option.None },
+            }
+        },
+        Statement.SelectQuery {
+            table, table_alias, derived, joins, items, distinct, filter, group_by, having, order_by, limit, offset,
+        } => {
+            let inner_cols: Vec<str> = Vec.new()
+            let inner_aliases: Vec<str> = Vec.new()
+            inner_table_columns(db, table.clone(), table_alias.clone(), mut inner_cols, mut inner_aliases)?;
+            for i in 0..joins.len() {
+                let j = joins[i].clone()
+                inner_table_columns(db, j.table.clone(), j.alias.clone(), mut inner_cols, mut inner_aliases)?;
+            }
+            let derived2: Option<std.Box<Statement>> = match derived {
+                .Some(dq) => Option.Some(std.Box.new(bind_outer_stmt(db, std.Box.get(dq).clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?)),
+                .None => Option.None,
+            };
+            let new_items: Vec<SelectItem> = Vec.new()
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    SelectItem.Expr { expr, alias } => {
+                        let ne = bind_outer_operand(db, expr, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+                        new_items.push(SelectItem.Expr { expr: ne, alias })
+                    },
+                    other => new_items.push(other),
+                }
+            }
+            let new_joins: Vec<JoinSpec> = Vec.new()
+            for i in 0..joins.len() {
+                let j = joins[i].clone()
+                let non: Option<Expr> = match j.on {
+                    .Some(e) => Option.Some(bind_outer_expr(db, e, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?),
+                    .None => Option.None,
+                }
+                new_joins.push(JoinSpec { kind: j.kind, table: j.table.clone(), alias: j.alias.clone(), query: j.query.clone(), on: non, using_cols: j.using_cols.clone(), natural: j.natural })
+            }
+            let nfilter: Option<Expr> = match filter {
+                .Some(e) => Option.Some(bind_outer_expr(db, e, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?),
+                .None => Option.None,
+            };
+            let nhaving: Option<Expr> = match having {
+                .Some(e) => Option.Some(bind_outer_expr(db, e, inner_cols.clone(), inner_aliases.clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?),
+                .None => Option.None,
+            };
+            Statement.SelectQuery {
+                table, table_alias, derived: derived2, joins: new_joins, items: new_items,
+                distinct, filter: nfilter, group_by, having: nhaving, order_by, limit, offset,
+            }
+        },
+        Statement.Union { left, right, all } => {
+            let l = bind_outer_stmt(db, std.Box.get(left).clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_stmt(db, std.Box.get(right).clone(), outer_rt, outer_row, outer_aliases)?
+            Statement.Union { left: std.Box.new(l), right: std.Box.new(r), all }
+        },
+        Statement.Intersect { left, right, all } => {
+            let l = bind_outer_stmt(db, std.Box.get(left).clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_stmt(db, std.Box.get(right).clone(), outer_rt, outer_row, outer_aliases)?
+            Statement.Intersect { left: std.Box.new(l), right: std.Box.new(r), all }
+        },
+        Statement.Except { left, right, all } => {
+            let l = bind_outer_stmt(db, std.Box.get(left).clone(), outer_rt.clone(), outer_row.clone(), outer_aliases.clone())?
+            let r = bind_outer_stmt(db, std.Box.get(right).clone(), outer_rt, outer_row, outer_aliases)?
+            Statement.Except { left: std.Box.new(l), right: std.Box.new(r), all }
+        },
+        _ => stmt,
+    }
+}
+
+fn eval_subq_spec(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    outer_rt: lealone.db.RowType,
+    outer_row: lealone.db.Row,
+    outer_aliases: Vec<str>,
+    spec: SubqSpec,
+) -> lealone.common.Value needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match spec.kind {
+        SubqKind.Sequence { name } => {
+            lealone.common.Value.Int(db.next_sequence_value(name.clone())?)
+        },
+        SubqKind.SequenceCurrent { name } => {
+            lealone.common.Value.Int(db.current_sequence_value(name.clone())?)
+        },
+        SubqKind.Scalar { query } => {
+            let bound = bind_outer_stmt(db, query, outer_rt, outer_row, outer_aliases)?
+            let res = resolve_stmt_select(mut db, tx, bound)?
+            if res.rows.len() > 1u64 {
+                fail lealone.common.constraint("scalar subquery returned more than one row")
+            }
+            if res.rows.len() == 0u64 {
+                lealone.common.Value.Null
+            } else if res.columns.len() > 1u64 {
+                let vals: Vec<lealone.common.Value> = Vec.new()
+                for j in 0..res.rows[0].values.len() { vals.push(res.rows[0].values[j].clone()) }
+                lealone.common.Value.Array(vals)
+            } else if res.rows[0].values.len() == 0u64 {
+                lealone.common.Value.Null
+            } else {
+                res.rows[0].values[0].clone()
+            }
+        },
+        SubqKind.InBool { left, query, negated } => {
+            let lv = operand_value_row(outer_rt, outer_row, left)?
+            let bound = bind_outer_stmt(db, query, outer_rt, outer_row, outer_aliases)?
+            let res = resolve_stmt_select(mut db, tx, bound)?
+            if res.columns.len() != 1u64 {
+                fail lealone.common.constraint("IN subquery must return one column")
+            }
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            for i in 0..res.rows.len() {
+                if res.rows[i].values.len() > 0u64 {
+                    vals.push(res.rows[i].values[0].clone())
+                }
+            }
+            match apply_in(lv, vals, negated) {
+                .Some(b) => lealone.common.Value.Bool(b),
+                .None => lealone.common.Value.Null,
+            }
+        },
+        SubqKind.ExistsBool { query, negated } => {
+            let bound = bind_outer_stmt(db, query, outer_rt, outer_row, outer_aliases)?
+            let res = resolve_stmt_select(mut db, tx, bound)?
+            let ex = res.rows.len() > 0u64
+            lealone.common.Value.Bool(if negated { !ex } else { ex })
+        },
+        SubqKind.QuantifiedBool { left, op, query, all } => {
+            let lv = operand_value_row(outer_rt, outer_row, left)?
+            let bound = bind_outer_stmt(db, query, outer_rt, outer_row, outer_aliases)?
+            let res = resolve_stmt_select(mut db, tx, bound)?
+            if res.columns.len() != 1u64 {
+                fail lealone.common.constraint("quantified subquery must return one column")
+            }
+            let saw_null = false
+            let decided = false
+            let result = false
+            for i in 0..res.rows.len() {
+                let v = if res.rows[i].values.len() > 0u64 {
+                    res.rows[i].values[0u64].clone()
+                } else {
+                    lealone.common.Value.Null
+                }
+                match apply_compare(lv.clone(), op, v) {
+                    .Some(b) => {
+                        if all && !b {
+                            decided = true
+                            result = false
+                            break
+                        }
+                        if !all && b {
+                            decided = true
+                            result = true
+                            break
+                        }
+                    },
+                    .None => { saw_null = true },
+                }
+            }
+            if decided {
+                lealone.common.Value.Bool(result)
+            } else if saw_null {
+                lealone.common.Value.Null
+            } else {
+                lealone.common.Value.Bool(all)
+            }
+        },
+    }
+}
+
+fn op_is_inner(
+    db: lealone.db.Database,
+    op: Operand,
+    inner_cols: Vec<str>,
+    inner_aliases: Vec<str>,
+    outer_cols: Vec<str>,
+    outer_aliases: Vec<str>,
+) -> bool fails { lealone.common.DbError } {
+    match op {
+        Operand.Column { name } => {
+            list_has_exact(inner_cols, name.clone()) || list_has_exact(outer_cols, name)
+        },
+        Operand.QualifiedColumn { table, name } => {
+            if list_has_ci(inner_aliases, table.clone()) {
+                return list_has_exact(inner_cols, name)
+            }
+            if list_has_ci(outer_aliases, table) {
+                return list_has_exact(outer_cols, name)
+            }
+            false
+        },
+        Operand.Literal { .. } => true,
+        Operand.Unary { expr, .. } => {
+            op_is_inner(db, std.Box.view(expr), inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Operand.Binary { left, right, .. } => {
+            op_is_inner(db, std.Box.view(left), inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())?
+                && op_is_inner(db, std.Box.view(right), inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Operand.Func { args, .. } => {
+            for i in 0..args.len() {
+                if !op_is_inner(db, args[i], inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                    return false
+                }
+            }
+            true
+        },
+        Operand.Cast { expr, .. } => {
+            op_is_inner(db, std.Box.view(expr), inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Operand.Aggregate { column, .. } => {
+            column == "*" || list_has_exact(inner_cols, column.clone()) || list_has_exact(outer_cols, column)
+        },
+        Operand.Case { whens, else_expr } => {
+            for i in 0..whens.len() {
+                if !expr_is_inner(db, std.Box.view(whens[i].0), inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                    return false
+                }
+                if !op_is_inner(db, std.Box.view(whens[i].1), inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                    return false
+                }
+            }
+            match else_expr {
+                .Some(eb) => op_is_inner(db, std.Box.view(eb), inner_cols, inner_aliases, outer_cols, outer_aliases)?,
+                .None => true,
+            }
+        },
+        Operand.Array { items } => {
+            for i in 0..items.len() {
+                if !op_is_inner(db, items[i], inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                    return false
+                }
+            }
+            true
+        },
+        Operand.BoolExpr { expr } => {
+            expr_is_inner(db, std.Box.view(expr), inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Operand.Subquery { query } => {
+            let sc = concat_strs(inner_cols, outer_cols)
+            let sa = concat_strs(inner_aliases, outer_aliases)
+            stmt_is_inner_scoped(db, std.Box.view(query), sc, sa)?
+        },
+        _ => false,
+    }
+}
+
+fn concat_strs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.len() + b.len())
+    for i in 0..a.len() { out.push(a[i].clone()) }
+    for i in 0..b.len() { out.push(b[i].clone()) }
+    out
+}
+
+fn expr_is_inner(
+    db: lealone.db.Database,
+    e: Expr,
+    inner_cols: Vec<str>,
+    inner_aliases: Vec<str>,
+    outer_cols: Vec<str>,
+    outer_aliases: Vec<str>,
+) -> bool fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, right, .. } => {
+            op_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())?
+                && op_is_inner(db, right, inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Expr.IsNull { left, .. } => op_is_inner(db, left, inner_cols, inner_aliases, outer_cols, outer_aliases)?,
+        Expr.Like { left, pattern, escape, .. } => {
+            if !op_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                return false
+            }
+            if !op_is_inner(db, pattern, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                return false
+            }
+            match escape {
+                .Some(eb) => op_is_inner(db, eb, inner_cols, inner_aliases, outer_cols, outer_aliases)?,
+                .None => true,
+            }
+        },
+        Expr.InList { left, values, .. } => {
+            if !op_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                return false
+            }
+            for i in 0..values.len() {
+                if !op_is_inner(db, values[i], inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                    return false
+                }
+            }
+            true
+        },
+        Expr.InSubquery { left, query, .. } => {
+            if !op_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                return false
+            }
+            let sc = concat_strs(inner_cols, outer_cols)
+            let sa = concat_strs(inner_aliases, outer_aliases)
+            stmt_is_inner_scoped(db, std.Box.view(query), sc, sa)?
+        },
+        Expr.Exists { query, .. } => {
+            let sc = concat_strs(inner_cols, outer_cols)
+            let sa = concat_strs(inner_aliases, outer_aliases)
+            stmt_is_inner_scoped(db, std.Box.view(query), sc, sa)?
+        },
+        Expr.QuantifiedSubquery { left, query, .. } => {
+            if !op_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                return false
+            }
+            let sc = concat_strs(inner_cols, outer_cols)
+            let sa = concat_strs(inner_aliases, outer_aliases)
+            stmt_is_inner_scoped(db, std.Box.view(query), sc, sa)?
+        },
+        Expr.Between { left, low, high, .. } => {
+            op_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())?
+                && op_is_inner(db, low, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())?
+                && op_is_inner(db, high, inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Expr.Truthy { expr } => op_is_inner(db, expr, inner_cols, inner_aliases, outer_cols, outer_aliases)?,
+        Expr.And { left, right } => {
+            expr_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())?
+                && expr_is_inner(db, right, inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Expr.Or { left, right } => {
+            expr_is_inner(db, left, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())?
+                && expr_is_inner(db, right, inner_cols, inner_aliases, outer_cols, outer_aliases)?
+        },
+        Expr.Not { expr } => expr_is_inner(db, expr, inner_cols, inner_aliases, outer_cols, outer_aliases)?,
+    }
+}
+
+fn stmt_is_inner_scoped(
+    db: lealone.db.Database,
+    stmt: Statement,
+    outer_cols: Vec<str>,
+    outer_aliases: Vec<str>,
+) -> bool fails { lealone.common.DbError } {
+    match stmt {
+        Statement.Select { .. } => true,
+        Statement.SelectQuery { table, table_alias, derived, joins, items, filter, group_by, having, order_by, .. } => {
+            if derived is .Some(_) { return false }
+            if order_by.len() > 0u64 { return false }
+            let inner_cols: Vec<str> = Vec.new()
+            let inner_aliases: Vec<str> = Vec.new()
+            if table.len() > 0u64 {
+                if db.find_table(table.clone()) is .None { return false }
+                inner_table_columns(db, table, table_alias, mut inner_cols, mut inner_aliases)?
+            }
+            for i in 0..joins.len() {
+                let j = joins[i].clone()
+                if j.query is .Some(_) { return false }
+                if j.table.len() > 0u64 {
+                    if db.find_table(j.table.clone()) is .None { return false }
+                    inner_table_columns(db, j.table, j.alias, mut inner_cols, mut inner_aliases)?
+                }
+            }
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    SelectItem.Star => {},
+                    SelectItem.Column { name, .. } => {
+                        if !list_has_exact(inner_cols.clone(), name.clone()) && !list_has_exact(outer_cols.clone(), name) {
+                            return false
+                        }
+                    },
+                    SelectItem.QualifiedColumn { table, name, .. } => {
+                        if list_has_ci(inner_aliases.clone(), table.clone()) {
+                            if !list_has_exact(inner_cols.clone(), name) { return false }
+                        } else if list_has_ci(outer_aliases.clone(), table) {
+                            if !list_has_exact(outer_cols.clone(), name) { return false }
+                        } else {
+                            return false
+                        }
+                    },
+                    SelectItem.Aggregate { column, .. } => {
+                        if column != "*" && !list_has_exact(inner_cols.clone(), column.clone()) && !list_has_exact(outer_cols.clone(), column) {
+                            return false
+                        }
+                    },
+                    SelectItem.Expr { expr, .. } => {
+                        if !op_is_inner(db, expr, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? {
+                            return false
+                        }
+                    },
+                    SelectItem.Window { .. } => return false,
+                }
+            }
+            for i in 0..joins.len() {
+                let j = joins[i].clone()
+                match j.on {
+                    .Some(e) => if !expr_is_inner(db, e, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? { return false },
+                    .None => {},
+                }
+                for k in 0..j.using_cols.len() {
+                    if !list_has_exact(inner_cols.clone(), j.using_cols[k].clone()) { return false }
+                }
+            }
+            match filter {
+                .Some(e) => if !expr_is_inner(db, e, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? { return false },
+                .None => {},
+            }
+            match having {
+                .Some(e) => if !expr_is_inner(db, e, inner_cols.clone(), inner_aliases.clone(), outer_cols.clone(), outer_aliases.clone())? { return false },
+                .None => {},
+            }
+            for i in 0..group_by.len() {
+                if !list_has_exact(inner_cols.clone(), group_by[i].clone()) && !list_has_exact(outer_cols.clone(), group_by[i].clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        Statement.Union { left, right, .. } => {
+            stmt_is_inner_scoped(db, std.Box.view(left), outer_cols.clone(), outer_aliases.clone())?
+                && stmt_is_inner_scoped(db, std.Box.view(right), outer_cols, outer_aliases)?
+        },
+        Statement.Intersect { left, right, .. } => {
+            stmt_is_inner_scoped(db, std.Box.view(left), outer_cols.clone(), outer_aliases.clone())?
+                && stmt_is_inner_scoped(db, std.Box.view(right), outer_cols, outer_aliases)?
+        },
+        Statement.Except { left, right, .. } => {
+            stmt_is_inner_scoped(db, std.Box.view(left), outer_cols.clone(), outer_aliases.clone())?
+                && stmt_is_inner_scoped(db, std.Box.view(right), outer_cols, outer_aliases)?
+        },
+        Statement.DerivedAlias { query, .. } => {
+            stmt_is_inner_scoped(db, std.Box.view(query), outer_cols, outer_aliases)?
+        },
+        Statement.TableFunction { args, .. } => {
+            for i in 0..args.len() {
+                if !op_is_inner(db, args[i].clone(), Vec.new(), Vec.new(), outer_cols.clone(), outer_aliases.clone())? {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn subq_query_values(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    query: Statement,
+    err_msg: str,
+) -> Vec<lealone.common.Value> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let res = resolve_stmt_select(mut db, tx, query)?
+    if res.columns.len() != 1u64 {
+        fail lealone.common.constraint(err_msg)
+    }
+    let vals: Vec<lealone.common.Value> = Vec.with_capacity(res.rows.len())
+    for i in 0..res.rows.len() {
+        if res.rows[i].values.len() > 0u64 {
+            vals.push(res.rows[i].values[0u64].clone())
+        } else {
+            vals.push(lealone.common.Value.Null)
+        }
+    }
+    vals
+}
+
+fn eval_quantified_vals(
+    lv: lealone.common.Value,
+    vals: Vec<lealone.common.Value>,
+    op: CompareOp,
+    all: bool,
+) -> lealone.common.Value {
+    let saw_null = false
+    let decided = false
+    let result = false
+    for i in 0..vals.len() {
+        let v = vals[i].clone()
+        match apply_compare(lv.clone(), op, v) {
+            .Some(b) => {
+                if all && !b {
+                    decided = true
+                    result = false
+                    break
+                }
+                if !all && b {
+                    decided = true
+                    result = true
+                    break
+                }
+            },
+            .None => { saw_null = true },
+        }
+    }
+    if decided {
+        lealone.common.Value.Bool(result)
+    } else if saw_null {
+        lealone.common.Value.Null
+    } else {
+        lealone.common.Value.Bool(all)
+    }
+}
+
+fn materialize_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    rt: lealone.db.RowType,
+    rows: Vec<lealone.db.Row>,
+    items: Vec<SelectItem>,
+    filter: Option<Expr>,
+    having: Option<Expr>,
+    outer_aliases: Vec<str>,
+) -> (lealone.db.RowType, Vec<lealone.db.Row>, Vec<SelectItem>, Option<Expr>, Option<Expr>) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let specs: Vec<SubqSpec> = Vec.new()
+    let new_items: Vec<SelectItem> = Vec.new()
+    for i in 0..items.len() {
+        match items[i].clone() {
+            SelectItem.Expr { expr, alias } => {
+                let ne = tr_operand_subq(expr, "it${i}", mut specs)?
+                new_items.push(SelectItem.Expr { expr: ne, alias })
+            },
+            other => new_items.push(other),
+        }
+    }
+    let new_filter: Option<Expr> = match filter.clone() {
+        .Some(e) => Option.Some(tr_expr_subq(e, "fl", mut specs)?),
+        .None => Option.None,
+    }
+    let new_having: Option<Expr> = match having.clone() {
+        .Some(e) => Option.Some(tr_expr_subq(e, "hv", mut specs)?),
+        .None => Option.None,
+    }
+    if specs.len() == 0u64 {
+        return (rt.clone(), rows.clone(), items.clone(), filter.clone(), having.clone())
+    }
+    let pre_done: Vec<bool> = Vec.with_capacity(specs.len())
+    let pre_val: Vec<lealone.common.Value> = Vec.with_capacity(specs.len())
+    let pre_vals_done: Vec<bool> = Vec.with_capacity(specs.len())
+    let pre_vals: Vec<Vec<lealone.common.Value>> = Vec.with_capacity(specs.len())
+    if rows.len() > 0u64 {
+        let probe = rows[0u64].clone()
+        for j in 0..specs.len() {
+            let sp = specs[j].clone()
+            let const_ok = false
+            let vals_ok = false
+            let vals_cache: Vec<lealone.common.Value> = Vec.new()
+            match sp.kind.clone() {
+                SubqKind.Scalar { query } => {
+                    if stmt_is_inner_scoped(db, query, Vec.new(), Vec.new())? { const_ok = true }
+                },
+                SubqKind.ExistsBool { query, .. } => {
+                    if stmt_is_inner_scoped(db, query, Vec.new(), Vec.new())? { const_ok = true }
+                },
+                SubqKind.InBool { query, .. } => {
+                    if stmt_is_inner_scoped(db, query.clone(), Vec.new(), Vec.new())? {
+                        vals_cache = subq_query_values(mut db, tx, query, "IN subquery must return one column")?
+                        vals_ok = true
+                    }
+                },
+                SubqKind.QuantifiedBool { query, .. } => {
+                    if stmt_is_inner_scoped(db, query.clone(), Vec.new(), Vec.new())? {
+                        vals_cache = subq_query_values(mut db, tx, query, "quantified subquery must return one column")?
+                        vals_ok = true
+                    }
+                },
+                _ => {},
+            }
+            if const_ok {
+                let v = eval_subq_spec(mut db, tx, rt.clone(), probe.clone(), outer_aliases.clone(), sp)?
+                pre_done.push(true)
+                pre_val.push(v)
+            } else {
+                pre_done.push(false)
+                pre_val.push(lealone.common.Value.Null)
+            }
+            pre_vals_done.push(vals_ok)
+            pre_vals.push(vals_cache)
+        }
+    } else {
+        for j in 0..specs.len() {
+            pre_done.push(false)
+            pre_val.push(lealone.common.Value.Null)
+            pre_vals_done.push(false)
+            pre_vals.push(Vec.new())
+        }
+    }
+    let new_rows: Vec<lealone.db.Row> = Vec.new()
+    for i in 0..rows.len() {
+        let orig = rows[i].clone()
+        let vals = orig.values.clone()
+        for j in 0..specs.len() {
+            let v = if pre_done[j] {
+                pre_val[j].clone()
+            } else {
+                match specs[j].kind.clone() {
+                    SubqKind.InBool { left, negated, .. } => {
+                        if pre_vals_done[j] {
+                            let lv = operand_value_row(rt.clone(), orig.clone(), left)?
+                            match apply_in(lv, pre_vals[j], negated) {
+                                .Some(b) => lealone.common.Value.Bool(b),
+                                .None => lealone.common.Value.Null,
+                            }
+                        } else {
+                            eval_subq_spec(mut db, tx, rt.clone(), orig.clone(), outer_aliases.clone(), specs[j].clone())?
+                        }
+                    },
+                    SubqKind.QuantifiedBool { left, op, all, .. } => {
+                        if pre_vals_done[j] {
+                            let lv = operand_value_row(rt.clone(), orig.clone(), left)?
+                            eval_quantified_vals(lv, pre_vals[j], op, all)
+                        } else {
+                            eval_subq_spec(mut db, tx, rt.clone(), orig.clone(), outer_aliases.clone(), specs[j].clone())?
+                        }
+                    },
+                    _ => eval_subq_spec(mut db, tx, rt.clone(), orig.clone(), outer_aliases.clone(), specs[j].clone())?,
+                }
+            }
+            vals.push(v)
+        }
+        new_rows.push(lealone.db.Row.new(vals))
+    }
+    let new_cols = rt.columns.clone()
+    if rt.hidden_pk {
+        new_cols.push(lealone.db.Column.new("__hidden_rowid__".clone(), lealone.db.ColumnKind.Text, false, true))
+    }
+    for j in 0..specs.len() {
+        new_cols.push(lealone.db.Column.new(specs[j].name.clone(), lealone.db.ColumnKind.Text, false, true))
+    }
+    let new_rt = lealone.db.RowType.new(new_cols)
+    (new_rt, new_rows, new_items, new_filter, new_having)
+}

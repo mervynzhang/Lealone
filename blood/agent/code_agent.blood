@@ -1,0 +1,736 @@
+/// CodeAgent configuration, provider defaults and chat/responses API JSON codecs.
+namespace lealone.agent;
+
+@derive(std.Eq, std.Show)
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+pub fn ChatMessage.new(role: str, content: str) -> ChatMessage {
+    ChatMessage { role: role.clone(), content: content.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub struct CodeAgentConfig {
+    pub name: str,
+    pub provider: str,
+    pub model: str,
+    pub url: str,
+    pub api_key: str,
+    pub prompt_prefix: str,
+}
+
+pub fn deepseek_config(api_key: str) -> CodeAgentConfig {
+    CodeAgentConfig {
+        name: "deepseek".clone(),
+        provider: "deepseek".clone(),
+        model: "deepseek-v4-flash".clone(),
+        url: "https://api.deepseek.com/chat/completions".clone(),
+        api_key: api_key.clone(),
+        prompt_prefix: "请根据需求生成java代码实现类，不要生成接口，代码采用驼峰格式，只输出纯代码，不要任何解释，不要```java标记，不要多余文字：".clone(),
+    }
+}
+
+pub fn doubao_config(api_key: str) -> CodeAgentConfig {
+    CodeAgentConfig {
+        name: "doubao".clone(),
+        provider: "doubao".clone(),
+        model: "doubao-seed-2-0-pro-260215".clone(),
+        url: "https://ark.cn-beijing.volces.com/api/v3/responses".clone(),
+        api_key: api_key.clone(),
+        prompt_prefix: "请根据需求生成java代码实现类，不要生成接口，代码采用驼峰格式，只输出纯代码，不要任何解释，不要```java标记，不要多余文字：".clone(),
+    }
+}
+
+fn msg_json(m: ChatMessage) -> std.json.Value {
+    let o = lealone.orm.json.json_object()
+    let o = lealone.orm.json.json_put(o, "role".clone(), std.json.Value.Str { value: m.role.clone() })
+    lealone.orm.json.json_put(o, "content".clone(), std.json.Value.Str { value: m.content.clone() })
+}
+
+pub fn build_chat_request(cfg: CodeAgentConfig, messages: Vec<ChatMessage>) -> str {
+    let arr: Vec<std.json.Value> = Vec.new()
+    for i in 0..messages.len() {
+        arr.push(msg_json(messages[i].clone()))
+    }
+    let think = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "disabled".clone() })
+    let body = lealone.orm.json.json_object()
+    let body = lealone.orm.json.json_put(body, "model".clone(), std.json.Value.Str { value: cfg.model.clone() })
+    let body = lealone.orm.json.json_put(body, "messages".clone(), lealone.orm.json.json_array(arr))
+    let body = lealone.orm.json.json_put(body, "thinking".clone(), think)
+    let body = lealone.orm.json.json_put(body, "stream".clone(), std.json.Value.Bool { value: false })
+    lealone.orm.json.json_encode(body)
+}
+
+pub fn build_responses_request(cfg: CodeAgentConfig, input: str, previous_response_id: Option<str>) -> str {
+    let think = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "disabled".clone() })
+    let body = lealone.orm.json.json_object()
+    let body = lealone.orm.json.json_put(body, "model".clone(), std.json.Value.Str { value: cfg.model.clone() })
+    let body = lealone.orm.json.json_put(body, "input".clone(), std.json.Value.Str { value: input.clone() })
+    let body = match previous_response_id {
+        .Some(pid) => lealone.orm.json.json_put(body, "previous_response_id".clone(), std.json.Value.Str { value: pid.clone() }),
+        .None => body,
+    }
+    let body = lealone.orm.json.json_put(body, "stream".clone(), std.json.Value.Bool { value: false })
+    let body = lealone.orm.json.json_put(body, "thinking".clone(), think)
+    lealone.orm.json.json_encode(body)
+}
+
+pub fn parse_chat_response(text: str) -> str fails { lealone.common.DbError } {
+    let j = lealone.orm.json.json_decode(text)?
+    let choices = match lealone.orm.json.json_get(j, "choices".clone()) {
+        .Some(v) => v,
+        .None => fail lealone.common.general("missing choices"),
+    }
+    let first = match lealone.orm.json.json_get(choices, "0".clone()) { _ => {} }
+    let items = match choices {
+        std.json.Value.List { items } => items,
+        _ => fail lealone.common.general("choices is not array"),
+    }
+    if items.len() == 0u64 { fail lealone.common.general("empty choices") }
+    let msg = match lealone.orm.json.json_get(items.get(0u64).clone(), "message".clone()) {
+        .Some(v) => v,
+        .None => fail lealone.common.general("missing message"),
+    }
+    match lealone.orm.json.json_get(msg, "content".clone()) {
+        .Some(v) => match lealone.orm.json.json_str(v) {
+            .Some(s) => s,
+            .None => fail lealone.common.general("message content not string"),
+        },
+        .None => fail lealone.common.general("missing content"),
+    }
+}
+
+pub fn parse_responses_response(text: str) -> (str, str) fails { lealone.common.DbError } {
+    let j = lealone.orm.json.json_decode(text)?
+    let rid = match lealone.orm.json.json_get(j.clone(), "id".clone()) {
+        .Some(v) => match lealone.orm.json.json_str(v) { .Some(s) => s, .None => "".clone() },
+        .None => "".clone(),
+    }
+    match lealone.orm.json.json_get(j.clone(), "output_text".clone()) {
+        .Some(v) => match lealone.orm.json.json_str(v) {
+            .Some(s) => return (s, rid),
+            .None => {},
+        },
+        .None => {},
+    }
+    let out = match lealone.orm.json.json_get(j, "output".clone()) {
+        .Some(v) => v,
+        .None => fail lealone.common.general("missing output"),
+    }
+    let items = match out {
+        std.json.Value.List { items } => items,
+        _ => fail lealone.common.general("output is not array"),
+    }
+    if items.len() == 0u64 { fail lealone.common.general("empty output") }
+    let first = items.get(0u64).clone()
+    let content = match lealone.orm.json.json_get(first, "content".clone()) {
+        .Some(v) => v,
+        .None => fail lealone.common.general("missing content"),
+    }
+    let carr = match content {
+        std.json.Value.List { items } => items,
+        _ => fail lealone.common.general("content is not array"),
+    }
+    if carr.len() > 0u64 {
+        match lealone.orm.json.json_get(carr.get(0u64).clone(), "text".clone()) {
+            .Some(v) => match lealone.orm.json.json_str(v) {
+                .Some(s) => return (s, rid),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    fail lealone.common.general("missing output text")
+}
+
+
+/// Real HTTP provider call over loopback raw TCP (chat completions API).
+pub fn send_chat_local(
+    port: u16,
+    path: str,
+    cfg: CodeAgentConfig,
+    messages: Vec<ChatMessage>,
+) -> str needs { std.sys.Net } fails { lealone.common.DbError } {
+    let body = build_chat_request(cfg.clone(), messages)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    parse_chat_response(resp.body)?
+}
+
+/// Real HTTP provider call over loopback raw TCP (responses API).
+pub fn send_responses_local(
+    port: u16,
+    path: str,
+    cfg: CodeAgentConfig,
+    input: str,
+    previous_response_id: Option<str>,
+) -> (str, str) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let body = build_responses_request(cfg.clone(), input, previous_response_id)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    parse_responses_response(resp.body)?
+}
+
+
+pub fn build_chat_stream_request(cfg: CodeAgentConfig, messages: Vec<ChatMessage>) -> str {
+    let arr: Vec<std.json.Value> = Vec.new()
+    for i in 0..messages.len() { arr.push(msg_json(messages[i].clone())) }
+    let think = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "disabled".clone() })
+    let body = lealone.orm.json.json_object()
+    let body = lealone.orm.json.json_put(body, "model".clone(), std.json.Value.Str { value: cfg.model.clone() })
+    let body = lealone.orm.json.json_put(body, "messages".clone(), lealone.orm.json.json_array(arr))
+    let body = lealone.orm.json.json_put(body, "thinking".clone(), think)
+    let body = lealone.orm.json.json_put(body, "stream".clone(), std.json.Value.Bool { value: true })
+    lealone.orm.json.json_encode(body)
+}
+
+@derive(std.Eq, std.Show)
+pub struct StreamDelta {
+    pub content: str,
+    pub done: bool,
+}
+
+fn stream_data_payload(line: str) -> Option<str> {
+    let ln = line.trim()
+    if !ln.starts_with("data:") { return Option.None }
+    Option.Some(agent_line_slice(ln.clone(), 5u64, ln.len()).trim().clone())
+}
+
+pub fn parse_chat_stream_line(line: str) -> Option<StreamDelta> fails { lealone.common.DbError } {
+    match stream_data_payload(line) {
+        .Some(payload) => {
+            if payload == "[DONE]" {
+                return Option.Some(StreamDelta { content: "".clone(), done: true })
+            }
+            let j = lealone.orm.json.json_decode(payload)?
+            let choices = match lealone.orm.json.json_get(j, "choices".clone()) { .Some(v) => v, .None => return Option.Some(StreamDelta { content: "".clone(), done: false }) }
+            let items = match choices {
+                std.json.Value.List { items } => items,
+                _ => return Option.Some(StreamDelta { content: "".clone(), done: false }),
+            }
+            if items.len() == 0u64 { return Option.Some(StreamDelta { content: "".clone(), done: false }) }
+            let first = items.get(0u64).clone()
+            let delta = match lealone.orm.json.json_get(first, "delta".clone()) { .Some(v) => v, .None => return Option.Some(StreamDelta { content: "".clone(), done: false }) }
+            match lealone.orm.json.json_get(delta, "content".clone()) {
+                .Some(v) => match lealone.orm.json.json_str(v) {
+                    .Some(s) => Option.Some(StreamDelta { content: s, done: false }),
+                    .None => Option.Some(StreamDelta { content: "".clone(), done: false }),
+                },
+                .None => Option.Some(StreamDelta { content: "".clone(), done: false }),
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn collect_chat_stream(raw: str) -> str fails { lealone.common.DbError } {
+    let out = ""
+    let start = 0u64
+    for i in 0..=raw.len() {
+        if i == raw.len() || raw.byte(i) == '\n' {
+            let line = agent_line_slice(raw.clone(), start, i)
+            start = i + 1u64
+            match parse_chat_stream_line(line)? {
+                .Some(d) => {
+                    if d.done { break }
+                    std.text.push(mut out, d.content.clone())
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn agent_line_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn parse_responses_stream_line(line: str) -> Option<StreamDelta> fails { lealone.common.DbError } {
+    match stream_data_payload(line) {
+        .Some(payload) => {
+            if payload == "[DONE]" {
+                return Option.Some(StreamDelta { content: "".clone(), done: true })
+            }
+            let j = lealone.orm.json.json_decode(payload)?
+            let typ = match lealone.orm.json.json_get(j.clone(), "type".clone()) {
+                .Some(v) => match lealone.orm.json.json_str(v) { .Some(s) => s, .None => "".clone() },
+                .None => "".clone(),
+            }
+            if typ == "response.completed" {
+                return Option.Some(StreamDelta { content: "".clone(), done: true })
+            }
+            if typ == "response.output_text.delta" || typ == "response.text.delta" {
+                match lealone.orm.json.json_get(j, "delta".clone()) {
+                    .Some(v) => match lealone.orm.json.json_str(v) {
+                        .Some(s) => return Option.Some(StreamDelta { content: s, done: false }),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            Option.Some(StreamDelta { content: "".clone(), done: false })
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn collect_responses_stream(raw: str) -> str fails { lealone.common.DbError } {
+    let out = ""
+    let start = 0u64
+    for i in 0..=raw.len() {
+        if i == raw.len() || raw.byte(i) == '\n' {
+            let line = agent_line_slice(raw.clone(), start, i)
+            start = i + 1u64
+            match parse_responses_stream_line(line)? {
+                .Some(d) => {
+                    if d.done { break }
+                    std.text.push(mut out, d.content.clone())
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+pub fn collect_responses_stream_meta(raw: str) -> (str, str) fails { lealone.common.DbError } {
+    let out = ""
+    let rid = ""
+    let start = 0u64
+    for i in 0..=raw.len() {
+        if i == raw.len() || raw.byte(i) == '\n' {
+            let line = agent_line_slice(raw.clone(), start, i)
+            start = i + 1u64
+            match stream_data_payload(line) {
+                .Some(payload) => {
+                    if payload == "[DONE]" { break }
+                    let j = lealone.orm.json.json_decode(payload.clone())?
+                    let typ = json_opt_str(j.clone(), "type".clone())
+                    if typ == "response.completed" {
+                        match lealone.orm.json.json_get(j.clone(), "response".clone()) {
+                            .Some(resp) => rid = json_opt_str(resp, "id".clone()),
+                            .None => {},
+                        }
+                        if rid.len() == 0u64 { rid = json_opt_str(j, "id".clone()) }
+                        break
+                    }
+                    if typ == "response.output_text.delta" || typ == "response.text.delta" {
+                        let d = json_opt_str(j, "delta".clone())
+                        std.text.push(mut out, d)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    (out, rid)
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+fn json_opt_str(v: std.json.Value, key: str) -> str {
+    match lealone.orm.json.json_get(v, key.clone()) {
+        .Some(x) => match lealone.orm.json.json_str(x) { .Some(s) => s, .None => "".clone() },
+        .None => "".clone(),
+    }
+}
+
+pub fn parse_tool_calls(text: str) -> Vec<ToolCall> fails { lealone.common.DbError } {
+    let out: Vec<ToolCall> = Vec.new()
+    let j = lealone.orm.json.json_decode(text)?
+    // OpenAI chat completions: choices[0].message.tool_calls
+    match lealone.orm.json.json_get(j.clone(), "choices".clone()) {
+        .Some(chs) => match chs {
+            std.json.Value.List { items } => {
+                if items.len() > 0u64 {
+                    let msgv = lealone.orm.json.json_get(items.get(0u64).clone(), "message".clone())
+                    match msgv {
+                        .Some(msg) => match lealone.orm.json.json_get(msg, "tool_calls".clone()) {
+                            .Some(tcs) => match tcs {
+                                std.json.Value.List { items: tcitems } => {
+                                    for i in 0..tcitems.len() {
+                                        let tc = tcitems.get(i).clone()
+                                        let id = json_opt_str(tc.clone(), "id".clone())
+                                        let fname = ""
+                                        let fargs = ""
+                                        match lealone.orm.json.json_get(tc, "function".clone()) {
+                                            .Some(f) => {
+                                                fname = json_opt_str(f.clone(), "name".clone())
+                                                fargs = json_opt_str(f, "arguments".clone())
+                                            },
+                                            .None => {},
+                                        }
+                                        out.push(ToolCall { id, name: fname, arguments: fargs })
+                                    }
+                                },
+                                _ => {},
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    // Responses API: output[] items with type function_call
+    match lealone.orm.json.json_get(j, "output".clone()) {
+        .Some(outs) => match outs {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() {
+                    let it = items.get(i).clone()
+                    if json_opt_str(it.clone(), "type".clone()) == "function_call" {
+                        let id = json_opt_str(it.clone(), "call_id".clone())
+                        let name = json_opt_str(it.clone(), "name".clone())
+                        let args = json_opt_str(it, "arguments".clone())
+                        out.push(ToolCall { id, name, arguments: args })
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+
+pub fn send_chat_stream_local(
+    port: u16,
+    path: str,
+    cfg: CodeAgentConfig,
+    messages: Vec<ChatMessage>,
+) -> str needs { std.sys.Net } fails { lealone.common.DbError } {
+    let body = build_chat_stream_request(cfg.clone(), messages)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    collect_chat_stream(resp.body)?
+}
+
+
+pub fn build_responses_stream_request(cfg: CodeAgentConfig, input: str, previous_response_id: Option<str>) -> str {
+    let think = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "disabled".clone() })
+    let body = lealone.orm.json.json_object()
+    let body = lealone.orm.json.json_put(body, "model".clone(), std.json.Value.Str { value: cfg.model.clone() })
+    let body = lealone.orm.json.json_put(body, "input".clone(), std.json.Value.Str { value: input.clone() })
+    let body = match previous_response_id {
+        .Some(pid) => lealone.orm.json.json_put(body, "previous_response_id".clone(), std.json.Value.Str { value: pid.clone() }),
+        .None => body,
+    }
+    let body = lealone.orm.json.json_put(body, "stream".clone(), std.json.Value.Bool { value: true })
+    let body = lealone.orm.json.json_put(body, "thinking".clone(), think)
+    lealone.orm.json.json_encode(body)
+}
+
+pub fn send_responses_stream_local(
+    port: u16,
+    path: str,
+    cfg: CodeAgentConfig,
+    input: str,
+    previous_response_id: Option<str>,
+) -> str needs { std.sys.Net } fails { lealone.common.DbError } {
+    let body = build_responses_stream_request(cfg.clone(), input, previous_response_id)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    collect_responses_stream(resp.body)?
+}
+
+
+pub struct ChatSession {
+    pub cfg: CodeAgentConfig,
+    pub messages: Vec<ChatMessage>,
+}
+
+pub fn ChatSession.new(cfg: CodeAgentConfig) -> ChatSession {
+    ChatSession { cfg: cfg.clone(), messages: Vec.new() }
+}
+
+pub fn ChatSession.add_user(s: ChatSession, content: str) -> ChatSession {
+    let msgs = s.messages.clone()
+    msgs.push(ChatMessage.new("user".clone(), content))
+    ChatSession { cfg: s.cfg.clone(), messages: msgs }
+}
+
+pub fn ChatSession.add_assistant(s: ChatSession, content: str) -> ChatSession {
+    let msgs = s.messages.clone()
+    msgs.push(ChatMessage.new("assistant".clone(), content))
+    ChatSession { cfg: s.cfg.clone(), messages: msgs }
+}
+
+pub fn ChatSession.build_request(s: ChatSession) -> str {
+    build_chat_request(s.cfg.clone(), s.messages.clone())
+}
+
+pub fn ChatSession.build_stream_request(s: ChatSession) -> str {
+    build_chat_stream_request(s.cfg.clone(), s.messages.clone())
+}
+
+pub struct ResponsesSession {
+    pub cfg: CodeAgentConfig,
+    priv previous_response_id: Option<str>,
+    priv turn_count: u64,
+}
+
+pub fn ResponsesSession.new(cfg: CodeAgentConfig) -> ResponsesSession {
+    ResponsesSession { cfg: cfg.clone(), previous_response_id: Option.None, turn_count: 0u64 }
+}
+
+pub fn ResponsesSession.previous_id(s: ResponsesSession) -> Option<str> {
+    s.previous_response_id.clone()
+}
+
+pub fn ResponsesSession.turn_count(s: ResponsesSession) -> u64 {
+    s.turn_count
+}
+
+pub fn ResponsesSession.build_request(s: ResponsesSession, input: str) -> str {
+    build_responses_request(s.cfg.clone(), input, s.previous_response_id.clone())
+}
+
+pub fn ResponsesSession.build_stream_request(s: ResponsesSession, input: str) -> str {
+    build_responses_stream_request(s.cfg.clone(), input, s.previous_response_id.clone())
+}
+
+pub fn ResponsesSession.take_turn(s: ResponsesSession, response_json: str) -> (str, ResponsesSession) fails { lealone.common.DbError } {
+    let pair = parse_responses_response(response_json)?
+    let next_id = if pair.1.len() > 0u64 { Option.Some(pair.1.clone()) } else { s.previous_response_id.clone() }
+    let ns = ResponsesSession { cfg: s.cfg.clone(), previous_response_id: next_id, turn_count: s.turn_count + 1u64 }
+    (pair.0, ns)
+}
+
+
+pub fn ChatSession.send_local(
+    s: ChatSession,
+    port: u16,
+    path: str,
+    user_msg: str,
+) -> (str, ChatSession) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let s2 = ChatSession.add_user(s, user_msg)
+    let body = ChatSession.build_request(s2.clone())
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if s2.cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${s2.cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    let content = parse_chat_response(resp.body)?
+    let s3 = ChatSession.add_assistant(s2, content.clone())
+    (content, s3)
+}
+
+pub fn ResponsesSession.send_turn_local(
+    s: ResponsesSession,
+    port: u16,
+    path: str,
+    input: str,
+) -> (str, ResponsesSession) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let body = ResponsesSession.build_request(s.clone(), input)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if s.cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${s.cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    ResponsesSession.take_turn(s, resp.body)?
+}
+
+
+pub fn ChatSession.send_stream_local(
+    s: ChatSession,
+    port: u16,
+    path: str,
+    user_msg: str,
+) -> (str, ChatSession) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let s2 = ChatSession.add_user(s, user_msg)
+    let content = send_chat_stream_local(port, path, s2.cfg.clone(), s2.messages.clone())?
+    let s3 = ChatSession.add_assistant(s2, content.clone())
+    (content, s3)
+}
+
+pub fn ChatSession.run_tool_streams(
+    s: ChatSession,
+    reg: ToolRegistry,
+    streams: Vec<str>,
+) -> (ToolLoopResult, ChatSession) fails { lealone.common.DbError } {
+    let steps: Vec<ToolStep> = Vec.new()
+    let final_text = ""
+    let cur = s.clone()
+    for i in 0..streams.len() {
+        let content = collect_chat_stream(streams[i].clone())?
+        let calls: Vec<ToolCall> = try { parse_tool_calls(content.clone())? } catch { err => { let _ = err; Vec.new() } }
+        if calls.len() > 0u64 {
+            cur = ChatSession.add_assistant(cur, content.clone())
+            for j in 0..calls.len() {
+                let c = calls[j].clone()
+                let res = ToolRegistry.call(reg.clone(), c.name.clone(), c.arguments.clone())?
+                steps.push(ToolStep { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone(), result: res.clone() })
+                cur = ChatSession.add_assistant(cur, res.clone())
+            }
+        } else {
+            let text = match parse_agent_response(content.clone()) {
+                AgentResponse.FreeText { text } => text.clone(),
+                _ => content.clone(),
+            }
+            cur = ChatSession.add_assistant(cur, text.clone())
+            final_text = text
+        }
+    }
+    (ToolLoopResult { steps, final_text }, cur)
+}
+
+pub fn ResponsesSession.send_stream_turn_local(
+    s: ResponsesSession,
+    port: u16,
+    path: str,
+    input: str,
+) -> (str, ResponsesSession) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let body = ResponsesSession.build_stream_request(s.clone(), input)
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Content-Type".clone(), "application/json".clone()))
+    if s.cfg.api_key.len() > 0u64 {
+        headers.push(("Authorization".clone(), "Bearer ${s.cfg.api_key}".clone()))
+    }
+    let resp = lealone.http.http_post_local(port, path, headers, body)?
+    if resp.status != 200u16 {
+        fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+    }
+    let meta = collect_responses_stream_meta(resp.body)?
+    let text = meta.0
+    let next_id = if meta.1.len() > 0u64 { Option.Some(meta.1.clone()) } else { s.previous_response_id.clone() }
+    let ns = ResponsesSession { cfg: s.cfg.clone(), previous_response_id: next_id, turn_count: s.turn_count + 1u64 }
+    (text, ns)
+}
+
+
+pub fn ChatSession.send_stream_tool_local(
+    s: ChatSession,
+    port: u16,
+    path: str,
+    user_msg: str,
+    reg: ToolRegistry,
+) -> (ToolLoopResult, ChatSession) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let steps: Vec<ToolStep> = Vec.new()
+    let final_text = ""
+    let cur = ChatSession.add_user(s, user_msg)
+    let rounds = 0u64
+    let done = false
+    while !done && rounds < 4u64 {
+        let content = send_chat_stream_local(port, path, cur.cfg.clone(), cur.messages.clone())?
+        let calls: Vec<ToolCall> = try { parse_tool_calls(content.clone())? } catch { err => { let _ = err; Vec.new() } }
+        if calls.len() > 0u64 {
+            cur = ChatSession.add_assistant(cur, content.clone())
+            for j in 0..calls.len() {
+                let c = calls[j].clone()
+                let res = ToolRegistry.call(reg.clone(), c.name.clone(), c.arguments.clone())?
+                steps.push(ToolStep { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone(), result: res.clone() })
+                cur = ChatSession.add_assistant(cur, res.clone())
+            }
+        } else {
+            let text = match parse_agent_response(content.clone()) {
+                AgentResponse.FreeText { text } => text.clone(),
+                _ => content.clone(),
+            }
+            cur = ChatSession.add_assistant(cur, text.clone())
+            final_text = text
+            done = true
+        }
+        rounds += 1u64
+    }
+    (ToolLoopResult { steps, final_text }, cur)
+}
+
+
+pub fn ResponsesSession.send_stream_tool_local(
+    s: ResponsesSession,
+    port: u16,
+    path: str,
+    input: str,
+    reg: ToolRegistry,
+) -> (ToolLoopResult, ResponsesSession) needs { std.sys.Net } fails { lealone.common.DbError } {
+    let steps: Vec<ToolStep> = Vec.new()
+    let final_text = ""
+    let mut_s = s.clone()
+    let pending = input
+    let rounds = 0u64
+    let done = false
+    while !done && rounds < 4u64 {
+        let body = ResponsesSession.build_stream_request(mut_s.clone(), pending.clone())
+        let headers: Vec<(str, str)> = Vec.new()
+        headers.push(("Content-Type".clone(), "application/json".clone()))
+        if mut_s.cfg.api_key.len() > 0u64 {
+            headers.push(("Authorization".clone(), "Bearer ${mut_s.cfg.api_key}".clone()))
+        }
+        let resp = lealone.http.http_post_local(port, path, headers, body)?
+        if resp.status != 200u16 {
+            fail lealone.common.general("agent http status ${resp.status}: ${resp.body}")
+        }
+        let meta = collect_responses_stream_meta(resp.body)?
+        let content = meta.0
+        let rid = meta.1
+        let next_id = if rid.len() > 0u64 { Option.Some(rid.clone()) } else { mut_s.previous_response_id.clone() }
+        mut_s = ResponsesSession { cfg: mut_s.cfg.clone(), previous_response_id: next_id, turn_count: mut_s.turn_count + 1u64 }
+        let calls: Vec<ToolCall> = try { parse_tool_calls(content.clone())? } catch { err => { let _ = err; Vec.new() } }
+        if calls.len() > 0u64 {
+            let result_text = ""
+            for j in 0..calls.len() {
+                let c = calls[j].clone()
+                let res = ToolRegistry.call(reg.clone(), c.name.clone(), c.arguments.clone())?
+                steps.push(ToolStep { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone(), result: res.clone() })
+                if result_text.len() > 0u64 { std.text.push(mut result_text, ",") }
+                std.text.push(mut result_text, res)
+            }
+            pending = result_text
+        } else {
+            final_text = content
+            done = true
+        }
+        rounds += 1u64
+    }
+    (ToolLoopResult { steps, final_text }, mut_s)
+}

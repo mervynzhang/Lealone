@@ -1,0 +1,59 @@
+namespace lealone.sql.tests;
+
+priv fn show_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn show_has_name(res: lealone.sql.QueryResult, name: str) -> bool {
+    for i in 0..res.rows.len() {
+        if show_text(res.clone(), i, 0u64) == name { return true }
+    }
+    false
+}
+
+test "ShowStatement SHOW SCHEMAS SHOW DATABASES SHOW TABLES and information_schema.databases" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("lealone", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS db_client_server RUN MODE client_server")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS db_replication RUN MODE replication")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS db_sharding RUN MODE sharding")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS test")?
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS SHOW_SCHEMA AUTHORIZATION admin")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE show_t (id INT PRIMARY KEY)")?
+
+        let dbs = lealone.sql.execute(mut db, mut s, "show databases")?
+        assert dbs.columns.len() == 1u64 && dbs.columns[0] == "database_name"
+        assert show_has_name(dbs.clone(), "lealone".clone())
+        assert show_has_name(dbs.clone(), "db_client_server".clone())
+        assert show_has_name(dbs.clone(), "db_replication".clone())
+        assert show_has_name(dbs.clone(), "db_sharding".clone())
+        assert show_has_name(dbs.clone(), "test".clone())
+
+        let schemas = lealone.sql.execute(mut db, mut s, "show schemas")?
+        assert schemas.columns.len() == 2u64 && schemas.columns[0] == "schema_name" && schemas.columns[1] == "owner"
+        assert show_has_name(schemas.clone(), "SHOW_SCHEMA".clone())
+
+        let tables = lealone.sql.execute(mut db, mut s, "SHOW TABLES")?
+        assert tables.columns.len() == 1u64 && tables.columns[0] == "table_name"
+        assert show_has_name(tables, "show_t".clone())
+
+        let info = lealone.sql.execute(mut db, mut s, "select count(*) from information_schema.databases")?
+        assert show_text(info, 0u64, 0u64) == "5"
+        let info_rows = lealone.sql.execute(mut db, mut s, "select * from information_schema.databases")?
+        assert show_has_name(info_rows.clone(), "lealone".clone())
+        assert show_has_name(info_rows, "db_sharding".clone())
+        db.close_session(mut s)
+        db.close()
+
+        // A non-management database sees only itself in information_schema.databases.
+        let app = lealone.db.Database.open("show_t2", lealone.common.default_config())
+        let sa = app.create_session()
+        let cnt = lealone.sql.execute(mut app, mut sa, "select count(*) from information_schema.databases")?
+        assert show_text(cnt, 0u64, 0u64) == "1"
+        let sdb = lealone.sql.execute(mut app, mut sa, "show databases")?
+        assert sdb.rows.len() == 1u64 && show_text(sdb, 0u64, 0u64) == "show_t2"
+        app.close_session(mut sa)
+        app.close()
+    }
+}

@@ -1,0 +1,104 @@
+namespace lealone.demo.bench;
+
+const N: u64 = 20_000u64
+
+fn ms_since(t0: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0) / 1_000_000u64
+}
+
+fn print_line(label: str, ops: u64, ms: u64) needs { std.sys.Stdio } {
+    let rate: u64 = if ms == 0u64 { ops * 1000u64 } else { ops * 1000u64 / ms }
+    let line = "${label} ops=${ops} ms=${ms} ops_per_sec=${rate}\n"
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+fn bench_aose() needs { std.sys.Clock, std.sys.Stdio } {
+    let m = lealone.aose.BTreeMap.new<lealone.common.Value, lealone.common.Value>("bench_map")
+    let t0 = std.sys.Clock.now()
+    for i in 0..N {
+        m.put(lealone.common.int(i.to_i64()), lealone.common.text("v${i}"))
+    }
+    let t1 = std.sys.Clock.now()
+    print_line("aose_btree_insert", N, ms_since(t0))
+
+    let hits = 0u64
+    for i in 0..N {
+        let k = (i * 7919u64) % N
+        match m.get_cloned(lealone.common.int(k.to_i64())) {
+            .Some(_) => hits += 1u64,
+            .None => {},
+        }
+    }
+    let t2 = std.sys.Clock.now()
+    assert hits == N
+    print_line("aose_btree_get", N, ms_since(t1))
+    let scan = m.entries()
+    assert scan.len() == N
+    let t3 = std.sys.Clock.now()
+    print_line("aose_btree_scan", N, ms_since(t2))
+}
+
+fn bench_db() needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { lealone.common.DbError } {
+    let db = lealone.db.Database.open("bench_db", lealone.common.default_config())
+    let cols: Vec<lealone.db.Column> = Vec.new()
+    cols.push(lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false))
+    cols.push(lealone.db.Column.new("name", lealone.db.ColumnKind.Text, false, false))
+    let tid = db.create_table("bench_t", cols)?
+    let s = db.create_session()
+
+    let t0 = std.sys.Clock.now()
+    for i in 0..N {
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        vals.push(lealone.common.int(i.to_i64()))
+        vals.push(lealone.common.text("v${i}"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(vals))?
+    }
+    db.commit_session(mut s)?
+    let t1 = std.sys.Clock.now()
+    print_line("db_aote_bulk_insert", N, ms_since(t0))
+
+    let hits = 0u64
+    for i in 0..N {
+        let k = (i * 7919u64) % N
+        match db.get(s.tx, tid, lealone.common.int(k.to_i64()))? {
+            .Some(_) => hits += 1u64,
+            .None => {},
+        }
+    }
+    let t2 = std.sys.Clock.now()
+    assert hits == N
+    print_line("db_aote_point_get", N, ms_since(t1))
+
+    let rows = db.scan(s.tx, tid)?
+    assert rows.len() == N
+    let t3 = std.sys.Clock.now()
+    print_line("db_aote_scan", N, ms_since(t2))
+    db.close()
+}
+
+fn bench_db_per_row() needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { lealone.common.DbError } {
+    let db = lealone.db.Database.open("bench_db2", lealone.common.default_config())
+    let cols: Vec<lealone.db.Column> = Vec.new()
+    cols.push(lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false))
+    cols.push(lealone.db.Column.new("name", lealone.db.ColumnKind.Text, false, false))
+    let tid = db.create_table("bench_t2", cols)?
+    let s = db.create_session()
+    let t0 = std.sys.Clock.now()
+    for i in 0..N {
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        vals.push(lealone.common.int(i.to_i64()))
+        vals.push(lealone.common.text("v${i}"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(vals))?
+        db.commit_session(mut s)?
+    }
+    let t1 = std.sys.Clock.now()
+    print_line("db_aote_autocommit_insert", N, ms_since(t0))
+    db.close()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, lealone.common.DbError } {
+    bench_aose()
+    bench_db()?
+    bench_db_per_row()?
+    0u8
+}

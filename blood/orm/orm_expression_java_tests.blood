@@ -1,0 +1,177 @@
+namespace lealone.orm.tests;
+
+priv fn oex_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, true, false))
+    props.push(lealone.orm.Property.new("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+    props.push(lealone.orm.Property.new("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+    props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, false, true))
+    props.push(lealone.orm.Property.with_sql_type(
+        lealone.orm.Property.new("phones".clone(), lealone.orm.ColumnKind.Text, false, true), "array".clone()))
+    lealone.orm.ModelTable.new("user".clone(), props)
+}
+
+priv fn oex_count(m: lealone.orm.OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.orm.OrmModel.find(m, mut db, mut s)?.len()
+}
+
+priv fn oex_insert(
+    t: lealone.orm.ModelTable,
+    id: i64,
+    name: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let m = lealone.orm.OrmModel.new(t.clone())
+    let m = lealone.orm.OrmModel.set(m, "id".clone(), lealone.common.Value.Int(id))
+    let m = lealone.orm.OrmModel.set(m, "name".clone(), lealone.common.Value.Text(name.clone()))
+    let _ = lealone.orm.OrmModel.insert(m, mut db, mut s)?
+}
+
+priv fn oex_vals(vs: Vec<i64>) -> Vec<lealone.common.Value> {
+    let out: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..vs.len() { out.push(lealone.common.Value.Int(vs[i])) }
+    out
+}
+
+test "OrmExpressionTest select offset limit not in like array set" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_expr_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS user")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE user(name char(10) primary key, notes varchar, phone int, id long, phones ARRAY)")?
+        let t = oex_table()
+        let base = lealone.orm.OrmModel.new(t.clone())
+
+        // testSelect: select subset + nested AND/OR + GROUP BY/HAVING + ORDER BY
+        let sel_cols: Vec<str> = Vec.new()
+        sel_cols.push("name".clone()); sel_cols.push("phone".clone())
+        let qsel = lealone.orm.OrmModel.select_cols(base.clone(), sel_cols)
+        let qsel = lealone.orm.OrmModel.eq(qsel, "name".clone(), lealone.common.Value.Text("zhh".clone()))
+        let qsel = lealone.orm.OrmModel.lp(qsel)
+        let qsel = lealone.orm.OrmModel.eq(qsel, "notes".clone(), lealone.common.Value.Text("notes1".clone()))
+        let qsel = lealone.orm.OrmModel.or(qsel)
+        let qsel = lealone.orm.OrmModel.eq(qsel, "notes".clone(), lealone.common.Value.Text("notes2".clone()))
+        let qsel = lealone.orm.OrmModel.rp(qsel)
+        let grp: Vec<str> = Vec.new()
+        grp.push("name".clone()); grp.push("phone".clone())
+        let qsel = lealone.orm.OrmModel.group_by(qsel, grp)
+        let qsel = lealone.orm.OrmModel.having_eq(qsel, "name".clone(), lealone.common.Value.Text("zhh".clone()))
+        let qsel = lealone.orm.OrmModel.order_by(qsel, "name".clone(), false)
+        let qsel = lealone.orm.OrmModel.order_by(qsel, "phone".clone(), true)
+        let _ = lealone.orm.OrmModel.find(qsel, mut db, mut s)?
+
+        // testOffsetLimit
+        oex_insert(t.clone(), 1001i64, "rob1".clone(), mut db, mut s)?
+        oex_insert(t.clone(), 1002i64, "rob2".clone(), mut db, mut s)?
+        oex_insert(t.clone(), 1003i64, "rob3".clone(), mut db, mut s)?
+        oex_insert(t.clone(), 1004i64, "rob4".clone(), mut db, mut s)?
+        oex_insert(t.clone(), 1005i64, "rob5".clone(), mut db, mut s)?
+        assert oex_count(lealone.orm.OrmModel.offset(base.clone(), 2u64), mut db, mut s)? == 3u64
+        assert oex_count(lealone.orm.OrmModel.limit(base.clone(), 3u64), mut db, mut s)? == 3u64
+        assert oex_count(lealone.orm.OrmModel.limit(lealone.orm.OrmModel.offset(base.clone(), 1u64), 2u64), mut db, mut s)? == 2u64
+
+        // testNot
+        let qn = lealone.orm.OrmModel.eq(base.clone(), "name".clone(), lealone.common.Value.Text("zhh".clone()))
+        let qn = lealone.orm.OrmModel.and(qn)
+        let qn = lealone.orm.OrmModel.not(qn)
+        let qn = lealone.orm.OrmModel.eq(qn, "notes".clone(), lealone.common.Value.Text("notes1".clone()))
+        let _ = lealone.orm.OrmModel.find(qn, mut db, mut s)?
+
+        let qn2 = lealone.orm.OrmModel.eq(base.clone(), "name".clone(), lealone.common.Value.Text("zhh".clone()))
+        let qn2 = lealone.orm.OrmModel.and(qn2)
+        let qn2 = lealone.orm.OrmModel.not(qn2)
+        let qn2 = lealone.orm.OrmModel.lp(qn2)
+        let qn2 = lealone.orm.OrmModel.eq(qn2, "notes".clone(), lealone.common.Value.Text("notes1".clone()))
+        let qn2 = lealone.orm.OrmModel.or(qn2)
+        let qn2 = lealone.orm.OrmModel.eq(qn2, "notes".clone(), lealone.common.Value.Text("notes2".clone()))
+        let qn2 = lealone.orm.OrmModel.rp(qn2)
+        let _ = lealone.orm.OrmModel.find(qn2, mut db, mut s)?
+
+        let qnn = lealone.orm.OrmModel.not(lealone.orm.OrmModel.not(base.clone()))
+        let qnn = lealone.orm.OrmModel.eq(qnn, "notes".clone(), lealone.common.Value.Text("notes1".clone()))
+        let _ = lealone.orm.OrmModel.find(qnn, mut db, mut s)?
+        let qnn3 = lealone.orm.OrmModel.not(lealone.orm.OrmModel.not(lealone.orm.OrmModel.not(base.clone())))
+        let qnn3 = lealone.orm.OrmModel.eq(qnn3, "notes".clone(), lealone.common.Value.Text("notes1".clone()))
+        let _ = lealone.orm.OrmModel.find(qnn3, mut db, mut s)?
+
+        // testIn
+        let one: Vec<lealone.common.Value> = Vec.new(); one.push(lealone.common.Value.Text("notes1".clone()))
+        let two: Vec<lealone.common.Value> = Vec.new(); two.push(lealone.common.Value.Text("notes1".clone())); two.push(lealone.common.Value.Text("notes2".clone()))
+        assert oex_count(lealone.orm.OrmModel.in_values(base.clone(), "notes".clone(), one.clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.not_in_values(base.clone(), "notes".clone(), one.clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.in_values(base.clone(), "notes".clone(), two.clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.not_in_values(base.clone(), "notes".clone(), two.clone()), mut db, mut s)? == 0u64
+
+        // testLike
+        assert oex_count(lealone.orm.OrmModel.eq(base.clone(), "name".clone(), lealone.common.Value.Text("ROB1".clone())), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.ieq(base.clone(), "name".clone(), "ROB1".clone()), mut db, mut s)? == 1u64
+        assert oex_count(lealone.orm.OrmModel.like(base.clone(), "name".clone(), "%ROB%".clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.ilike(base.clone(), "name".clone(), "%ROB%".clone()), mut db, mut s)? == 5u64
+        assert oex_count(lealone.orm.OrmModel.starts_with(base.clone(), "name".clone(), "ROB".clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.istarts_with(base.clone(), "name".clone(), "ROB".clone()), mut db, mut s)? == 5u64
+        assert oex_count(lealone.orm.OrmModel.ends_with(base.clone(), "name".clone(), "OB1".clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.iends_with(base.clone(), "name".clone(), "OB1".clone()), mut db, mut s)? == 1u64
+        assert oex_count(lealone.orm.OrmModel.contains(base.clone(), "name".clone(), "OB".clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.icontains(base.clone(), "name".clone(), "OB".clone()), mut db, mut s)? == 5u64
+        assert oex_count(lealone.orm.OrmModel.match_regex(base.clone(), "name".clone(), "[rob/d]".clone()), mut db, mut s)? == 5u64
+
+        // testArray
+        let u6 = lealone.orm.OrmModel.new(t.clone())
+        let u6 = lealone.orm.OrmModel.set(u6, "id".clone(), lealone.common.Value.Int(1006i64))
+        let u6 = lealone.orm.OrmModel.set(u6, "name".clone(), lealone.common.Value.Text("rob6".clone()))
+        let ph: Vec<lealone.common.Value> = Vec.new()
+        ph.push(lealone.common.Value.Int(1i64)); ph.push(lealone.common.Value.Int(2i64)); ph.push(lealone.common.Value.Int(3i64))
+        let u6 = lealone.orm.OrmModel.set(u6, "phones".clone(), lealone.common.Value.Array(ph))
+        let _ = lealone.orm.OrmModel.insert(u6, mut db, mut s)?
+        let q6 = lealone.orm.OrmModel.eq(base.clone(), "id".clone(), lealone.common.Value.Int(1006i64))
+        assert oex_count(q6.clone(), mut db, mut s)? == 1u64
+        assert oex_count(lealone.orm.OrmModel.array_is_empty(q6.clone(), "phones".clone()), mut db, mut s)? == 0u64
+        assert oex_count(lealone.orm.OrmModel.array_is_not_empty(q6.clone(), "phones".clone()), mut db, mut s)? == 1u64
+        let c1 = oex_vals(vec_i64_one(1i64))
+        assert oex_count(lealone.orm.OrmModel.array_contains(q6.clone(), "phones".clone(), c1), mut db, mut s)? == 1u64
+        let c13 = oex_vals(vec_i64_two(1i64, 3i64))
+        assert oex_count(lealone.orm.OrmModel.array_contains(q6.clone(), "phones".clone(), c13), mut db, mut s)? == 1u64
+        let c4 = oex_vals(vec_i64_one(4i64))
+        assert oex_count(lealone.orm.OrmModel.array_not_contains(q6.clone(), "phones".clone(), c4), mut db, mut s)? == 1u64
+        let c43 = oex_vals(vec_i64_two(4i64, 3i64))
+        assert oex_count(lealone.orm.OrmModel.array_not_contains(q6.clone(), "phones".clone(), c43), mut db, mut s)? == 1u64
+
+        // testSet: required field failure, repeated set last wins, no-op update returns 0
+        let empty_model = lealone.orm.OrmModel.new(t.clone())
+        let ins_empty = try { let _ = lealone.orm.OrmModel.insert(empty_model, mut db, mut s)?; false } catch { _ => true }
+        assert ins_empty
+        let user = lealone.orm.OrmModel.new(t.clone())
+        let user = lealone.orm.OrmModel.set(user, "id".clone(), lealone.common.Value.Int(9000i64))
+        let user = lealone.orm.OrmModel.set(user, "name".clone(), lealone.common.Value.Text("rob6".clone()))
+        let user = lealone.orm.OrmModel.set(user, "name".clone(), lealone.common.Value.Text("rob7".clone()))
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(user.clone(), "name".clone())) == "rob7"
+        let _ = lealone.orm.OrmModel.insert(user, mut db, mut s)?
+        let q9 = lealone.orm.OrmModel.eq(base.clone(), "id".clone(), lealone.common.Value.Int(9000i64))
+        let loaded = match lealone.orm.OrmModel.find_first(q9, mut db, mut s)? {
+            .Some(m) => m,
+            .None => { assert false; base.clone() },
+        }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(loaded.clone(), "name".clone())) == "rob7"
+        let same = lealone.orm.OrmModel.set(loaded.clone(), "name".clone(), lealone.common.Value.Text("rob7".clone()))
+        assert lealone.orm.OrmModel.update(same, mut db, mut s)? == 0u64
+        let changed = lealone.orm.OrmModel.set(loaded, "notes".clone(), lealone.common.Value.Text("changed".clone()))
+        assert lealone.orm.OrmModel.update(changed, mut db, mut s)? == 1u64
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+priv fn vec_i64_one(a: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    out.push(a)
+    out
+}
+
+priv fn vec_i64_two(a: i64, b: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    out.push(a)
+    out.push(b)
+    out
+}

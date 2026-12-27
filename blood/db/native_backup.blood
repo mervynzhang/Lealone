@@ -1,0 +1,475 @@
+/// Java-native AOSE backup layout export: db_0 root metadata, db_N metadata map and
+/// per-table/index NativeChunkFile row/index chunk files.
+namespace lealone.db;
+
+fn nb_join(v: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0u64 { std.text.push(mut out, sep.clone()) }
+        std.text.push(mut out, v[i].clone())
+    }
+    out
+}
+
+fn nb_type_word(c: Column) -> str {
+    let labels = lealone.db.enum_labels_from_spec(c.type_spec.clone())
+    if labels.len() > 0u64 {
+        let out = "ENUM("
+        for i in 0..labels.len() {
+            if i > 0u64 { std.text.push(mut out, ",".clone()) }
+            std.text.push_byte(mut out, '\'')
+            let label = labels[i].clone()
+            for j in 0..label.len() {
+                let b = label.byte(j)
+                if b == '\'' { std.text.push_byte(mut out, '\'') }
+                std.text.push_byte(mut out, b)
+            }
+            std.text.push_byte(mut out, '\'')
+        }
+        std.text.push(mut out, ")".clone())
+        return out
+    }
+    if c.type_spec.len() > 0u64 { return c.type_spec.clone() }
+    match c.kind {
+        ColumnKind.Int => "INT".clone(),
+        ColumnKind.Real => "DOUBLE".clone(),
+        ColumnKind.Text => "VARCHAR".clone(),
+        ColumnKind.Bool => "BOOLEAN".clone(),
+        ColumnKind.Bytes => "BLOB".clone(),
+    }
+}
+
+fn nb_column_sql(c: Column) -> str {
+    let out = "${c.name} ${nb_type_word(c.clone())}"
+    if !c.nullable { std.text.push(mut out, " NOT NULL") }
+    out
+}
+
+fn nb_create_table_sql(table_name: str, rt: lealone.db.RowType) -> str {
+    let cols = ""
+    for i in 0..rt.columns.len() {
+        if i > 0u64 { std.text.push(mut cols, ", ") }
+        std.text.push(mut cols, nb_column_sql(rt.columns[i].clone()))
+    }
+    "CREATE CACHED TABLE PUBLIC.${table_name}(${cols}) PARAMETERS(RUN_MODE='EMBEDDED')".clone()
+}
+
+fn nb_pk_columns(rt: lealone.db.RowType) -> str {
+    let cols: Vec<str> = Vec.new()
+    for i in 0..rt.columns.len() {
+        if rt.columns[i].primary_key { cols.push(rt.columns[i].name.clone()) }
+    }
+    nb_join(cols, ",".clone())
+}
+
+fn nb_col_index(rt: lealone.db.RowType, name: str) -> u64 {
+    match rt.column_index(name.clone()) {
+        Option.Some(i) => i,
+        Option.None => 0u64,
+    }
+}
+
+fn nb_value_for_col(v: lealone.common.Value, c: Column) -> lealone.aose.NativeValue {
+    match v.clone() {
+        lealone.common.Value.Null => lealone.aose.NativeValue.Null,
+        lealone.common.Value.Bool(b) => lealone.aose.NativeValue.Bool(b),
+        lealone.common.Value.Int(x) => {
+            let big = c.type_spec.len() > 0u64 && (c.type_spec.contains("BIG".clone()) || c.type_spec.contains("LONG".clone()))
+            if !big && x >= -2147483648i64 && x <= 2147483647i64 {
+                lealone.aose.NativeValue.Int(x.to_i32())
+            } else {
+                lealone.aose.NativeValue.Long(x)
+            }
+        },
+        lealone.common.Value.Real(x) => lealone.aose.NativeValue.Double(x),
+        lealone.common.Value.Decimal { digits, scale } => lealone.aose.NativeValue.Decimal { digits: digits.clone(), scale },
+        lealone.common.Value.Text(s) => lealone.aose.NativeValue.Text(s),
+        lealone.common.Value.Bytes(b) => lealone.aose.NativeValue.Bytes(b),
+        lealone.common.Value.Enum { ordinal, .. } => lealone.aose.NativeValue.Enum(ordinal),
+        lealone.common.Value.Array(items) => {
+            let vals: Vec<lealone.aose.NativeValue> = Vec.new()
+            for j in 0..items.len() {
+                vals.push(nb_value_for_col(items[j].clone(), c.clone()))
+            }
+            lealone.aose.NativeValue.Array(vals)
+        },
+    }
+}
+
+fn nb_key_i64(v: lealone.common.Value, fallback: i64) -> i64 {
+    match v.as_i64() {
+        Option.Some(x) => x,
+        Option.None => fallback,
+    }
+}
+
+fn nb_sort_leaf(mut leaf: lealone.aose.NativeRowLeafPage) {
+    let n = leaf.keys.len()
+    for i in 1..n {
+        let k = leaf.keys[i]
+        let r = leaf.rows[i].clone()
+        let j = i
+        while j > 0u64 && leaf.keys[j - 1u64] > k {
+            leaf.keys[j] = leaf.keys[j - 1u64]
+            leaf.rows[j] = leaf.rows[j - 1u64].clone()
+            j -= 1u64
+        }
+        leaf.keys[j] = k
+        leaf.rows[j] = r
+    }
+}
+
+fn nb_table_leaf(db: Database, s: Session, tid: u64, rt: lealone.db.RowType) -> lealone.aose.NativeRowLeafPage {
+    let rows = try { db.scan(s.tx, tid)? } catch { _ => Vec.new() }
+    let leaf = lealone.aose.NativeRowLeafPage.new()
+    for ri in 0..rows.len() {
+        let row = rows[ri].clone()
+        let pkval = try { lealone.db.primary_key_value(rt.clone(), row.clone())? } catch {
+            _ => lealone.common.Value.Int((ri + 1u64).to_i64()),
+        }
+        let key = nb_key_i64(pkval, (ri + 1u64).to_i64())
+        let vals: Vec<lealone.aose.NativeValue> = Vec.new()
+        let ncols = rt.columns.len()
+        for ci in 0..ncols {
+            let v = if ci < row.values.len() { row.values[ci].clone() } else { lealone.common.Value.Null }
+            vals.push(nb_value_for_col(v, rt.columns[ci].clone()))
+        }
+        leaf.keys.push(key)
+        leaf.rows.push(vals)
+    }
+    nb_sort_leaf(mut leaf)
+    leaf
+}
+
+fn nb_index_leaf(rt: lealone.db.RowType, leaf: lealone.aose.NativeRowLeafPage, idx: Index) -> lealone.aose.NativeIndexLeafPage {
+    let il = lealone.aose.NativeIndexLeafPage.new()
+    let col_idxs: Vec<u64> = Vec.new()
+    for ci in 0..idx.columns.len() { col_idxs.push(idx.columns[ci]) }
+    for ri in 0..leaf.keys.len() {
+        let e = lealone.aose.NativeIndexEntry.new()
+        e.row_key = leaf.keys[ri]
+        let row = leaf.rows[ri].clone()
+        for ci in 0..col_idxs.len() {
+            let pos = col_idxs[ci]
+            if pos < row.len() { e.columns.push(row[pos].clone()) }
+            else { e.columns.push(lealone.aose.NativeValue.Null) }
+        }
+        il.entries.push(e)
+    }
+    il
+}
+
+pub struct NativeBackupPlan {
+    pub fixed_entries: Vec<(str, Vec<u8>)>,
+    pub data_chunks: Vec<lealone.aose.NativeBackupDataChunk>,
+}
+
+pub fn Database.export_native_backup_plan(db: Database, s: Session) -> NativeBackupPlan needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let tables: Vec<lealone.aose.NativeBackupTableSpec> = Vec.new()
+    let extras: Vec<lealone.aose.NativeSqlExtraRecord> = Vec.new()
+    let tids = db.table_ids()
+    for ti in 0..tids.len() {
+        let tid = tids[ti]
+        let tname = match db.table_name(tid)? { Option.Some(n) => n, Option.None => continue }
+        let rt = match db.table_row_type(tid)? { Option.Some(x) => x, Option.None => continue }
+        let leaf = nb_table_leaf(db, s, tid, rt.clone())
+        let base = 8u64 + tid * 16u64
+        let table_meta_id = base.to_u32()
+        let pk_cols = nb_pk_columns(rt.clone())
+        let has_pk = pk_cols.len() > 0u64
+        let pk_id = if has_pk { (base + 1u64).to_u32() } else { 0u32 }
+        let cid = if has_pk { (base + 2u64).to_u32() } else { 0u32 }
+        let create_sql = nb_create_table_sql(tname.clone(), rt.clone())
+        let pk_sql = if has_pk { "CREATE PRIMARY KEY PUBLIC.PRIMARY_KEY_${pk_id} ON PUBLIC.${tname}(${pk_cols})".clone() } else { "".clone() }
+        let constraint_sql = if has_pk { "ALTER TABLE PUBLIC.${tname} ADD CONSTRAINT PUBLIC.CONSTRAINT_${cid} PRIMARY KEY(${pk_cols}) INDEX PUBLIC.PRIMARY_KEY_${pk_id}".clone() } else { "".clone() }
+        let spec = lealone.aose.NativeBackupTableSpec.new(
+            tname.clone(), table_meta_id, pk_id, cid, create_sql, pk_sql, constraint_sql, leaf.clone(),
+        )
+        let idxs = db.table_indexes(tid)?
+        for ii in 0..idxs.len() {
+            let idx = idxs[ii].clone()
+            let col_names: Vec<str> = Vec.new()
+            for ci in 0..idx.columns.len() {
+                let pos = idx.columns[ci]
+                if pos < rt.columns.len() { col_names.push(rt.columns[pos].name.clone()) }
+            }
+            let cstr = nb_join(col_names, ",".clone())
+            let idx_meta_id = (base + 3u64 + ii).to_u32()
+            let idx_sql = "CREATE INDEX PUBLIC.${idx.name} ON PUBLIC.${tname}(${cstr})".clone()
+            if ii == 0u64 {
+                spec.index_id = idx_meta_id
+                spec.index_name = idx.name.clone()
+                spec.index_sql = idx_sql.clone()
+                spec.index_leaf = nb_index_leaf(rt.clone(), leaf.clone(), idx.clone())
+            } else {
+                extras.push(lealone.aose.NativeSqlExtraRecord.new(idx_meta_id.to_i32(), 9i32, idx_sql))
+            }
+        }
+        tables.push(spec)
+    }
+    let fixed = lealone.aose.assemble_backup_fixed_entries(db.name.clone(), 1u32, tables.clone(), extras)
+    let chunks = lealone.aose.assemble_backup_data_chunks(1u32, tables)
+    NativeBackupPlan { fixed_entries: fixed, data_chunks: chunks }
+}
+
+pub fn Database.export_native_backup_entries(db: Database, s: Session) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let plan = Database.export_native_backup_plan(db, s)?
+    let entries = plan.fixed_entries.clone()
+    for ci in 0..plan.data_chunks.len() {
+        let c = plan.data_chunks[ci].clone()
+        let cid = if c.kind == 1u32 {
+            lealone.aose.backup_chunk_id_for_index(c.index_leaf.clone())
+        } else {
+            lealone.aose.backup_chunk_id_for_rows(c.rows.clone())
+        }
+        let data = lealone.aose.encode_backup_data_chunk(c.clone(), cid)
+        entries.push(("${c.map_path}/c_2_${cid}.db".clone(), data))
+    }
+    entries
+}
+
+// ---------------------------------------------------------------------------
+// Native AOSE directory loader (Java-native restored layout without portable SQL)
+// ---------------------------------------------------------------------------
+
+fn nb_path_part(path: str, want: u64) -> str {
+    let idx = 0u64
+    let start = 0u64
+    for i in 0..=path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if idx == want { return ps_slice(path.clone(), start, i) }
+            idx += 1u64
+            start = i + 1u64
+        }
+    }
+    "".clone()
+}
+
+fn nb_last_underscore_part(s: str) -> str {
+    let pos = 0u64
+    let has = false
+    for i in 0..s.len() {
+        if s.byte(i) == '_' { pos = i + 1u64; has = true }
+    }
+    if has { ps_slice(s.clone(), pos, s.len()) } else { s.clone() }
+}
+
+fn nb_parse_u64(s: str) -> u64 {
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(s.clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow {} => Option.None,
+    }
+    match parsed {
+        Option.Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() },
+        Option.None => 0u64,
+    }
+}
+
+fn nb_collect_native_files(
+    root: str,
+    rel: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let dir = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let exists = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return () }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return () }
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        let child = if rel.len() == 0u64 { nm.clone() } else { "${rel}/${nm}" }
+        match entries[i].kind {
+            std.sys.FileKind.Dir => nb_collect_native_files(root, child, mut out)?,
+            std.sys.FileKind.File => out.push(child),
+            _ => {},
+        }
+    }
+}
+
+fn nb_native_i64(v: lealone.aose.NativeValue) -> i64 {
+    match v {
+        lealone.aose.NativeValue.Int(x) => x.to_i64(),
+        lealone.aose.NativeValue.Long(x) => x,
+        _ => 0i64,
+    }
+}
+
+fn nb_native_text(v: lealone.aose.NativeValue) -> str {
+    match v {
+        lealone.aose.NativeValue.Text(s) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn nb_parse_create_table_name(sql: str) -> str {
+    let p = ps_find_ci(sql.clone(), "PUBLIC.".clone(), 0u64)
+    if p < 0i64 { return "".clone() }
+    let start = p.to_u64() + 7u64
+    let end = start
+    while end < sql.len() && sql.byte(end) != '(' && sql.byte(end) != ' ' && sql.byte(end) != '\t' {
+        end += 1u64
+    }
+    ps_trim(ps_slice(sql, start, end))
+}
+
+fn nb_parse_pk_meta(sql: str, mut pks: Vec<(str, str)>) {
+    let pos = ps_find_ci(sql.clone(), " ON PUBLIC.".clone(), 0u64)
+    if pos < 0i64 { return () }
+    let after = ps_slice(sql.clone(), pos.to_u64() + 11u64, sql.len())
+    let lp = ps_find_ci(after.clone(), "(".clone(), 0u64)
+    if lp < 0i64 { return () }
+    let rp = ps_find_close_paren(after.clone(), lp.to_u64())
+    let tname = ps_trim(ps_slice(after.clone(), 0u64, lp.to_u64()))
+    let cols = ps_slice(after, lp.to_u64() + 1u64, rp)
+    if tname.len() > 0u64 && cols.len() > 0u64 { pks.push((tname, cols)) }
+}
+
+fn nb_inject_table_pk(create_sql: str, pk_cols: str) -> str {
+    if pk_cols.len() == 0u64 { return create_sql.clone() }
+    let lp = ps_find_ci(create_sql.clone(), "(".clone(), 0u64)
+    if lp < 0i64 { return create_sql.clone() }
+    let close = ps_find_close_paren(create_sql.clone(), lp.to_u64())
+    let prefix = ps_slice(create_sql.clone(), 0u64, close)
+    let suffix = ps_slice(create_sql, close, create_sql.len())
+    "${prefix}, PRIMARY KEY(${pk_cols})${suffix}"
+}
+
+fn nb_native_to_value_col(v: lealone.aose.NativeValue, labels: Vec<str>) -> lealone.common.Value {
+    match v {
+        lealone.aose.NativeValue.Null => lealone.common.Value.Null,
+        lealone.aose.NativeValue.Bool(b) => lealone.common.Value.Bool(b),
+        lealone.aose.NativeValue.Int(x) => lealone.common.Value.Int(x.to_i64()),
+        lealone.aose.NativeValue.Long(x) => lealone.common.Value.Int(x),
+        lealone.aose.NativeValue.Float(x) => lealone.common.Value.Real(x.to_f64()),
+        lealone.aose.NativeValue.Double(x) => lealone.common.Value.Real(x),
+        lealone.aose.NativeValue.Decimal { digits, scale } => lealone.common.Value.Decimal { digits: digits.clone(), scale },
+        lealone.aose.NativeValue.Text(s) => lealone.common.Value.Text(s.clone()),
+        lealone.aose.NativeValue.Bytes(b) => lealone.common.Value.Bytes(b.clone()),
+        lealone.aose.NativeValue.Enum(ordinal) => {
+            let label = if ordinal >= 1i64 && ordinal.to_u64() <= labels.len() {
+                labels[(ordinal - 1i64).to_u64()].clone()
+            } else {
+                "".clone()
+            }
+            lealone.common.Value.Enum { ordinal, label }
+        },
+        lealone.aose.NativeValue.Array(items) => {
+            let vals: Vec<lealone.common.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                vals.push(nb_native_to_value_col(items[i].clone(), labels.clone()))
+            }
+            lealone.common.Value.Array(vals)
+        },
+    }
+}
+
+pub fn Database.load_native_dir(mut db: Database, base_dir: str) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let files: Vec<str> = Vec.new()
+    nb_collect_native_files(base_dir.clone(), "".clone(), mut files)?
+    let meta_path = ""
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let p0 = nb_path_part(rel.clone(), 0u64)
+        let p1 = nb_path_part(rel.clone(), 1u64)
+        let p2 = nb_path_part(rel.clone(), 2u64)
+        if p0 == "db_0" { continue }
+        if p0.starts_with("db_") && p1.starts_with("t_") && p1.ends_with("_0") && p2.starts_with("c_") && p2.ends_with(".db") {
+            meta_path = rel.clone()
+            break
+        }
+    }
+    if meta_path.len() == 0u64 { fail lealone.common.corrupt("native metadata chunk missing") }
+    let raw = try { std.sys.Fs.read("${base_dir}/${meta_path}")? } catch { std.sys.IoError { .. } => fail lealone.common.io("read native metadata failed") }
+    let meta_leaf = match lealone.aose.decode_row_map_chunk(raw) {
+        Option.Some(l) => l,
+        Option.None => fail lealone.common.corrupt("bad native metadata chunk"),
+    }
+
+    let creates: Vec<(u64, str, str)> = Vec.new()
+    let pks: Vec<(str, str)> = Vec.new()
+    let index_sqls: Vec<str> = Vec.new()
+    for ri in 0..meta_leaf.rows.len() {
+        let row = meta_leaf.rows[ri].clone()
+        if row.len() < 3u64 { continue }
+        let id = nb_native_i64(row[0u64].clone()).to_u64()
+        let typ = nb_native_i64(row[1u64].clone())
+        let sql = nb_native_text(row[2u64].clone())
+        if typ == 8i64 && sql.starts_with("CREATE ") && sql.contains(" TABLE ") && sql.contains("PUBLIC.") {
+            let tname = nb_parse_create_table_name(sql.clone())
+            if tname.len() > 0u64 { creates.push((id, tname, sql)) }
+        } else if typ == 9i64 && sql.starts_with("CREATE PRIMARY KEY ") {
+            nb_parse_pk_meta(sql, mut pks)
+        } else if typ == 9i64 && sql.starts_with("CREATE INDEX ") {
+            index_sqls.push(sql)
+        }
+    }
+
+    let saved_persist = db.config.persist
+    db.config.persist = false
+    for ci in 0..creates.len() {
+        let c = creates[ci].clone()
+        let pk_cols = ""
+        for pi in 0..pks.len() {
+            if pks[pi].0 == c.1 { pk_cols = pks[pi].1.clone() }
+        }
+        let ddl = nb_inject_table_pk(c.2.clone(), pk_cols)
+        ps_create_table_from_ddl(mut db, ddl)?
+    }
+
+    let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+    for fi in 0..files.len() {
+        let rel = files[fi].clone()
+        let p0 = nb_path_part(rel.clone(), 0u64)
+        let p1 = nb_path_part(rel.clone(), 1u64)
+        let p2 = nb_path_part(rel.clone(), 2u64)
+        if p0 == "db_0" || !p0.starts_with("db_") { continue }
+        if !p1.starts_with("t_") || p1.ends_with("_0") { continue }
+        if !p2.starts_with("c_") || !p2.ends_with(".db") { continue }
+        let meta_id = nb_parse_u64(nb_last_underscore_part(p1.clone()))
+        let tname = {
+            let found = ""
+            for ci in 0..creates.len() {
+                if creates[ci].0 == meta_id { found = creates[ci].1.clone() }
+            }
+            found
+        }
+        if tname.len() == 0u64 { continue }
+        let tid = match db.table_names.lookup(tname.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let rt = match db.table_row_type(tid)? {
+            Option.Some(v) => v,
+            Option.None => continue,
+        }
+        let raw = try { std.sys.Fs.read("${base_dir}/${rel}")? } catch { std.sys.IoError { .. } => fail lealone.common.io("read native data chunk failed") }
+        let leaf = match lealone.aose.decode_row_map_chunk(raw) {
+            Option.Some(l) => l,
+            Option.None => fail lealone.common.corrupt("bad native data chunk"),
+        }
+        let col_labels: Vec<Vec<str>> = Vec.with_capacity(rt.columns.len())
+        for ci in 0..rt.columns.len() {
+            col_labels.push(lealone.db.enum_labels_from_spec(rt.columns[ci].type_spec.clone()))
+        }
+        for ri in 0..leaf.keys.len() {
+            let nrow = leaf.rows[ri].clone()
+            let vals: Vec<lealone.common.Value> = Vec.with_capacity(nrow.len())
+            for ci in 0..nrow.len() {
+                let labels = if ci < col_labels.len() { col_labels[ci].clone() } else { Vec.new() }
+                vals.push(nb_native_to_value_col(nrow[ci].clone(), labels))
+            }
+            let row = Row.new(vals)
+            if rt.hidden_pk {
+                Database.insert_explicit(mut db, mut tx, tid, row, Option.Some(lealone.common.Value.Int(leaf.keys[ri])))?
+            } else {
+                Database.insert(mut db, mut tx, tid, row)?
+            }
+        }
+    }
+    db.engine.commit(mut tx)?
+    for ii in 0..index_sqls.len() {
+        ps_create_index_from_ddl(mut db, index_sqls[ii].clone())?
+    }
+    db.config.persist = saved_persist
+}

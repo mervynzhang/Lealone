@@ -1,0 +1,437 @@
+namespace lealone.sql.tests;
+
+priv fn ss_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn ss_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    ss_slice(s, a, b)
+}
+
+priv fn ss_push_byte(mut out: str, b: u8) {
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(b)
+    std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+}
+
+priv fn ss_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { ss_push_byte(mut out, b + 32u8) } else { ss_push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn ss_upper(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { ss_push_byte(mut out, b - 32u8) } else { ss_push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn ss_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '\n' {
+            out.push(ss_slice(s.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn ss_format_string(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' { continue }
+        if b == '\n' { ss_push_byte(mut out, ' ') } else { ss_push_byte(mut out, b) }
+    }
+    let cur = out.clone()
+    let changed = true
+    while changed {
+        changed = false
+        let next = ""
+        let i = 0u64
+        while i < cur.len() {
+            if cur.byte(i) == ' ' && i + 1u64 < cur.len() && cur.byte(i + 1u64) == ' ' {
+                changed = true
+                i += 1u64
+            } else {
+                ss_push_byte(mut next, cur.byte(i))
+                i += 1u64
+            }
+        }
+        cur = next
+    }
+    cur
+}
+
+priv fn ss_parse_i64(s: str) -> Option<i64> {
+    try { Option.Some(std.num.parse_i64(ss_trim(s))?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+}
+
+priv fn ss_decimal_scale(type_name: str) -> Option<i64> {
+    let low = ss_lower(type_name.clone())
+    if !low.starts_with("decimal") && !low.starts_with("numeric") { return Option.None }
+    let open = 0u64
+    let has_open = false
+    for i in 0..low.len() {
+        if !has_open && low.byte(i) == '(' { open = i; has_open = true }
+    }
+    if !has_open { return Option.None }
+    let comma = 0u64
+    let has_comma = false
+    for i in (open + 1u64)..low.len() {
+        if !has_comma && low.byte(i) == ',' { comma = i; has_comma = true }
+    }
+    if !has_comma { return Option.Some(0i64) }
+    let start = comma + 1u64
+    let end = start
+    while end < low.len() && low.byte(end) >= '0' && low.byte(end) <= '9' { end += 1u64 }
+    ss_parse_i64(ss_slice(low, start, end))
+}
+
+priv fn ss_value_text(v: lealone.common.Value, type_name: str) -> str {
+    match v.clone() {
+        lealone.common.Value.Null => "null".clone(),
+        lealone.common.Value.Bool(b) => if b { "TRUE".clone() } else { "FALSE".clone() },
+        lealone.common.Value.Real(f) => match ss_decimal_scale(type_name) {
+            Option.Some(sc) => lealone.sql.format_decimal(f, sc),
+            Option.None => ss_format_string(lealone.common.Value.to_text(v)),
+        },
+        lealone.common.Value.Decimal { .. } => ss_format_string(lealone.common.decimal_to_text(v)),
+        _ => ss_format_string(lealone.common.Value.to_text(v)),
+    }
+}
+
+priv struct ScriptRunner {
+    lines: Vec<str>,
+    pos: u64,
+    file: str,
+    errors: Vec<str>,
+    pushed: Option<str>,
+    stmt_count: u64,
+}
+
+priv fn ss_read_line(mut r: ScriptRunner) -> Option<str> {
+    match r.pushed.clone() {
+        .Some(s) => {
+            r.pushed = Option.None
+            return Option.Some(ss_trim(s))
+        },
+        .None => {},
+    }
+    while r.pos < r.lines.len() {
+        let raw = r.lines[r.pos].clone()
+        r.pos += 1u64
+        let line = ss_trim(raw)
+        if line.len() == 0u64 || line.starts_with("--") { continue }
+        return Option.Some(line)
+    }
+    Option.None
+}
+
+priv fn ss_add_error(mut r: ScriptRunner, expected: str, got: str) {
+    r.errors.push("${r.file}: pos=${r.pos}\n  exp: ${expected}\n  got: ${got}")
+}
+
+priv fn ss_write_result(mut r: ScriptRunner, actual: str) {
+    let expected = ss_read_line(mut r)
+    let got = ss_trim("> ${actual}")
+    match expected {
+        .None => ss_add_error(mut r, "<missing expected>", got),
+        .Some(e) => {
+            if e != got { ss_add_error(mut r, e.clone(), got) }
+            if !e.starts_with(">") { r.pushed = Option.Some(e) }
+        },
+    }
+}
+
+priv fn ss_format_row(cells: Vec<str>, max: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0u64 { ss_push_byte(mut out, ' ') }
+        std.text.push(mut out, cells[i].clone())
+        if i + 1u64 < cells.len() {
+            let clen = cells[i].len()
+            let w = if i < max.len() { max[i] } else { clen }
+            let pad = if w > clen { w - clen } else { 0u64 }
+            for _ in 0..pad { ss_push_byte(mut out, ' ') }
+        }
+    }
+    out
+}
+
+priv fn ss_format_dashes(max: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..max.len() {
+        if i > 0u64 { ss_push_byte(mut out, ' ') }
+        for _ in 0..max[i] { ss_push_byte(mut out, '-') }
+    }
+    out
+}
+
+priv fn ss_sort_rows(mut v: Vec<str>) {
+    let n = v.len()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        let lim = n - i
+        while j + 1u64 < lim {
+            if v[j] > v[j + 1u64] {
+                let tmp = v[j].clone()
+                v[j] = v[j + 1u64].clone()
+                v[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ss_check_rows(mut r: ScriptRunner, headers: Vec<str>, rows: Vec<Vec<str>>, max: Vec<u64>) {
+    let header_line = ss_format_row(headers.clone(), max.clone())
+    ss_write_result(mut r, header_line)
+    let dash_line = ss_format_dashes(max.clone())
+    ss_write_result(mut r, dash_line)
+    let expected_rows: Vec<str> = Vec.new()
+    let marker: Option<str> = Option.None
+    let running = true
+    while running {
+        match ss_read_line(mut r) {
+            .None => { running = false }
+            .Some(line) => {
+                if line.starts_with("> rows (ordered): ") || line.starts_with("> rows: ") {
+                    marker = Option.Some(line)
+                    running = false
+                } else if line.starts_with("> ") {
+                    if line.len() > 2u64 {
+                        expected_rows.push(ss_trim(ss_slice(line, 2u64, line.len())))
+                    } else {
+                        expected_rows.push("".clone())
+                    }
+                } else if line == ">" {
+                    expected_rows.push("".clone())
+                } else {
+                    r.pushed = Option.Some(line)
+                    running = false
+                }
+            },
+        }
+    }
+    let actual_rows: Vec<str> = Vec.new()
+    for i in 0..rows.len() {
+        actual_rows.push(ss_trim(ss_format_row(rows[i].clone(), max.clone())))
+    }
+    match marker.clone() {
+        .None => {
+            ss_add_error(mut r, "<rows: N>", "<nothing>")
+            return
+        },
+        .Some(mk) => {
+            let count_opt = ss_parse_i64(ss_slice(mk.clone(), mk.len() - ss_last_colon_len(mk.clone()), mk.len()))
+            let expected_count = match count_opt { Option.Some(n) => n, Option.None => -1i64 }
+            if expected_count != actual_rows.len().to_i64() {
+                ss_add_error(mut r, mk.clone(), "> rows: ${actual_rows.len()}")
+            }
+            let ordered = mk.starts_with("> rows (ordered): ")
+            if !ordered {
+                ss_sort_rows(mut expected_rows)
+                ss_sort_rows(mut actual_rows)
+            }
+            let lim = if expected_rows.len() < actual_rows.len() { expected_rows.len() } else { actual_rows.len() }
+            for i in 0..lim {
+                if expected_rows[i] != actual_rows[i] {
+                    ss_add_error(mut r, "> ${expected_rows[i]}", "> ${actual_rows[i]}")
+                }
+            }
+        },
+    }
+}
+
+priv fn ss_last_colon_len(marker: str) -> u64 {
+    let pos = 0u64
+    for i in 0..marker.len() {
+        if marker.byte(i) == ':' { pos = i + 1u64 }
+    }
+    if pos == 0u64 { marker.len() } else { marker.len() - pos }
+}
+
+priv fn ss_write_resultset(mut r: ScriptRunner, res: lealone.sql.QueryResult) {
+    let ncols = res.columns.len()
+    let headers: Vec<str> = Vec.new()
+    for j in 0..ncols { headers.push(ss_upper(res.columns[j].clone())) }
+    let rows: Vec<Vec<str>> = Vec.new()
+    for i in 0..res.rows.len() {
+        let cells: Vec<str> = Vec.new()
+        for j in 0..ncols {
+            let v = if j < res.rows[i].values.len() { res.rows[i].values[j].clone() } else { lealone.common.Value.Null }
+            let tn = match res.column_type_name(j) { Option.Some(t) => t, Option.None => "VARCHAR".clone() }
+            cells.push(ss_value_text(v, tn))
+        }
+        rows.push(cells)
+    }
+    let max: Vec<u64> = Vec.with_capacity(ncols)
+    for j in 0..ncols {
+        let w = headers[j].len()
+        for i in 0..rows.len() {
+            if rows[i][j].len() > w { w = rows[i][j].len() }
+        }
+        max.push(w)
+    }
+    let first = ss_read_line(mut r)
+    match first {
+        .None => ss_add_error(mut r, "<expected output>", "<EOF>"),
+        .Some(line) => {
+            if line.starts_with(">> ") {
+                let actual = if rows.len() == 0u64 {
+                    "<no result>".clone()
+                } else if rows.len() > 1u64 {
+                    "<${rows.len()} rows>"
+                } else if rows[0].len() != 1u64 {
+                    "<row with ${rows[0].len()} values>"
+                } else {
+                    rows[0][0].clone()
+                }
+                let got = ss_trim(">> ${actual}")
+                if line != got { ss_add_error(mut r, line.clone(), got) }
+            } else {
+                r.pushed = Option.Some(line)
+                ss_check_rows(mut r, headers, rows, max)
+            }
+        },
+    }
+}
+
+priv fn ss_is_query(sql: str) -> bool {
+    let t = ss_trim(sql.clone())
+    let out = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '(' || b == ';' { break }
+        if b >= 'A' && b <= 'Z' { ss_push_byte(mut out, b + 32u8) } else { ss_push_byte(mut out, b) }
+    }
+    out == "select" || out == "show" || out == "describe" || out == "desc" || out == "call" || out == "explain" || out == "values" || out == "table"
+}
+
+priv fn ss_process(
+    mut r: ScriptRunner,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> () needs { std.sys.Clock,  std.sys.Fs } {
+    r.stmt_count += 1u64
+    let is_query = ss_is_query(sql.clone())
+    try {
+        let res = lealone.sql.execute(mut db, mut s, sql.clone())?
+        if is_query {
+            ss_write_resultset(mut r, res)
+        } else {
+            ss_write_result(mut r, "update count: ${res.changes}")
+        }
+        ()
+    } catch {
+        err => {
+            let code = lealone.common.DbError.error_code(err)
+            ss_write_result(mut r, "exception ${code}")
+        },
+    }
+}
+
+priv fn ss_run_script(mut r: ScriptRunner, mut db: lealone.db.Database, mut s: lealone.db.Session) -> () needs { std.sys.Clock,  std.sys.Fs } {
+    let buf = ""
+    let running = true
+    while running {
+        match ss_read_line(mut r) {
+            .None => {
+                running = false
+            },
+            .Some(line) => {
+                if line.starts_with(">") {
+                    ss_add_error(mut r, "<SQL statement>", line)
+                } else if line.ends_with(";") {
+                    if line.len() > 1u64 {
+                        std.text.push(mut buf, ss_slice(line, 0u64, line.len() - 1u64))
+                    }
+                    let sql = ss_trim(buf.clone())
+                    buf = ""
+                    ss_process(mut r, mut db, mut s, sql)
+                } else {
+                    std.text.push(mut buf, line.clone())
+                    ss_push_byte(mut buf, '\n')
+                }
+            },
+        }
+    }
+    if ss_trim(buf).len() > 0u64 {
+        ss_add_error(mut r, "<unterminated statement>", ss_trim(buf))
+    }
+}
+
+priv fn ss_join_errors(errors: Vec<str>) -> str {
+    let out = ""
+    for i in 0..errors.len() {
+        std.text.push(mut out, errors[i].clone())
+        ss_push_byte(mut out, '\n')
+    }
+    out
+}
+
+priv fn ss_run_file(path: str, slug: str) -> str needs { std.sys.Clock,  std.sys.Fs } fails { std.sys.IoError } {
+    let content = std.bytes.to_str(std.sys.Fs.read(path.clone())?.view_of()) ?? ""
+    let db = lealone.db.Database.open("sqlscript_${slug}", lealone.common.default_config())
+    let s = db.create_session()
+    let r = ScriptRunner {
+        lines: ss_split_lines(content),
+        pos: 0u64,
+        file: path.clone(),
+        errors: Vec.new(),
+        pushed: Option.None,
+        stmt_count: 0u64,
+    }
+    ss_run_script(mut r, mut db, mut s)
+    let msg = ss_join_errors(r.errors)
+    db.close_session(mut s)
+    db.close()
+    msg
+}
+
+test "SqlScriptTest runs all seven SQL script resources with expected headers rows and errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let files = [
+            "datatypes/numeric_cast.sql",
+            "ddl/basic.sql",
+            "functions/aggregate.sql",
+            "functions/string.sql",
+            "other/case.sql",
+            "predicates/in.sql",
+            "queries/select_basic.sql",
+        ]
+        for i in 0..files.len() {
+            let rel = files[i].clone()
+            let path = "sql/script_fixtures/${rel}"
+            let slug = ""
+            for j in 0..rel.len() {
+                let b = rel.byte(j)
+                if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+                    ss_push_byte(mut slug, b)
+                } else {
+                    ss_push_byte(mut slug, '_')
+                }
+            }
+            let err = ss_run_file(path, slug)?
+            assert err == ""
+        }
+    }
+}

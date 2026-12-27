@@ -1,0 +1,1228 @@
+/// Java AOSE BTree page codec for uncompressed primary-table leaf and node pages.
+/// Matches RowPage (leaf) and NodePage serialization formatVersion 2.
+namespace lealone.aose;
+
+pub enum NativeValue {
+    Null,
+    Bool(bool),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Decimal { digits: str, scale: i64 },
+    Text(str),
+    Bytes(Vec<u8>),
+    Enum(i64),
+    Array(Vec<NativeValue>),
+}
+
+pub struct NativeEnumMeta {
+    pub path: Vec<u64>,
+    pub ordinal: i64,
+    pub label: str,
+}
+
+pub fn NativeEnumMeta.new(path: Vec<u64>, ordinal: i64, label: str) -> NativeEnumMeta {
+    NativeEnumMeta { path: path.clone(), ordinal, label: label.clone() }
+}
+
+fn nbt_path_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn nbt_path_eq_pub(a: Vec<u64>, b: Vec<u64>) -> bool {
+    nbt_path_eq(a, b)
+}
+
+pub struct NativeRowLeafPage {
+    pub keys: Vec<i64>,
+    pub rows: Vec<Vec<NativeValue>>,
+    pub replication_host_ids: i32,
+    pub meta_version: i32,
+    pub compress_type: u8,
+}
+
+pub fn NativeRowLeafPage.new() -> NativeRowLeafPage {
+    NativeRowLeafPage {
+        keys: Vec.new(),
+        rows: Vec.new(),
+        replication_host_ids: 0i32,
+        meta_version: 0i32,
+        compress_type: 0u8,
+    }
+}
+
+
+pub fn native_value_encoded_len(v: NativeValue) -> u64 {
+    let b: Vec<u8> = Vec.new()
+    nbt_write_value(mut b, v)
+    b.len()
+}
+
+pub fn native_varint_i32_len(v: i32) -> u64 {
+    let b: Vec<u8> = Vec.new()
+    nbt_put_var_i32(mut b, v)
+    b.len()
+}
+
+pub fn native_varint_i64_len(v: i64) -> u64 {
+    let b: Vec<u8> = Vec.new()
+    nbt_put_var_i64(mut b, v)
+    b.len()
+}
+
+pub struct NativeNodePage {
+    pub keys: Vec<i64>,
+    pub children: Vec<u64>,
+    pub child_replication_host_ids: Vec<i32>,
+    pub compress_type: u8,
+}
+
+pub fn NativeNodePage.new() -> NativeNodePage {
+    NativeNodePage {
+        keys: Vec.new(),
+        children: Vec.new(),
+        child_replication_host_ids: Vec.new(),
+        compress_type: 0u8,
+    }
+}
+
+pub struct NativeByteReader {
+    priv data: Vec<u8>,
+    priv pos: u64,
+}
+
+pub fn NativeByteReader.new_at(move data: Vec<u8>, pos: u64) -> NativeByteReader {
+    NativeByteReader { data, pos }
+}
+
+pub fn NativeByteReader.position(r: NativeByteReader) -> u64 {
+    r.pos
+}
+
+pub fn NativeByteReader.remaining(r: NativeByteReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+fn nbt_need(r: NativeByteReader, n: u64) -> bool fails { lealone.common.DbError } {
+    if r.remaining() < n { fail lealone.common.corrupt("truncated native page") }
+    true
+}
+
+pub fn NativeByteReader.read_byte(mut r: NativeByteReader) -> u8 fails { lealone.common.DbError } {
+    let _ = nbt_need(r, 1u64)?
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn NativeByteReader.read_raw(mut r: NativeByteReader, len: u64) -> Vec<u8> fails { lealone.common.DbError } {
+    let _ = nbt_need(r, len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let start = r.pos
+    for i in 0..len { out.push(r.data[start + i]) }
+    r.pos += len
+    out
+}
+
+pub fn NativeByteReader.read_i32_be(mut r: NativeByteReader) -> i32 fails { lealone.common.DbError } {
+    let _ = nbt_need(r, 4u64)?
+    let v = std.bytes.load_i32_be(r.data.view_of(), r.pos)
+    r.pos += 4u64
+    v
+}
+
+pub fn NativeByteReader.read_u32_be(mut r: NativeByteReader) -> u32 fails { lealone.common.DbError } {
+    let _ = nbt_need(r, 4u64)?
+    let v = std.bytes.load_u32_be(r.data.view_of(), r.pos)
+    r.pos += 4u64
+    v
+}
+
+pub fn NativeByteReader.read_u64_be(mut r: NativeByteReader) -> u64 fails { lealone.common.DbError } {
+    let _ = nbt_need(r, 8u64)?
+    let v = std.bytes.load_u64_be(r.data.view_of(), r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn NativeByteReader.read_var_i32(mut r: NativeByteReader) -> i32 fails { lealone.common.DbError } {
+    let x = 0u32
+    let shift = 0u32
+    let done = false
+    while !done {
+        let b = r.read_byte()?
+        x |= ((b & 0x7fu8).to_u32() << shift)
+        if b < 0x80u8 {
+            done = true
+        } else {
+            shift += 7u32
+            if shift >= 35u32 { fail lealone.common.corrupt("invalid varint") }
+        }
+    }
+    x.to_i32()
+}
+
+pub fn NativeByteReader.read_var_i64(mut r: NativeByteReader) -> i64 fails { lealone.common.DbError } {
+    let x = 0u64
+    let shift = 0u32
+    let done = false
+    while !done {
+        let b = r.read_byte()?
+        x |= ((b & 0x7fu8).to_u64() << shift)
+        if b < 0x80u8 {
+            done = true
+        } else {
+            shift += 7u32
+            if shift >= 70u32 { fail lealone.common.corrupt("invalid varlong") }
+        }
+    }
+    x.to_i64()
+}
+
+fn nbt_put_var_i32(mut out: Vec<u8>, v: i32) {
+    let x = v.to_u32()
+    while (x & 0xffff_ff80u32) != 0u32 {
+        out.push((0x80u32 | (x & 0x7fu32)).to_u8())
+        x = x >> 7u32
+    }
+    out.push(x.to_u8())
+}
+
+fn nbt_put_var_i64(mut out: Vec<u8>, v: i64) {
+    let x = v.to_u64()
+    while (x & 0xffff_ffff_ffff_ff80u64) != 0u64 {
+        out.push((0x80u64 | (x & 0x7fu64)).to_u8())
+        x = x >> 7u64
+    }
+    out.push(x.to_u8())
+}
+
+fn nbt_put_be_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+fn nbt_put_be_u64(mut out: Vec<u8>, v: u64) {
+    nbt_put_be_u32(mut out, (v >> 32u64).to_u32())
+    nbt_put_be_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+}
+
+fn nbt_store_be_u32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = ((v >> 24u32) & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 3u64] = (v & 0xffu32).to_u8()
+}
+
+fn nbt_store_be_u16(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = ((v >> 8u16) & 0xffu16).to_u8()
+    out[at + 1u64] = (v & 0xffu16).to_u8()
+}
+
+fn nbt_check_value(x: u32) -> u32 {
+    (x >> 16u32) ^ x
+}
+
+fn nbt_page_check(chunk_id: u32, page_offset: u32, page_length: u32) -> u16 {
+    let x = nbt_check_value(chunk_id) ^ nbt_check_value(page_offset) ^ nbt_check_value(page_length)
+    (x & 0xffffu32).to_u16()
+}
+
+fn nbt_read_text(mut r: NativeByteReader, len: u64) -> str fails { lealone.common.DbError } {
+    let raw = r.read_raw(len)?
+    match (try std.bytes.to_str(raw.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => fail lealone.common.corrupt("invalid utf8 in native page"),
+    }
+}
+
+fn nbt_write_value(mut out: Vec<u8>, v: NativeValue) {
+    match v {
+        NativeValue.Null => out.push(0u8),
+        NativeValue.Bool(b) => out.push(if b { 32u8 } else { 1u8 }),
+        NativeValue.Int(x) => {
+            if x < 0i32 {
+                let mag = -(x.to_i64())
+                if mag > 2_097_151i64 {
+                    out.push(34u8)
+                    nbt_put_be_u32(mut out, x.to_u32())
+                } else {
+                    out.push(33u8)
+                    nbt_put_var_i32(mut out, mag.to_i32())
+                }
+            } else if x <= 15i32 {
+                out.push((64i32 + x).to_u8())
+            } else if x <= 2_097_151i32 {
+                out.push(4u8)
+                nbt_put_var_i32(mut out, x)
+            } else {
+                out.push(34u8)
+                nbt_put_be_u32(mut out, x.to_u32())
+            }
+        },
+        NativeValue.Long(x) => {
+            if x < 0i64 {
+                if x == std.i64.MIN || -x > 9_007_199_254_740_991i64 {
+                    out.push(36u8)
+                    nbt_put_be_u64(mut out, x.to_u64())
+                } else {
+                    out.push(35u8)
+                    nbt_put_var_i64(mut out, -x)
+                }
+            } else if x <= 7i64 {
+                out.push((80i64 + x).to_u8())
+            } else if x <= 9_007_199_254_740_991i64 {
+                out.push(5u8)
+                nbt_put_var_i64(mut out, x)
+            } else {
+                out.push(36u8)
+                nbt_put_be_u64(mut out, x.to_u64())
+            }
+        },
+        NativeValue.Float(x) => {
+            let bits = std.f32.to_bits(x)
+            if bits == 0u32 {
+                out.push(40u8)
+            } else if bits == 0x3f80_0000u32 {
+                out.push(41u8)
+            } else {
+                let rv = std.u32.reverse_bits(bits)
+                let signed = rv.to_i32()
+                if signed >= 0i32 && signed <= 2_097_151i32 {
+                    out.push(8u8)
+                    nbt_put_var_i32(mut out, signed)
+                } else {
+                    out.push(42u8)
+                    nbt_put_be_u32(mut out, bits)
+                }
+            }
+        },
+        NativeValue.Double(x) => {
+            let bits = std.f64.to_bits(x)
+            if bits == 0u64 {
+                out.push(43u8)
+            } else if bits == 0x3ff0_0000_0000_0000u64 {
+                out.push(44u8)
+            } else {
+                let rv = std.u64.reverse_bits(bits)
+                let signed = rv.to_i64()
+                if signed >= 0i64 && signed <= 9_007_199_254_740_991i64 {
+                    out.push(7u8)
+                    nbt_put_var_i64(mut out, signed)
+                } else {
+                    out.push(45u8)
+                    nbt_put_be_u64(mut out, bits)
+                }
+            }
+        },
+        NativeValue.Decimal { digits, scale } => {
+            let dec = lealone.common.Value.Decimal { digits: digits.clone(), scale }
+            let bytes = lealone.common.decimal_to_bigint_bytes(dec)
+            out.push(6u8)
+            nbt_put_var_i32(mut out, scale.to_u32().to_i32())
+            nbt_put_var_i32(mut out, bytes.len().to_i32())
+            for i in 0..bytes.len() { out.push(bytes[i]) }
+        },
+        NativeValue.Text(s) => {
+            let len = s.len()
+            if len <= 15u64 {
+                out.push((88u64 + len).to_u8())
+            } else {
+                out.push(13u8)
+                nbt_put_var_i32(mut out, len.to_i64().to_i32())
+            }
+            for i in 0..len { out.push(s.byte(i)) }
+        },
+        NativeValue.Bytes(b) => {
+            out.push(12u8)
+            nbt_put_var_i32(mut out, b.len().to_i64().to_i32())
+            for i in 0..b.len() { out.push(b[i]) }
+        },
+        NativeValue.Enum(ordinal) => {
+            out.push(25u8)
+            nbt_put_var_i32(mut out, ordinal.to_i32())
+        },
+        NativeValue.Array(items) => {
+            out.push(17u8)
+            nbt_put_var_i32(mut out, items.len().to_i64().to_i32())
+            for i in 0..items.len() {
+                nbt_write_value(mut out, items[i].clone())
+            }
+        },
+    }
+}
+
+pub fn NativeByteReader.read_native_value(mut r: NativeByteReader) -> NativeValue fails { lealone.common.DbError } {
+    let tag = r.read_byte()?
+    if tag == 0u8 { return NativeValue.Null }
+    if tag == 1u8 { return NativeValue.Bool(false) }
+    if tag == 32u8 { return NativeValue.Bool(true) }
+    if tag >= 64u8 && tag <= 79u8 { return NativeValue.Int((tag - 64u8).to_i32()) }
+    if tag == 4u8 { return NativeValue.Int(r.read_var_i32()?) }
+    if tag == 33u8 { return NativeValue.Int(-r.read_var_i32()?) }
+    if tag == 34u8 { return NativeValue.Int(r.read_i32_be()?) }
+    if tag >= 80u8 && tag <= 87u8 { return NativeValue.Long((tag - 80u8).to_i64()) }
+    if tag == 5u8 { return NativeValue.Long(r.read_var_i64()?) }
+    if tag == 35u8 { return NativeValue.Long(-r.read_var_i64()?) }
+    if tag == 36u8 { return NativeValue.Long(r.read_u64_be()?.to_i64()) }
+    if tag >= 88u8 && tag <= 103u8 {
+        let len = (tag - 88u8).to_u64()
+        return NativeValue.Text(nbt_read_text(mut r, len)?)
+    }
+    if tag == 13u8 {
+        let len = r.read_var_i32()?
+        if len == 0i32 { return NativeValue.Null }
+        if len < 0i32 { fail lealone.common.corrupt("negative string length") }
+        return NativeValue.Text(nbt_read_text(mut r, len.to_u64())?)
+    }
+    if tag == 12u8 {
+        let len = r.read_var_i32()?
+        if len < 0i32 { fail lealone.common.corrupt("negative bytes length") }
+        return NativeValue.Bytes(r.read_raw(len.to_u64())?)
+    }
+    if tag == 25u8 {
+        return NativeValue.Enum(r.read_var_i32()?.to_i64())
+    }
+    if tag == 17u8 {
+        let len = r.read_var_i32()?
+        if len < 0i32 { fail lealone.common.corrupt("typed array tag unsupported") }
+        let items: Vec<NativeValue> = Vec.with_capacity(len.to_u64())
+        for _ in 0..len.to_u64() {
+            items.push(r.read_native_value()?)
+        }
+        return NativeValue.Array(items)
+    }
+    if tag == 40u8 { return NativeValue.Float(0.0f32) }
+    if tag == 41u8 { return NativeValue.Float(1.0f32) }
+    if tag == 8u8 {
+        let rv = r.read_var_i32()?
+        return NativeValue.Float(std.f32.from_bits(std.u32.reverse_bits(rv.to_u32())))
+    }
+    if tag == 42u8 {
+        return NativeValue.Float(std.f32.from_bits(r.read_u32_be()?))
+    }
+    if tag == 43u8 { return NativeValue.Double(0.0f64) }
+    if tag == 44u8 { return NativeValue.Double(1.0f64) }
+    if tag == 7u8 {
+        let rv = r.read_var_i64()?
+        return NativeValue.Double(std.f64.from_bits(std.u64.reverse_bits(rv.to_u64())))
+    }
+    if tag == 45u8 {
+        return NativeValue.Double(std.f64.from_bits(r.read_u64_be()?))
+    }
+    if tag == 46u8 { return NativeValue.Decimal { digits: "0".clone(), scale: 0i64 } }
+    if tag == 47u8 { return NativeValue.Decimal { digits: "1".clone(), scale: 0i64 } }
+    if tag == 48u8 {
+        let x = r.read_var_i64()?
+        return NativeValue.Decimal { digits: std.text.show(x), scale: 0i64 }
+    }
+    if tag == 49u8 {
+        let scale = r.read_var_i32()?.to_i64()
+        let x = r.read_var_i64()?
+        return NativeValue.Decimal { digits: std.text.show(x), scale }
+    }
+    if tag == 6u8 {
+        let scale = r.read_var_i32()?.to_i64()
+        let len = r.read_var_i32()?
+        if len < 0i32 { fail lealone.common.corrupt("negative decimal length") }
+        let raw = r.read_raw(len.to_u64())?
+        let v = lealone.common.decimal_from_bigint_bytes(raw, scale)
+        return NativeValue.Decimal { digits: v.decimal_digits(), scale: v.decimal_scale() }
+    }
+    fail lealone.common.corrupt("unsupported native value tag")
+}
+
+pub struct NativeIndexEntry {
+    pub columns: Vec<NativeValue>,
+    pub row_key: i64,
+}
+
+pub fn NativeIndexEntry.new() -> NativeIndexEntry {
+    NativeIndexEntry { columns: Vec.new(), row_key: 0i64 }
+}
+
+pub struct NativeIndexLeafPage {
+    pub entries: Vec<NativeIndexEntry>,
+    pub replication_host_ids: i32,
+    pub meta_version: i32,
+    pub compress_type: u8,
+}
+
+pub fn NativeIndexLeafPage.new() -> NativeIndexLeafPage {
+    NativeIndexLeafPage {
+        entries: Vec.new(),
+        replication_host_ids: 0i32,
+        meta_version: 0i32,
+        compress_type: 0u8,
+    }
+}
+
+pub struct NativeColumnLeafPage {
+    pub keys: Vec<i64>,
+    pub column_positions: Vec<u64>,
+    pub replication_host_ids: i32,
+    pub meta_version: i32,
+    pub compress_type: u8,
+}
+
+pub fn NativeColumnLeafPage.new() -> NativeColumnLeafPage {
+    NativeColumnLeafPage {
+        keys: Vec.new(),
+        column_positions: Vec.new(),
+        replication_host_ids: 0i32,
+        meta_version: 0i32,
+        compress_type: 0u8,
+    }
+}
+
+fn nbt_expand_stream(
+    page: Vec<u8>,
+    comp_flags: u8,
+    body_start: u64,
+    page_len: u32,
+) -> Vec<u8> fails { lealone.common.DbError } {
+    let plen = page_len.to_u64()
+    if body_start > plen || plen > page.len() { fail lealone.common.corrupt("bad page body bounds") }
+    if (comp_flags & 2u8) == 0u8 {
+        let out: Vec<u8> = Vec.with_capacity(plen - body_start)
+        for i in body_start..plen { out.push(page[i]) }
+        return out
+    }
+    let r = NativeByteReader.new_at(page.clone(), body_start)
+    let len_add = r.read_var_i32()?
+    if len_add < 0i32 { fail lealone.common.corrupt("negative compression delta") }
+    let comp_start = r.position()
+    if comp_start > plen { fail lealone.common.corrupt("compressed body overflow") }
+    let comp_len = plen - comp_start
+    let comp = r.read_raw(comp_len)?
+    let out_len = comp_len + len_add.to_u64()
+    if (comp_flags & 6u8) == 6u8 {
+        let out = try {
+            std.compress.deflate.inflate_zlib(comp.view_of(), std.compress.deflate.Options.default())?
+        } catch {
+            _ => fail lealone.common.corrupt("deflate inflate failed")
+        }
+        if out.len() != out_len { fail lealone.common.corrupt("deflate output length mismatch") }
+        return out
+    }
+    lzf_expand(comp, out_len)?
+}
+
+fn nbt_expand_page_body(
+    page: Vec<u8>,
+    kind: u8,
+    body_start: u64,
+    page_len: u32,
+    base_kind: u8,
+) -> Vec<u8> fails { lealone.common.DbError } {
+    if (kind & 1u8) != base_kind {
+        fail lealone.common.corrupt("unexpected page kind")
+    }
+    nbt_expand_stream(page, kind & 6u8, body_start, page_len)?
+}
+
+fn nbt_append_body(
+    mut out: Vec<u8>,
+    type_pos: u64,
+    base_type: u8,
+    compress_type: u8,
+    body: Vec<u8>,
+) {
+    let compressed = false
+    if (compress_type == 2u8 || compress_type == 6u8) && body.len() > 16u64 {
+        let comp = if compress_type == 2u8 {
+            lzf_compress(body.clone())
+        } else {
+            std.compress.deflate.deflate_zlib_level(body.view_of(), 6u8)
+        }
+        let exp_len = body.len()
+        let comp_len = comp.len()
+        if comp_len + 5u64 < exp_len {
+            let len_add = (exp_len - comp_len).to_i64().to_i32()
+            out[type_pos] = base_type + compress_type
+            nbt_put_var_i32(mut out, len_add)
+            for i in 0..comp_len { out.push(comp[i]) }
+            compressed = true
+        }
+    }
+    if !compressed {
+        for i in 0..body.len() { out.push(body[i]) }
+    }
+}
+
+pub fn decode_primary_row_leaf_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeRowLeafPage fails { lealone.common.DbError } {
+    if page.len() < 9u64 { fail lealone.common.corrupt("short leaf page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("page length mismatch") }
+    if page[4u64] != 0u8 { fail lealone.common.corrupt("column storage page unsupported") }
+    let check = std.bytes.load_u16_be(page.view_of(), 5u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("leaf page check value mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old page format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 7u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative key length") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 0u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let keys: Vec<i64> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() { keys.push(br.read_var_i64()?) }
+    let rows: Vec<Vec<NativeValue>> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() {
+        let ncols = br.read_var_i32()?
+        if ncols < 0i32 { fail lealone.common.corrupt("deleted row unsupported") }
+        let cols: Vec<NativeValue> = Vec.with_capacity(ncols.to_u64())
+        for _ in 0..ncols.to_u64() { cols.push(br.read_native_value()?) }
+        rows.push(cols)
+    }
+    let rep = br.read_i32_be()?
+    let meta = if format_version >= 2u32 { br.read_var_i32()? } else { 0i32 }
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing leaf page bytes") }
+    NativeRowLeafPage {
+        keys,
+        rows,
+        replication_host_ids: rep,
+        meta_version: meta,
+        compress_type,
+    }
+}
+
+pub fn encode_primary_row_leaf_page(
+    p: NativeRowLeafPage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.keys.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(0u8)
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.keys.len() { nbt_put_var_i64(mut body, p.keys[i]) }
+    for i in 0..p.rows.len() {
+        let cols = p.rows[i].clone()
+        nbt_put_var_i32(mut body, cols.len().to_i64().to_i32())
+        for j in 0..cols.len() { nbt_write_value(mut body, cols[j].clone()) }
+    }
+    nbt_put_be_u32(mut body, p.replication_host_ids.to_u32())
+    if format_version >= 2u32 { nbt_put_var_i32(mut body, p.meta_version) }
+    nbt_append_body(mut out, type_pos, 0u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 5u64, check)
+    out
+}
+
+pub fn decode_primary_node_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeNodePage fails { lealone.common.DbError } {
+    if page.len() < 10u64 { fail lealone.common.corrupt("short node page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("node page length mismatch") }
+    let check = std.bytes.load_u16_be(page.view_of(), 4u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("node page check value mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old node format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 6u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative node key length") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let child_count = key_len.to_u64() + 1u64
+    let children: Vec<u64> = Vec.with_capacity(child_count)
+    for _ in 0..child_count { children.push(r.read_u64_be()?) }
+    let child_rep: Vec<i32> = Vec.with_capacity(child_count)
+    for _ in 0..child_count {
+        let child_type = r.read_byte()?
+        if child_type == 0u8 {
+            child_rep.push(r.read_i32_be()?)
+        } else if child_type == 1u8 {
+            child_rep.push(0i32)
+        } else {
+            fail lealone.common.corrupt("bad node child type")
+        }
+    }
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 1u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let keys: Vec<i64> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() { keys.push(br.read_var_i64()?) }
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing node page bytes") }
+    NativeNodePage {
+        keys,
+        children,
+        child_replication_host_ids: child_rep,
+        compress_type,
+    }
+}
+
+pub fn encode_primary_node_page(
+    p: NativeNodePage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.keys.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(1u8)
+    for i in 0..p.children.len() { nbt_put_be_u64(mut out, p.children[i]) }
+    for i in 0..p.children.len() {
+        let pos = p.children[i]
+        if page_type(pos) == 0u32 {
+            out.push(0u8)
+            let rep = if i < p.child_replication_host_ids.len() { p.child_replication_host_ids[i] } else { 0i32 }
+            nbt_put_be_u32(mut out, rep.to_u32())
+        } else {
+            out.push(1u8)
+        }
+    }
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.keys.len() { nbt_put_var_i64(mut body, p.keys[i]) }
+    nbt_append_body(mut out, type_pos, 1u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 4u64, check)
+    out
+}
+
+pub fn decode_index_leaf_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeIndexLeafPage fails { lealone.common.DbError } {
+    if page.len() < 9u64 { fail lealone.common.corrupt("short index leaf page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("index page length mismatch") }
+    if page[4u64] != 0u8 { fail lealone.common.corrupt("index column storage unsupported") }
+    let check = std.bytes.load_u16_be(page.view_of(), 5u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("index leaf page check mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old index format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 7u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative index key length") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 0u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let entries: Vec<NativeIndexEntry> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() {
+        let value = br.read_native_value()?
+        let columns: Vec<NativeValue> = Vec.new()
+        match value {
+            NativeValue.Array(items) => {
+                for i in 0..items.len() { columns.push(items[i].clone()) }
+            },
+            other => columns.push(other),
+        }
+        let row_key = br.read_var_i64()?
+        let entry = NativeIndexEntry.new()
+        entry.columns = columns
+        entry.row_key = row_key
+        entries.push(entry)
+    }
+    let rep = br.read_i32_be()?
+    let meta = br.read_var_i32()?
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing index leaf page bytes") }
+    NativeIndexLeafPage {
+        entries,
+        replication_host_ids: rep,
+        meta_version: meta,
+        compress_type,
+    }
+}
+
+pub fn encode_index_leaf_page(
+    p: NativeIndexLeafPage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.entries.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(0u8)
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.entries.len() {
+        let e = p.entries[i].clone()
+        if e.columns.len() == 1u64 {
+            nbt_write_value(mut body, e.columns[0].clone())
+        } else {
+            let arr = e.columns.clone()
+            nbt_write_value(mut body, NativeValue.Array(arr))
+        }
+        nbt_put_var_i64(mut body, e.row_key)
+    }
+    nbt_put_be_u32(mut body, p.replication_host_ids.to_u32())
+    if format_version >= 2u32 { nbt_put_var_i32(mut body, p.meta_version) }
+    nbt_append_body(mut out, type_pos, 0u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 5u64, check)
+    out
+}
+
+pub fn decode_column_storage_leaf_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeColumnLeafPage fails { lealone.common.DbError } {
+    if page.len() < 10u64 { fail lealone.common.corrupt("short column leaf page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("column page length mismatch") }
+    if page[4u64] != 1u8 { fail lealone.common.corrupt("not a column storage leaf page") }
+    let check = std.bytes.load_u16_be(page.view_of(), 5u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("column leaf page check mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old column format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 7u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative column key length") }
+    let column_count = r.read_var_i32()?
+    if column_count < 0i32 { fail lealone.common.corrupt("negative column count") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let positions: Vec<u64> = Vec.with_capacity(column_count.to_u64())
+    for _ in 0..column_count.to_u64() { positions.push(r.read_u64_be()?) }
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 0u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let keys: Vec<i64> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() { keys.push(br.read_var_i64()?) }
+    let rep = br.read_i32_be()?
+    let meta = br.read_var_i32()?
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing column leaf page bytes") }
+    NativeColumnLeafPage {
+        keys,
+        column_positions: positions,
+        replication_host_ids: rep,
+        meta_version: meta,
+        compress_type,
+    }
+}
+
+pub fn encode_column_storage_leaf_page(
+    p: NativeColumnLeafPage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(1u8)
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.keys.len().to_i64().to_i32())
+    nbt_put_var_i32(mut out, p.column_positions.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(0u8)
+    for i in 0..p.column_positions.len() { nbt_put_be_u64(mut out, p.column_positions[i]) }
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.keys.len() { nbt_put_var_i64(mut body, p.keys[i]) }
+    nbt_put_be_u32(mut body, p.replication_host_ids.to_u32())
+    if format_version >= 2u32 { nbt_put_var_i32(mut body, p.meta_version) }
+    nbt_append_body(mut out, type_pos, 0u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 5u64, check)
+    out
+}
+
+pub struct NativeColumnPageData {
+    pub values: Vec<NativeValue>,
+    pub compress_type: u8,
+}
+
+pub fn NativeColumnPageData.new() -> NativeColumnPageData {
+    NativeColumnPageData { values: Vec.new(), compress_type: 0u8 }
+}
+
+pub fn decode_column_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+    row_count: u64,
+) -> NativeColumnPageData fails { lealone.common.DbError } {
+    if page.len() < 8u64 { fail lealone.common.corrupt("short column page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("column page length mismatch") }
+    let check = std.bytes.load_u16_be(page.view_of(), 4u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("column page check mismatch")
+    }
+    if page[6u64] != 2u8 { fail lealone.common.corrupt("not a column data page") }
+    let compress_type = page[7u64]
+    if compress_type != 0u8 && compress_type != 2u8 && compress_type != 6u8 {
+        fail lealone.common.corrupt("unsupported column page compression")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old column data format unsupported") }
+    let body = nbt_expand_stream(page.clone(), compress_type, 8u64, page_len)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let values: Vec<NativeValue> = Vec.with_capacity(row_count)
+    for _ in 0..row_count { values.push(br.read_native_value()?) }
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing column page bytes") }
+    NativeColumnPageData { values, compress_type }
+}
+
+pub fn encode_column_page(
+    p: NativeColumnPageData,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    let type_pos = out.len()
+    out.push(0u8)
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.values.len() { nbt_write_value(mut body, p.values[i].clone()) }
+    nbt_append_body(mut out, type_pos, 0u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 4u64, check)
+    out
+}
+
+pub struct NativeIndexNodePage {
+    pub keys: Vec<NativeIndexEntry>,
+    pub children: Vec<u64>,
+    pub child_replication_host_ids: Vec<i32>,
+    pub compress_type: u8,
+}
+
+pub fn NativeIndexNodePage.new() -> NativeIndexNodePage {
+    NativeIndexNodePage {
+        keys: Vec.new(),
+        children: Vec.new(),
+        child_replication_host_ids: Vec.new(),
+        compress_type: 0u8,
+    }
+}
+
+pub fn decode_index_node_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeIndexNodePage fails { lealone.common.DbError } {
+    if page.len() < 10u64 { fail lealone.common.corrupt("short index node page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("index node page length mismatch") }
+    let check = std.bytes.load_u16_be(page.view_of(), 4u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("index node page check mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old index node format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 6u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative index node key length") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let child_count = key_len.to_u64() + 1u64
+    let children: Vec<u64> = Vec.with_capacity(child_count)
+    for _ in 0..child_count { children.push(r.read_u64_be()?) }
+    let child_rep: Vec<i32> = Vec.with_capacity(child_count)
+    for _ in 0..child_count {
+        let child_type = r.read_byte()?
+        if child_type == 0u8 {
+            child_rep.push(r.read_i32_be()?)
+        } else if child_type == 1u8 {
+            child_rep.push(0i32)
+        } else {
+            fail lealone.common.corrupt("bad index node child type")
+        }
+    }
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 1u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let keys: Vec<NativeIndexEntry> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() {
+        let value = br.read_native_value()?
+        let columns: Vec<NativeValue> = Vec.new()
+        match value {
+            NativeValue.Array(items) => {
+                for i in 0..items.len() { columns.push(items[i].clone()) }
+            },
+            other => columns.push(other),
+        }
+        let row_key = br.read_var_i64()?
+        let e = NativeIndexEntry.new()
+        e.columns = columns
+        e.row_key = row_key
+        keys.push(e)
+    }
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing index node page bytes") }
+    NativeIndexNodePage {
+        keys,
+        children,
+        child_replication_host_ids: child_rep,
+        compress_type,
+    }
+}
+
+pub fn encode_index_node_page(
+    p: NativeIndexNodePage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.keys.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(1u8)
+    for i in 0..p.children.len() { nbt_put_be_u64(mut out, p.children[i]) }
+    for i in 0..p.children.len() {
+        let pos = p.children[i]
+        if page_type(pos) == 0u32 {
+            out.push(0u8)
+            let rep = if i < p.child_replication_host_ids.len() { p.child_replication_host_ids[i] } else { 0i32 }
+            nbt_put_be_u32(mut out, rep.to_u32())
+        } else {
+            out.push(1u8)
+        }
+    }
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.keys.len() {
+        let e = p.keys[i].clone()
+        if e.columns.len() == 1u64 {
+            nbt_write_value(mut body, e.columns[0].clone())
+        } else {
+            let arr = e.columns.clone()
+            nbt_write_value(mut body, NativeValue.Array(arr))
+        }
+        nbt_put_var_i64(mut body, e.row_key)
+    }
+    nbt_append_body(mut out, type_pos, 1u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 4u64, check)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Java KeyValuePage / NodePage codec for generic Value->Value BTreeMap
+// (keyType/valueType = StandardDataType over DataBuffer Value serialization).
+// ---------------------------------------------------------------------------
+
+pub struct NativeKeyValueLeafPage {
+    pub keys: Vec<NativeValue>,
+    pub values: Vec<NativeValue>,
+    pub replication_host_ids: i32,
+    pub meta_version: i32,
+    pub compress_type: u8,
+}
+
+pub fn NativeKeyValueLeafPage.new() -> NativeKeyValueLeafPage {
+    NativeKeyValueLeafPage {
+        keys: Vec.new(),
+        values: Vec.new(),
+        replication_host_ids: 0i32,
+        meta_version: 0i32,
+        compress_type: 0u8,
+    }
+}
+
+pub struct NativeValueNodePage {
+    pub keys: Vec<NativeValue>,
+    pub children: Vec<u64>,
+    pub child_replication_host_ids: Vec<i32>,
+    pub compress_type: u8,
+}
+
+pub fn NativeValueNodePage.new() -> NativeValueNodePage {
+    NativeValueNodePage {
+        keys: Vec.new(),
+        children: Vec.new(),
+        child_replication_host_ids: Vec.new(),
+        compress_type: 0u8,
+    }
+}
+
+pub fn decode_value_kv_leaf_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeKeyValueLeafPage fails { lealone.common.DbError } {
+    if page.len() < 9u64 { fail lealone.common.corrupt("short value leaf page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("value leaf page length mismatch") }
+    if page[4u64] != 0u8 { fail lealone.common.corrupt("value leaf column storage unsupported") }
+    let check = std.bytes.load_u16_be(page.view_of(), 5u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("value leaf page check value mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old value leaf format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 7u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative value leaf key length") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 0u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let keys: Vec<NativeValue> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() { keys.push(br.read_native_value()?) }
+    let values: Vec<NativeValue> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() { values.push(br.read_native_value()?) }
+    let rep = br.read_i32_be()?
+    let meta = if format_version >= 2u32 { br.read_var_i32()? } else { 0i32 }
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing value leaf page bytes") }
+    NativeKeyValueLeafPage {
+        keys,
+        values,
+        replication_host_ids: rep,
+        meta_version: meta,
+        compress_type,
+    }
+}
+
+pub fn encode_value_kv_leaf_page(
+    p: NativeKeyValueLeafPage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.keys.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(0u8)
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.keys.len() { nbt_write_value(mut body, p.keys[i].clone()) }
+    for i in 0..p.values.len() { nbt_write_value(mut body, p.values[i].clone()) }
+    nbt_put_be_u32(mut body, p.replication_host_ids.to_u32())
+    if format_version >= 2u32 { nbt_put_var_i32(mut body, p.meta_version) }
+    nbt_append_body(mut out, type_pos, 0u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 5u64, check)
+    out
+}
+
+pub fn decode_value_node_page(
+    page: Vec<u8>,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> NativeValueNodePage fails { lealone.common.DbError } {
+    if page.len() < 10u64 { fail lealone.common.corrupt("short value node page") }
+    let page_len = std.bytes.load_u32_be(page.view_of(), 0u64)
+    if page_len.to_u64() != page.len() { fail lealone.common.corrupt("value node page length mismatch") }
+    let check = std.bytes.load_u16_be(page.view_of(), 4u64)
+    if check != nbt_page_check(chunk_id, page_offset, page_len) {
+        fail lealone.common.corrupt("value node page check value mismatch")
+    }
+    if format_version < 2u32 { fail lealone.common.corrupt("old value node format unsupported") }
+    let r = NativeByteReader.new_at(page.clone(), 6u64)
+    let key_len = r.read_var_i32()?
+    if key_len < 0i32 { fail lealone.common.corrupt("negative value node key length") }
+    let kind = r.read_byte()?
+    let compress_type = kind & 6u8
+    let child_count = key_len.to_u64() + 1u64
+    let children: Vec<u64> = Vec.with_capacity(child_count)
+    for _ in 0..child_count { children.push(r.read_u64_be()?) }
+    let child_rep: Vec<i32> = Vec.with_capacity(child_count)
+    for _ in 0..child_count {
+        let child_type = r.read_byte()?
+        if child_type == 0u8 {
+            child_rep.push(r.read_i32_be()?)
+        } else if child_type == 1u8 {
+            child_rep.push(0i32)
+        } else {
+            fail lealone.common.corrupt("bad value node child type")
+        }
+    }
+    let body = nbt_expand_page_body(page.clone(), kind, r.position(), page_len, 1u8)?
+    let br = NativeByteReader.new_at(body, 0u64)
+    let keys: Vec<NativeValue> = Vec.with_capacity(key_len.to_u64())
+    for _ in 0..key_len.to_u64() { keys.push(br.read_native_value()?) }
+    if br.remaining() != 0u64 { fail lealone.common.corrupt("trailing value node page bytes") }
+    NativeValueNodePage {
+        keys,
+        children,
+        child_replication_host_ids: child_rep,
+        compress_type,
+    }
+}
+
+pub fn encode_value_node_page(
+    p: NativeValueNodePage,
+    chunk_id: u32,
+    page_offset: u32,
+    format_version: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..4u64 { out.push(0u8) }
+    out.push(0u8)
+    out.push(0u8)
+    nbt_put_var_i32(mut out, p.keys.len().to_i64().to_i32())
+    let type_pos = out.len()
+    out.push(1u8)
+    for i in 0..p.children.len() { nbt_put_be_u64(mut out, p.children[i]) }
+    for i in 0..p.children.len() {
+        let pos = p.children[i]
+        if page_type(pos) == 0u32 {
+            out.push(0u8)
+            let rep = if i < p.child_replication_host_ids.len() { p.child_replication_host_ids[i] } else { 0i32 }
+            nbt_put_be_u32(mut out, rep.to_u32())
+        } else {
+            out.push(1u8)
+        }
+    }
+    let body: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..p.keys.len() { nbt_write_value(mut body, p.keys[i].clone()) }
+    nbt_append_body(mut out, type_pos, 1u8, p.compress_type, body)
+    let page_len = out.len().to_u32()
+    nbt_store_be_u32(mut out, 0u64, page_len)
+    let check = nbt_page_check(chunk_id, page_offset, page_len)
+    nbt_store_be_u16(mut out, 4u64, check)
+    out
+}

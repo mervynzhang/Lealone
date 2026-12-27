@@ -1,0 +1,162 @@
+namespace lealone.client.tests;
+
+test "connection info" {
+    let ci = lealone.client.ConnectionInfo.localhost(9210u16)
+    assert ci.port == 9210u16 && ci.host == "127.0.0.1"
+}
+
+const CREATE_SQL: str = "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)"
+
+fn run_sync_client(port: u16) -> bool needs { std.sys.Net } {
+    let good = try {
+        let c = lealone.client.ClientSession.open(port)?
+        defer c.close()
+        let r0 = c.execute(CREATE_SQL)?
+        let created = match r0 {
+            .Ok { .. } => true,
+            .Error { msg } => { dbg(msg); false },
+        }
+        c.send_execute("INSERT INTO t VALUES (1, 'sync')")?
+        c.send_execute("SELECT name FROM t WHERE id = 1")?
+        let r1 = c.recv_response()?
+        let inserted = match r1 {
+            .Ok { changes, .. } => changes == 1u64,
+            .Error { msg } => { dbg(msg); false },
+        }
+        let r2 = c.recv_response()?
+        let selected = match r2 {
+            .Ok { rows, .. } => {
+                if rows.len() != 1u64 {
+                    false
+                } else {
+                    lealone.common.Value.to_text(rows[0][0].clone()) == "sync"
+                }
+            },
+            .Error { msg } => { dbg(msg); false },
+        }
+        created && inserted && selected
+    } catch {
+        err => { dbg(err); false },
+    }
+    good
+}
+
+fn send_client_shutdown(inbox: std.sync.Channel<lealone.client.ClientJob>) {
+    match inbox.send(lealone.client.ClientJob.Shutdown) {
+        .Ok(_) => {},
+        .Err(err) => match err {
+            std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => {
+                lealone.client.release_client_job(move item)
+            },
+        },
+    }
+}
+
+fn drain_client_inbox(move inbox: std.sync.Channel<lealone.client.ClientJob>) {
+    std.sync.Channel.close_drain<lealone.client.ClientJob>(move inbox, |move job| {
+        lealone.client.release_client_job(move job)
+    })
+}
+
+fn async_client_workflow(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let session = try {
+        lealone.client.ClientSession.open(port)?
+    } catch {
+        err => { dbg(err); return false },
+    }
+    let inbox = std.sync.Channel.new<lealone.client.ClientJob>(16u64)
+    let ok: bool = scope {
+        let submitter = fork {
+            let good = try {
+                let r0 = lealone.client.submit_execute_async(inbox, CREATE_SQL)?
+                let created = match lealone.client.recv_execute_reply(move r0)? {
+                    .Ok { .. } => true,
+                    .Error { msg } => { dbg(msg); false },
+                }
+                let r1 = lealone.client.submit_execute_async(inbox, "INSERT INTO t VALUES (2, 'async')")?
+                let inserted = match lealone.client.recv_execute_reply(move r1)? {
+                    .Ok { changes, .. } => changes == 1u64,
+                    .Error { msg } => { dbg(msg); false },
+                }
+                let r2 = lealone.client.submit_execute_async(inbox, "SELECT name FROM t WHERE id = 2")?
+                let selected = match lealone.client.recv_execute_reply(move r2)? {
+                    .Ok { rows, .. } => {
+                        if rows.len() != 1u64 {
+                            false
+                        } else {
+                            lealone.common.Value.to_text(rows[0][0].clone()) == "async"
+                        }
+                    },
+                    .Error { msg } => { dbg(msg); false },
+                }
+                created && inserted && selected
+            } catch {
+                err => { dbg(err); false },
+            }
+            let stats_ok = try {
+                let st = lealone.client.query_client_stats(inbox)?
+                st.id == 0u64 && st.handled == 3u64
+            } catch {
+                err => { dbg(err); false },
+            }
+            send_client_shutdown(inbox)
+            good && stats_ok
+        }
+        let handled = lealone.client.client_scheduler_loop(0u64, move session, inbox)
+        let good = submitter.join_ok()
+        good && handled == 3u64
+    }
+    drain_client_inbox(move inbox)
+    ok
+}
+
+test "client session round trip and pipelined requests over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("client_rt", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { run_sync_client(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served == 3u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+test "client scheduler executes async requests over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("client_async", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { async_client_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served == 3u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+test "connection pool selects slots round robin" {
+    let pool = lealone.client.ConnectionPool.new(3u64)
+    let a = pool.next_slot()
+    let b = pool.next_slot()
+    let c = pool.next_slot()
+    let d = pool.next_slot()
+    assert a == 0u64 && b == 1u64 && c == 2u64 && d == 0u64
+    let empty = lealone.client.ConnectionPool.new(0u64)
+    assert empty.next_slot() == 0u64
+}

@@ -1,0 +1,119 @@
+namespace lealone.sql.tests;
+
+priv fn nv_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "tables without primary key use hidden rowid for CRUD and DDL" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("nopk1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE np (a INT, b TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO np VALUES (1, 'one'), (2, 'two')")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT * FROM np ORDER BY a")?
+        assert r.columns.len() == 2u64 && r.columns[0] == "a" && r.columns[1] == "b"
+        assert r.rows.len() == 2u64
+        assert nv_text(r.clone(), 0u64, 1u64) == "one" && nv_text(r, 1u64, 1u64) == "two"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE npd (a INT DEFAULT 7, b TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO npd (b) VALUES ('z')")?
+        let rd = lealone.sql.execute(mut db, mut s, "SELECT a, b FROM npd")?
+        assert nv_text(rd.clone(), 0u64, 0u64) == "7" && nv_text(rd, 0u64, 1u64) == "z"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE npn (a INT NOT NULL, b TEXT)")?
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO npn VALUES (NULL, 'x')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE npt (a INT, b TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO npt VALUES (1, 'a'), (2, 'b'), (3, 'c')")?
+        lealone.sql.execute(mut db, mut s, "UPDATE npt SET b = 'x' WHERE a = 2")?
+        let ru = lealone.sql.execute(mut db, mut s, "SELECT b FROM npt WHERE a = 2")?
+        assert nv_text(ru, 0u64, 0u64) == "x"
+        lealone.sql.execute(mut db, mut s, "DELETE FROM npt WHERE a = 1")?
+        let rc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM npt")?
+        assert nv_text(rc, 0u64, 0u64) == "2"
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX npi ON npt(a)")?
+        lealone.sql.execute(mut db, mut s, "TRUNCATE TABLE npt")?
+        let rc2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM npt")?
+        assert nv_text(rc2, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO npt VALUES (9, 'nine')")?
+        let r9 = lealone.sql.execute(mut db, mut s, "SELECT b FROM npt WHERE a = 9")?
+        assert nv_text(r9, 0u64, 0u64) == "nine"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE npa (a INT, b TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO npa VALUES (1, 'x')")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE npa ADD COLUMN c INT DEFAULT 5")?
+        let ra = lealone.sql.execute(mut db, mut s, "SELECT a, b, c FROM npa")?
+        assert ra.columns.len() == 3u64 && nv_text(ra.clone(), 0u64, 1u64) == "x" && nv_text(ra, 0u64, 2u64) == "5"
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE npa DROP COLUMN b")?
+        let ra2 = lealone.sql.execute(mut db, mut s, "SELECT a, c FROM npa")?
+        assert ra2.columns.len() == 2u64 && nv_text(ra2.clone(), 0u64, 0u64) == "1" && nv_text(ra2, 0u64, 1u64) == "5"
+        lealone.sql.execute(mut db, mut s, "UPDATE npa SET c = 9 WHERE a = 1")?
+        let ra3 = lealone.sql.execute(mut db, mut s, "SELECT c FROM npa WHERE a = 1")?
+        assert nv_text(ra3, 0u64, 0u64) == "9"
+        db.close()
+    }
+}
+
+test "hidden rowid table persists and continues CRUD after reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-nopk-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("nopkdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE pnp (a INT, b TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO pnp VALUES (1, 'one'), (2, 'two')")?
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("nopkdb", cfg)?
+        let s2 = db2.create_session()
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT * FROM pnp ORDER BY a")?
+        assert r.rows.len() == 2u64 && nv_text(r, 0u64, 1u64) == "one"
+        lealone.sql.execute(mut db2, mut s2, "INSERT INTO pnp VALUES (3, 'three')")?
+        lealone.sql.execute(mut db2, mut s2, "UPDATE pnp SET b = 'TWO' WHERE a = 2")?
+        lealone.sql.execute(mut db2, mut s2, "DELETE FROM pnp WHERE a = 1")?
+        let r2 = lealone.sql.execute(mut db2, mut s2, "SELECT a, b FROM pnp ORDER BY a")?
+        assert r2.rows.len() == 2u64
+        assert nv_text(r2.clone(), 0u64, 0u64) == "2" && nv_text(r2.clone(), 0u64, 1u64) == "TWO"
+        assert nv_text(r2.clone(), 1u64, 0u64) == "3" && nv_text(r2, 1u64, 1u64) == "three"
+        db2.close_session(mut s2)
+        db2.close()
+    }
+}
+
+test "VALUES derived tables column aliases aggregates joins and errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("vals1", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT * FROM (VALUES (1, 2), (3, 4)) t(a, b)")?
+        assert r.columns.len() == 2u64 && r.columns[0] == "a" && r.columns[1] == "b"
+        assert r.rows.len() == 2u64
+        assert nv_text(r.clone(), 0u64, 0u64) == "1" && nv_text(r.clone(), 0u64, 1u64) == "2"
+        assert nv_text(r.clone(), 1u64, 0u64) == "3" && nv_text(r, 1u64, 1u64) == "4"
+        let agg = lealone.sql.execute(mut db, mut s, "SELECT sum(a), max(b) FROM (VALUES (1, 2), (3, 4)) t(a, b)")?
+        assert nv_text(agg.clone(), 0u64, 0u64) == "4" && nv_text(agg, 0u64, 1u64) == "4"
+        let w = lealone.sql.execute(mut db, mut s, "SELECT b FROM (VALUES (1, 2), (3, 4)) t(a, b) WHERE a = 3")?
+        assert nv_text(w, 0u64, 0u64) == "4"
+        let up = lealone.sql.execute(mut db, mut s, "SELECT b FROM VALUES (1, 2), (3, 4) t(a, b) WHERE a = 1")?
+        assert nv_text(up, 0u64, 0u64) == "2"
+        let defc = lealone.sql.execute(mut db, mut s, "SELECT * FROM (VALUES (1, 2))")?
+        assert defc.columns.len() == 2u64 && defc.columns[0] == "C1" && defc.columns[1] == "C2"
+        let j = lealone.sql.execute(mut db, mut s, "SELECT t.a, u.c FROM (VALUES (1, 2)) t(a, b) JOIN (VALUES (1, 5)) u(c, d) ON t.a = u.c")?
+        assert j.rows.len() == 1u64 && nv_text(j.clone(), 0u64, 0u64) == "1" && nv_text(j, 0u64, 1u64) == "1"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ds (pk INT PRIMARY KEY)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ds VALUES (2), (3)")?
+        let c = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM (VALUES (1), (2), (3)) t(a) JOIN ds s ON t.a = s.pk")?
+        assert nv_text(c, 0u64, 0u64) == "2"
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "SELECT * FROM (VALUES (1)) t(a, b)")?
+            false
+        } catch {
+            lealone.common.DbError.Syntax { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        db.close()
+    }
+}

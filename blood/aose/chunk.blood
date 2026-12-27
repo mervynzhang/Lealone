@@ -1,0 +1,122 @@
+/// Chunk allocator: the append-only byte region under an AOSE BTree.
+namespace lealone.aose;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct ChunkRef {
+    pub chunk_id: u64,
+    pub off: u64,
+    pub len: u64,
+}
+
+pub struct Chunk {
+    pub id: u64,
+    pub capacity: u64,
+    pub used: u64,
+    priv data: Vec<u8>,
+}
+
+pub fn Chunk.new(id: u64, capacity: u64) -> Chunk {
+    Chunk {
+        id,
+        capacity,
+        used: 0u64,
+        data: Vec.with_capacity<u8>(capacity),
+    }
+}
+
+pub fn Chunk.remaining(c: Chunk) -> u64 {
+    if c.used >= c.capacity { 0u64 } else { c.capacity - c.used }
+}
+
+pub fn Chunk.append(mut c: Chunk, bytes: [u8]) -> Option<u64> {
+    if bytes.len > c.remaining() { return .None }
+    let off = c.used
+    for b in bytes {
+        c.data.push(b)
+    }
+    c.used += bytes.len
+    Option.Some(off)
+}
+
+pub fn Chunk.reserve(mut c: Chunk, len: u64) -> Option<u64> {
+    if len > c.remaining() { return .None }
+    let off = c.used
+    for _ in 0..len {
+        c.data.push(0u8)
+    }
+    c.used += len
+    Option.Some(off)
+}
+
+pub fn Chunk.read(c: Chunk, off: u64, len: u64) -> Option<Vec<u8>> {
+    if off > c.used || len > c.used - off { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let end = off + len
+    for i in off..end {
+        out.push(c.data[i])
+    }
+    Option.Some(out)
+}
+
+pub struct ChunkManager {
+    pub chunk_size: u64,
+    priv chunks: Vec<Chunk>,
+}
+
+pub fn ChunkManager.new(chunk_size: u64) -> ChunkManager {
+    ChunkManager {
+        chunk_size: if chunk_size == 0u64 { 1_048_576u64 } else { chunk_size },
+        chunks: Vec.new(),
+    }
+}
+
+pub fn ChunkManager.chunk_count(m: ChunkManager) -> u64 {
+    m.chunks.len()
+}
+
+pub fn ChunkManager.used_bytes(m: ChunkManager) -> u64 {
+    let total = 0u64
+    for i in 0..m.chunks.len() { total += m.chunks[i].used }
+    total
+}
+
+pub fn ChunkManager.capacity_bytes(m: ChunkManager) -> u64 {
+    let total = 0u64
+    for i in 0..m.chunks.len() { total += m.chunks[i].capacity }
+    total
+}
+
+pub fn ChunkManager.last_chunk(m: ChunkManager) -> Option<view Chunk> {
+    if m.chunks.is_empty() { return .None }
+    .Some(m.chunks[m.chunks.len() - 1u64])
+}
+
+pub fn ChunkManager.allocate(mut m: ChunkManager, len: u64) -> Option<ChunkRef> {
+    if len > m.chunk_size { return .None }
+    let n = m.chunks.len()
+    if n == 0u64 || m.chunks[n - 1u64].remaining() < len {
+        let next_id = n
+        m.chunks.push(Chunk.new(next_id, m.chunk_size))
+    }
+    let idx = m.chunks.len() - 1u64
+    match m.chunks[idx].reserve(len) {
+        .Some(off) => Option.Some(ChunkRef { chunk_id: m.chunks[idx].id, off, len }),
+        .None => Option.None,
+    }
+}
+
+pub fn ChunkManager.write(mut m: ChunkManager, chunk_id: u64, off: u64, bytes: [u8]) -> bool {
+    if chunk_id >= m.chunks.len() { return false }
+    let used = m.chunks[chunk_id].used
+    if off > used || bytes.len > used - off { return false }
+    let end = off + bytes.len
+    for i in 0..bytes.len {
+        m.chunks[chunk_id].data[off + i] = bytes[i]
+    }
+    end <= used
+}
+
+pub fn ChunkManager.read(m: ChunkManager, chunk_id: u64, off: u64, len: u64) -> Option<Vec<u8>> {
+    if chunk_id >= m.chunks.len() { return .None }
+    m.chunks[chunk_id].read(off, len)
+}

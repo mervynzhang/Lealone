@@ -1,0 +1,73 @@
+namespace lealone.sql.tests;
+
+priv fn jp_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "JoinTest parenthesized table joins natural chain and aliased ON conditions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("joinp1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE JoinTest1 (pk int NOT NULL PRIMARY KEY, id int, name varchar(500), b boolean)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE JoinTest2 (pk int NOT NULL PRIMARY KEY, id2 int, name2 varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE JoinTest3 (pk int NOT NULL PRIMARY KEY, id3 int, name3 varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE JoinTest4 (pk int NOT NULL PRIMARY KEY, id int, name varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest1(pk, id, name, b) values(1, 10, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest1(pk, id, name, b) values(2, 20, 'b1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest1(pk, id, name, b) values(3, 30, 'a2', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest1(pk, id, name, b) values(4, 40, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest1(pk, id, name, b) values(5, 80, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest2(pk, id2, name2) values(1, 60, 'a11')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest2(pk, id2, name2) values(2, 70, 'a11')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest2(pk, id2, name2) values(3, 80, 'a11')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest2(pk, id2, name2) values(4, 90, 'a11')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest3(pk, id3, name3) values(1, 100, 'a11')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest3(pk, id3, name3) values(2, 200, 'a11')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest4(pk, id, name) values(1, 10, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest4(pk, id, name) values(2, 10, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest4(pk, id, name) values(3, 20, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into JoinTest4(pk, id, name) values(4, 30, 'a1')")?
+
+        // parenthesized single table and parenthesized join chain
+        let p1 = lealone.sql.execute(mut db, mut s, "SELECT * FROM (JoinTest1)")?
+        assert p1.rows.len() == 5u64 && p1.columns.len() == 4u64
+        let p2 = lealone.sql.execute(mut db, mut s, "SELECT * FROM (JoinTest1 LEFT OUTER JOIN (JoinTest2))")?
+        assert p2.columns.len() == 7u64 && p2.rows.len() >= 5u64
+        let p3 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 LEFT OUTER JOIN JoinTest2 LEFT OUTER JOIN JoinTest3")?
+        assert p3.columns.len() == 10u64 && p3.rows.len() >= 5u64
+
+        // parenthesized factors with ON conditions
+        let p4 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 LEFT OUTER JOIN JoinTest2 ON id>30")?
+        assert p4.rows.len() == 11u64
+        let p5 = lealone.sql.execute(mut db, mut s, "SELECT * FROM (JoinTest1) LEFT OUTER JOIN JoinTest2 ON id>30")?
+        assert p5.rows.len() == 11u64
+        let p6 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 LEFT OUTER JOIN (JoinTest2) ON id>30")?
+        assert p6.rows.len() == 11u64
+        let p7 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 LEFT OUTER JOIN JoinTest2 ON name2=null")?
+        assert p7.rows.len() == 5u64
+        let p8 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 LEFT OUTER JOIN JoinTest2 ON name2=null WHERE 1>2")?
+        assert p8.rows.len() == 0u64
+        let p9 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 JOIN JoinTest2 WHERE JoinTest1.pk = 1 and JoinTest2.pk = 2")?
+        assert p9.rows.len() == 1u64
+        let p10 = lealone.sql.execute(mut db, mut s, "SELECT rownum, id, id2 FROM JoinTest1 JOIN JoinTest2 WHERE JoinTest1.pk = 1 and JoinTest2.pk = 2")?
+        assert p10.rows.len() == 1u64 && jp_text(p10.clone(), 0u64, 1u64) == "10" && jp_text(p10, 0u64, 2u64) == "70"
+
+        // aliased joins and nested inner join group
+        let c1 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM JoinTest1 t1 JOIN JoinTest2 t2 WHERE t1.id = t2.id2")?
+        assert jp_text(c1, 0u64, 0u64) == "1"
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM JoinTest1 t1 join JoinTest4 t4 ON t1.id = t4.id")?
+        assert jp_text(c2, 0u64, 0u64) == "4"
+        let p11 = lealone.sql.execute(mut db, mut s, "SELECT * FROM JoinTest1 JOIN (JoinTest2 JOIN JoinTest3) WHERE JoinTest1.pk = 1")?
+        assert p11.rows.len() == 8u64 && p11.columns.len() == 10u64
+
+        // NATURAL join and chained NATURAL join
+        let n1 = lealone.sql.execute(mut db, mut s, "SELECT t1.id, t1.b FROM JoinTest1 t1 NATURAL JOIN JoinTest4 t2")?
+        assert n1.rows.len() == 1u64 && jp_text(n1.clone(), 0u64, 0u64) == "10" && jp_text(n1, 0u64, 1u64) == "true"
+        let n2 = lealone.sql.execute(mut db, mut s, "SELECT rownum, * FROM JoinTest1 LEFT OUTER JOIN JoinTest3 NATURAL JOIN JoinTest2")?
+        assert n2.rows.len() > 0u64
+        let n3 = lealone.sql.execute(mut db, mut s, "SELECT rownum, * FROM JoinTest1 RIGHT OUTER JOIN JoinTest2 ON id2>70")?
+        assert n3.rows.len() >= 4u64
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,220 @@
+/// FOREIGN KEY enforcement (single-column references, restrict on parent delete/update).
+namespace lealone.sql;
+
+fn fk_value_eq(a: lealone.common.Value, b: lealone.common.Value) -> bool {
+    if a.is_null() || b.is_null() { return false }
+    compare_nonnull(a, b) == 0i64
+}
+
+fn fk_parent_lookup(
+    db: lealone.db.Database,
+    col: lealone.db.Column,
+) -> (u64, lealone.db.RowType, u64) fails { lealone.common.DbError } {
+    let ptbl = match col.ref_table.clone() {
+        .Some(t) => t,
+        .None => return (0u64, lealone.db.RowType.new(Vec.new()), 0u64),
+    }
+    let ptid = table_id_or_fail(db, ptbl.clone())?
+    let prt = match db.table_row_type(ptid)? {
+        .Some(rt) => rt,
+        .None => fail lealone.common.not_found("table not found: ${ptbl}"),
+    }
+    let pcol_name = match col.ref_column.clone() {
+        .Some(c) => c,
+        .None => {
+            let pki = match prt.primary_key_index() {
+                .Some(i) => i,
+                .None => fail lealone.common.constraint("referenced table has no primary key"),
+            }
+            prt.columns[pki].name.clone()
+        },
+    }
+    let pidx = column_index_or_fail(prt.clone(), pcol_name)?
+    (ptid, prt, pidx)
+}
+
+fn check_fk_row(
+    db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    rt: lealone.db.RowType,
+    row: lealone.db.Row,
+) -> () fails { lealone.common.DbError } {
+    for i in 0..rt.columns.len() {
+        if rt.columns[i].ref_table is .None { continue }
+        let col = rt.columns[i].clone()
+        let v = if i < row.values.len() { row.values[i].clone() } else { lealone.common.Value.Null }
+        if v.is_null() { continue }
+        let info = fk_parent_lookup(db, col.clone())?
+        let ptid = info.0
+        let pidx = info.2
+        let prows = db.scan(tx, ptid)?
+        let found = false
+        for j in 0..prows.len() {
+            let pr = prows[j].clone()
+            if pidx < pr.values.len() && fk_value_eq(pr.values[pidx].clone(), v.clone()) {
+                found = true
+            }
+        }
+        if !found {
+            let pt = match col.ref_table.clone() { .Some(t) => t, .None => "" }
+            fail lealone.common.constraint("foreign key violation: ${col.name} references ${pt}")
+        }
+    }
+    ()
+}
+
+fn db_has_fk_children(db: lealone.db.Database, parent_table: str) -> bool fails { lealone.common.DbError } {
+    let ids = db.table_ids()
+    for ti in 0..ids.len() {
+        let child_tid = ids[ti]
+        let child_rt = match db.table_row_type(child_tid)? {
+            .Some(rt) => rt,
+            .None => continue,
+        }
+        for ci in 0..child_rt.columns.len() {
+            let col = child_rt.columns[ci]
+            match col.ref_table {
+                .Some(ref_t) => if eq_ci(ref_t, parent_table) { return true },
+                .None => {},
+            }
+        }
+    }
+    false
+}
+
+fn table_has_fk_refs(rt: lealone.db.RowType) -> bool {
+    for i in 0..rt.columns.len() {
+        if rt.columns[i].ref_table is .Some(_) { return true }
+    }
+    false
+}
+
+fn check_fk_children(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    parent_table: str,
+    parent_rt: lealone.db.RowType,
+    old_row: lealone.db.Row,
+) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let ids = db.table_ids()
+    for ti in 0..ids.len() {
+        let child_tid = ids[ti]
+        let child_rt = match db.table_row_type(child_tid)? {
+            .Some(rt) => rt,
+            .None => continue,
+        }
+        let child_name = match db.table_name(child_tid)? {
+            .Some(n) => n,
+            .None => continue,
+        }
+        for ci in 0..child_rt.columns.len() {
+            let col = child_rt.columns[ci].clone()
+            let ref_t = match col.ref_table.clone() {
+                .Some(t) => t,
+                .None => continue,
+            }
+            if !eq_ci(ref_t.clone(), parent_table.clone()) { continue }
+            let pcol_name = match col.ref_column.clone() {
+                .Some(c) => c,
+                .None => {
+                    let pki = match parent_rt.primary_key_index() {
+                        .Some(i) => i,
+                        .None => continue,
+                    }
+                    parent_rt.columns[pki].name.clone()
+                },
+            }
+            let pidx = match parent_rt.column_index(pcol_name.clone()) {
+                .Some(i) => i,
+                .None => continue,
+            }
+            if pidx >= old_row.values.len() { continue }
+            let old_val = old_row.values[pidx].clone()
+            if old_val.is_null() { continue }
+            let action = db.fk_on_delete_action(child_name.clone(), col.name.clone())
+            let crows = db.scan(s.tx, child_tid)?
+            for ri in 0..crows.len() {
+                let cr = crows[ri].clone()
+                if ci < cr.values.len() && fk_value_eq(cr.values[ci].clone(), old_val.clone()) {
+                    if action == "CASCADE" {
+                        let cpk = lealone.db.primary_key_value(child_rt.clone(), cr.clone())?
+                        let _ = db.delete(mut s.tx, child_tid, cpk)?
+                    } else if action == "SET DEFAULT" || action == "SET NULL" {
+                        let new_vals: Vec<lealone.common.Value> = Vec.new()
+                        for j in 0..child_rt.column_count() { new_vals.push(cr.values[j].clone()) }
+                        if action == "SET NULL" {
+                            new_vals[ci] = lealone.common.Value.Null
+                        } else {
+                            new_vals[ci] = match col.default_value.clone() {
+                                .Some(v) => v,
+                                .None => lealone.common.Value.Null,
+                            }
+                        }
+                        let cpk = lealone.db.primary_key_value(child_rt.clone(), cr.clone())?
+                        let _ = db.delete(mut s.tx, child_tid, cpk)?
+                        db.insert(mut s.tx, child_tid, lealone.db.Row.new(new_vals))?
+                    } else {
+                        fail lealone.common.constraint("foreign key violation: ${child_name}.${col.name} references ${parent_table}")
+                    }
+                }
+            }
+        }
+    }
+    ()
+}
+
+fn check_fk_parent_update(
+    db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    parent_table: str,
+    parent_rt: lealone.db.RowType,
+    old_row: lealone.db.Row,
+    new_row: lealone.db.Row,
+) -> () fails { lealone.common.DbError } {
+    let ids = db.table_ids()
+    for ti in 0..ids.len() {
+        let child_tid = ids[ti]
+        let child_rt = match db.table_row_type(child_tid)? {
+            .Some(rt) => rt,
+            .None => continue,
+        }
+        let child_name = match db.table_name(child_tid)? {
+            .Some(n) => n,
+            .None => continue,
+        }
+        for ci in 0..child_rt.columns.len() {
+            let col = child_rt.columns[ci].clone()
+            let ref_t = match col.ref_table.clone() {
+                .Some(t) => t,
+                .None => continue,
+            }
+            if !eq_ci(ref_t.clone(), parent_table.clone()) { continue }
+            let pcol_name = match col.ref_column.clone() {
+                .Some(c) => c,
+                .None => {
+                    let pki = match parent_rt.primary_key_index() {
+                        .Some(i) => i,
+                        .None => continue,
+                    }
+                    parent_rt.columns[pki].name.clone()
+                },
+            }
+            let pidx = match parent_rt.column_index(pcol_name.clone()) {
+                .Some(i) => i,
+                .None => continue,
+            }
+            if pidx >= old_row.values.len() || pidx >= new_row.values.len() { continue }
+            let old_val = old_row.values[pidx].clone()
+            let new_val = new_row.values[pidx].clone()
+            if fk_value_eq(old_val.clone(), new_val.clone()) { continue }
+            if old_val.is_null() { continue }
+            let crows = db.scan(tx, child_tid)?
+            for ri in 0..crows.len() {
+                let cr = crows[ri].clone()
+                if ci < cr.values.len() && fk_value_eq(cr.values[ci].clone(), old_val.clone()) {
+                    fail lealone.common.constraint("foreign key violation: ${child_name}.${col.name} references ${parent_table}")
+                }
+            }
+        }
+    }
+}

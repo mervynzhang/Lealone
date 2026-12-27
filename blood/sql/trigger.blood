@@ -1,0 +1,113 @@
+/// AFTER trigger execution: token-level NEW/OLD substitution and body execution.
+namespace lealone.sql;
+
+fn trigger_token_text(tokens: Vec<Token>, i: u64) -> Option<str> {
+    if i >= tokens.len() { return Option.None }
+    match tokens[i].clone() {
+        Token.Word(w) => Option.Some(w),
+        _ => Option.None,
+    }
+}
+
+fn subst_trigger_body(
+    tokens: Vec<Token>,
+    rt: lealone.db.RowType,
+    old_row: Option<lealone.db.Row>,
+    new_row: Option<lealone.db.Row>,
+) -> str {
+    let out = ""
+    let i = 0u64
+    let n = tokens.len()
+    while i < n {
+        let t = tokens[i].clone()
+        let mut_done = false
+        match t.clone() {
+            Token.Word(w) => {
+                if eq_ci(w.clone(), "NEW") || eq_ci(w.clone(), "OLD") {
+                    let is_new = eq_ci(w.clone(), "NEW")
+                    if i + 2u64 < n && eq_sym(tokens[i + 1u64].clone(), '.') {
+                        match trigger_token_text(tokens.clone(), i + 2u64) {
+                            .Some(colname) => {
+                                let row_opt = if is_new { new_row.clone() } else { old_row.clone() }
+                                let val = match row_opt {
+                                    .Some(row) => match rt.column_index(colname.clone()) {
+                                        .Some(idx) => if idx < row.values.len() { row.values[idx].clone() } else { lealone.common.Value.Null },
+                                        .None => lealone.common.Value.Null,
+                                    },
+                                    .None => lealone.common.Value.Null,
+                                }
+                                if out.len() > 0u64 { std.text.push(mut out, " ") }
+                                std.text.push(mut out, render_value_sql(val))
+                                i += 3u64
+                                mut_done = true
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !mut_done {
+            if !(t is Token.End) {
+                if out.len() > 0u64 { std.text.push(mut out, " ") }
+                std.text.push(mut out, token_sql_text(t.clone()))
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn trigger_body_is_call(body: str) -> bool {
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1u64 } else { break }
+    }
+    if i + 4u64 > body.len() { return false }
+    let c0 = ascii_lower(body.byte(i))
+    let c1 = ascii_lower(body.byte(i + 1u64))
+    let c2 = ascii_lower(body.byte(i + 2u64))
+    let c3 = ascii_lower(body.byte(i + 3u64))
+    if !(c0 == 'c' && c1 == 'a' && c2 == 'l' && c3 == 'l') { return false }
+    let j = i + 4u64
+    if j >= body.len() { return true }
+    let nb = body.byte(j)
+    nb == ' ' || nb == '\t' || nb == '\n' || nb == '\r' || nb == '"' || nb == '\''
+}
+
+fn fire_triggers(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    table: str,
+    event: str,
+    old_row: Option<lealone.db.Row>,
+    new_row: Option<lealone.db.Row>,
+) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let trgs = db.table_triggers(table.clone(), event.clone())
+    if trgs.len() == 0u64 { return () }
+    let tid = table_id_or_fail(db, table.clone())?
+    let rt = match db.table_row_type(tid)? {
+        .Some(r) => r,
+        .None => return (),
+    }
+    let prev_auto = s.auto_commit
+    s.auto_commit = false
+    for i in 0..trgs.len() {
+        if trigger_body_is_call(trgs[i].body.clone()) { continue }
+        let toks = tokenize(trgs[i].body.clone())?
+        let sqltext = subst_trigger_body(toks, rt.clone(), old_row.clone(), new_row.clone())
+        let stmt = parse(sqltext)?
+        let _ = try {
+            exec_statement(mut db, mut s, stmt)?
+        } catch {
+            err => {
+                s.auto_commit = prev_auto
+                fail err
+            },
+        }
+    }
+    s.auto_commit = prev_auto
+    ()
+}

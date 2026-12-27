@@ -1,0 +1,83 @@
+namespace lealone.sql.tests;
+
+priv fn sel_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "SelectTest insert select aggregate aliases limit for update cache and CTAS" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("select_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS SelectTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS SelectTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('01', 'a1', 'a', 51)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('02', 'a1', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('03', 'a1', 'c', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('25', 'a2', 'd', 51)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('26', 'a2', 'e', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('27', 'a2', 'f', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('50', 'a1', 'g', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('51', 'a2', 'h', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('52', 'a1', 'i', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('75', 'a1', 'j', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('76', 'a2', 'k', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1, f2, f3) VALUES('77', 'a1', 'l', 12)")?
+
+        let c0 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest")?
+        assert sel_text(c0, 0u64, 0u64) == "12"
+        let c12 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest WHERE f3 = 12")?
+        assert sel_text(c12, 0u64, 0u64) == "6"
+        let w1 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest WHERE f1 = 'a2'")?
+        assert sel_text(w1, 0u64, 0u64) == "5"
+        let w2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest WHERE pk >= '50' AND f1 = 'a2'")?
+        assert sel_text(w2, 0u64, 0u64) == "2"
+        let w3 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest WHERE pk = '75' AND f1 = 'a2'")?
+        assert sel_text(w3, 0u64, 0u64) == "0"
+
+        let ffs = lealone.sql.execute(mut db, mut s, "FROM SelectTest SELECT f1, f2, f3 ORDER BY f1 desc")?
+        assert ffs.rows.len() == 12u64
+        let gb = lealone.sql.execute(mut db, mut s, "SELECT f1, count(f1) FROM SelectTest GROUP BY f1 HAVING f1 >= 'a1'")?
+        assert gb.rows.len() == 2u64
+        let lim1 = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM SelectTest ORDER BY f2 desc LIMIT 2 OFFSET 1")?
+        assert lim1.rows.len() == 2u64 && sel_text(lim1, 0u64, 1u64) == "k"
+        let lim2 = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM SelectTest ORDER BY f2 desc LIMIT 2")?
+        assert lim2.rows.len() == 2u64 && sel_text(lim2, 0u64, 1u64) == "l"
+        let cl = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest LIMIT 1")?
+        assert cl.rows.len() == 1u64
+        let l1 = lealone.sql.execute(mut db, mut s, "SELECT * FROM SelectTest LIMIT 1")?
+        assert l1.rows.len() == 1u64
+        let l0 = lealone.sql.execute(mut db, mut s, "SELECT * FROM SelectTest LIMIT 0")?
+        assert l0.rows.len() == 0u64
+
+        let al1 = lealone.sql.execute(mut db, mut s, "SELECT st.f1 FROM SelectTest st")?
+        assert al1.rows.len() == 12u64
+        let al2 = lealone.sql.execute(mut db, mut s, "SELECT pk AS A FROM SelectTest where A='01'")?
+        assert al2.rows.len() == 1u64 && sel_text(al2, 0u64, 0u64) == "01"
+        let al3 = lealone.sql.execute(mut db, mut s, "SELECT f3 AS A, COUNT(*) FROM SelectTest GROUP BY A HAVING A>12")?
+        assert al3.rows.len() == 2u64
+        let al4 = lealone.sql.execute(mut db, mut s, "SELECT f3 AS A, avg(f3) FROM SelectTest GROUP BY A HAVING A>12")?
+        assert al4.rows.len() == 2u64
+
+        let sumr = lealone.sql.execute(mut db, mut s, "select sum(f3) from SelectTest")?
+        assert sel_text(sumr, 0u64, 0u64) == "418"
+        let avgr = lealone.sql.execute(mut db, mut s, "select avg(f3) from SelectTest")?
+        assert (lealone.common.Value.as_f64(avgr.rows[0].values[0].clone()) ?? 0.0f64) > (418.0f64 / 12.0f64 - 0.0001f64)
+
+        let fu = lealone.sql.execute(mut db, mut s, "SELECT pk FROM SelectTest WHERE f3 = 12 FOR UPDATE")?
+        assert fu.rows.len() == 6u64
+
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1) VALUES('100', 'a100')")?
+        let rc1 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest")?
+        assert sel_text(rc1, 0u64, 0u64) == "13"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO SelectTest(pk, f1) VALUES('200', 'a200')")?
+        let rc2 = lealone.sql.execute(mut db, mut s, "SELECT * FROM SelectTest")?
+        assert rc2.rows.len() == 14u64
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS SelectTest2")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS SelectTest2 AS SELECT * FROM SelectTest")?
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM SelectTest2")?
+        assert sel_text(c2, 0u64, 0u64) == "14"
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,129 @@
+namespace lealone.sql.tests;
+
+priv fn cs_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "inline and table-level UNIQUE constraints enforced" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("uniq1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE, code TEXT, UNIQUE (code))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (1, 'a@x', 'c1')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (2, 'b@x', 'c2')")?
+        let dup_email = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (3, 'a@x', 'c3')")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_email
+        let dup_code = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (4, 'd@x', 'c1')")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_code
+        let up_dup = try {
+            lealone.sql.execute(mut db, mut s, "UPDATE users SET email = 'b@x' WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert up_dup
+        let all = lealone.sql.execute(mut db, mut s, "SELECT id, email FROM users ORDER BY id")?
+        assert all.rows.len() == 2u64
+        assert cs_text(all, 0u64, 1u64) == "a@x"
+        lealone.sql.execute(mut db, mut s, "UPDATE users SET email = 'a2@x' WHERE id = 1")?
+        let after = lealone.sql.execute(mut db, mut s, "SELECT email FROM users WHERE id = 1")?
+        assert cs_text(after, 0u64, 0u64) == "a2@x"
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE users ADD COLUMN nickname TEXT UNIQUE")?
+        lealone.sql.execute(mut db, mut s, "UPDATE users SET nickname = 'u1' WHERE id = 1")?
+        let dup_nick = try {
+            lealone.sql.execute(mut db, mut s, "UPDATE users SET nickname = 'u1' WHERE id = 2")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_nick
+        db.close()
+    }
+}
+
+test "ConstraintUniqueTest ALTER TABLE ADD DROP named constraints" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cons_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS mytable")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS mytable (f1 int not null, f2 int not null, f3 int null)")?
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD CONSTRAINT IF NOT EXISTS c_unique PRIMARY KEY HASH(f1,f2)")?
+        let c1 = match db.find_constraint("c_unique") {
+            .Some(c) => c,
+            .None => fail lealone.common.not_found("missing c_unique"),
+        }
+        assert c1.table == "mytable" && c1.constraint_type == "PRIMARY KEY"
+        assert c1.columns.len() == 2u64 && c1.columns[0u64] == "f1" && c1.columns[1u64] == "f2"
+        assert db.table_constraints("mytable").len() == 1u64
+        lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(1, 9)")?
+        let dup1 = try {
+            lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(1, 9)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup1
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP CONSTRAINT IF EXISTS c_unique")?
+        assert db.find_constraint("c_unique") is .None
+        assert db.table_constraints("mytable").len() == 0u64
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD CONSTRAINT IF NOT EXISTS c_unique2 UNIQUE KEY INDEX(f1) NOCHECK")?
+        let c2 = match db.find_constraint("c_unique2") {
+            .Some(c) => c,
+            .None => fail lealone.common.not_found("missing c_unique2"),
+        }
+        assert c2.constraint_type == "UNIQUE" && c2.columns[0u64] == "f1"
+        lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(2, 9)")?
+        let dup2 = try {
+            lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(2, 10)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup2
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP CONSTRAINT IF EXISTS c_unique2")?
+        assert db.find_constraint("c_unique2") is .None
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS mytable")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS mytable (f1 int not null, f2 int not null, f3 int null)")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD CONSTRAINT IF NOT EXISTS c_unique3 UNIQUE KEY INDEX(f3) NOCHECK")?
+        let c3 = match db.find_constraint("c_unique3") {
+            .Some(c) => c,
+            .None => fail lealone.common.not_found("missing c_unique3"),
+        }
+        assert c3.constraint_type == "UNIQUE" && c3.columns[0u64] == "f3"
+        lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2,f3) values(10, 20, 30)")?
+        lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2,f3) values(100, 200, null)")?
+        lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2,f3) values(1000, 2000, 3000)")?
+        let dup3 = try {
+            lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2,f3) values(10000, 20000, 30)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup3
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP CONSTRAINT IF EXISTS c_unique3")?
+        assert db.find_constraint("c_unique3") is .None
+        assert db.table_constraints("mytable").len() == 0u64
+        db.close_session(mut s)
+        db.close()
+    }
+}

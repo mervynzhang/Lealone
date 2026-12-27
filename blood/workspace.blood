@@ -1,0 +1,3 @@
+Workspace {
+    members: ["common", "fs", "aose", "aote", "db", "sql", "net", "server", "client", "orm", "http", "agent", "slt", "demo"]
+}

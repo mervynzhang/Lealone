@@ -1,0 +1,1970 @@
+/// ORM model/table/property mapping and CRUD/query generation mirroring Lealone ORM Model.
+namespace lealone.orm;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ColumnKind {
+    Int,
+    Real,
+    Text,
+    Bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Property {
+    pub name: str,
+    pub kind: ColumnKind,
+    pub primary_key: bool,
+    pub nullable: bool,
+    pub sql_type: str,
+}
+
+pub fn Property.new(name: str, kind: ColumnKind, primary_key: bool, nullable: bool) -> Property {
+    Property { name: name.clone(), kind, primary_key, nullable, sql_type: "".clone() }
+}
+
+pub fn Property.with_sql_type(p: Property, sql_type: str) -> Property {
+    Property { name: p.name.clone(), kind: p.kind, primary_key: p.primary_key, nullable: p.nullable, sql_type: sql_type.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelTable {
+    pub name: str,
+    pub props: Vec<Property>,
+    pub json_format: str,
+}
+
+pub fn ModelTable.new(name: str, props: Vec<Property>) -> ModelTable {
+    ModelTable { name: name.clone(), props: props.clone(), json_format: "".clone() }
+}
+
+pub fn ModelTable.with_json_format(t: ModelTable, fmt: str) -> ModelTable {
+    ModelTable { name: t.name.clone(), props: t.props.clone(), json_format: fmt.clone() }
+}
+
+fn orm_kind_sql(kind: ColumnKind) -> str {
+    match kind {
+        ColumnKind.Int => "INT",
+        ColumnKind.Real => "DOUBLE",
+        ColumnKind.Text => "TEXT",
+        ColumnKind.Bool => "BOOL",
+    }
+}
+
+pub fn ModelTable.create_sql(t: ModelTable) -> str {
+    let out = "CREATE TABLE ${t.name} ("
+    let first = false
+    for i in 0..t.props.len() {
+        let p = t.props[i].clone()
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        let tsql = if p.sql_type.len() > 0u64 { p.sql_type.clone() } else { orm_kind_sql(p.kind) }
+        std.text.push(mut out, "${p.name} ${tsql}")
+        if p.primary_key { std.text.push(mut out, " PRIMARY KEY") }
+        if !p.nullable && !p.primary_key { std.text.push(mut out, " NOT NULL") }
+    }
+    std.text.push(mut out, ")")
+    out
+}
+
+pub fn ModelTable.primary_key_name(t: ModelTable) -> str {
+    for i in 0..t.props.len() {
+        if t.props[i].primary_key { return t.props[i].name.clone() }
+    }
+    ""
+}
+
+fn orm_prop_index(t: ModelTable, name: str) -> Option<u64> {
+    for i in 0..t.props.len() {
+        if t.props[i].name == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn orm_sql_literal(v: lealone.common.Value) -> str {
+    match v {
+        lealone.common.Value.Null => "NULL",
+        lealone.common.Value.Bool(b) => if b { "TRUE" } else { "FALSE" },
+        lealone.common.Value.Int(i) => {
+            let out = ""
+            std.text.push_i64(mut out, i)
+            out
+        },
+        lealone.common.Value.Real(f) => lealone.common.Value.to_text(lealone.common.Value.Real(f)),
+        lealone.common.Value.Decimal { .. } => lealone.common.decimal_to_text(v.clone()),
+        lealone.common.Value.Text(s) => {
+            let out = "'"
+            for i in 0..s.len() {
+                let b = s.byte(i)
+                if b == '\'' {
+                    std.text.push(mut out, "''")
+                } else {
+                    let one = std.bytes.Bytes.with_capacity(1u64)
+                    one.push_byte(b)
+                    std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+                }
+            }
+            std.text.push(mut out, "'")
+            out
+        },
+        lealone.common.Value.Bytes(bs) => {
+            let digits = "0123456789abcdef"
+            let out = "X'"
+            for i in 0..bs.len() {
+                let v = bs[i].to_u64()
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                one.push_byte(digits.byte(v >> 4u64))
+                one.push_byte(digits.byte(v & 15u64))
+                std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            }
+            std.text.push(mut out, "'")
+            out
+        },
+        lealone.common.Value.Enum { label, .. } => orm_sql_literal(lealone.common.Value.Text(label.clone())),
+        lealone.common.Value.Array(items) => {
+            let is_map = items.len() > 0u64
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    lealone.common.Value.Array(pair) => if pair.len() != 2u64 { is_map = false },
+                    _ => is_map = false,
+                }
+            }
+            let out = "("
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ", ") }
+                if is_map {
+                    match items[i].clone() {
+                        lealone.common.Value.Array(pair) => {
+                            std.text.push(mut out, orm_sql_literal(pair[0].clone()))
+                            std.text.push(mut out, ":")
+                            std.text.push(mut out, orm_sql_literal(pair[1].clone()))
+                        },
+                        _ => {},
+                    }
+                } else {
+                    std.text.push(mut out, orm_sql_literal(items[i].clone()))
+                }
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+    }
+}
+
+fn orm_json_value(v: lealone.common.Value) -> std.json.Value {
+    match v {
+        lealone.common.Value.Null => std.json.Value.Null,
+        lealone.common.Value.Bool(b) => std.json.Value.Bool { value: b },
+        lealone.common.Value.Int(i) => std.json.Value.from_i64(i),
+        lealone.common.Value.Real(f) => std.json.Value.from_f64(f),
+        lealone.common.Value.Decimal { .. } => std.json.Value.Str { value: lealone.common.decimal_to_text(v.clone()) },
+        lealone.common.Value.Text(s) => std.json.Value.Str { value: s.clone() },
+        lealone.common.Value.Enum { label, .. } => std.json.Value.Str { value: label.clone() },
+        lealone.common.Value.Bytes(bs) => {
+            let digits = "0123456789abcdef"
+            let out = ""
+            for i in 0..bs.len() {
+                let v = bs[i].to_u64()
+                let one = std.bytes.Bytes.with_capacity(2u64)
+                one.push_byte(digits.byte(v >> 4u64))
+                one.push_byte(digits.byte(v & 15u64))
+                std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            }
+            std.json.Value.Str { value: out }
+        },
+        lealone.common.Value.Array(items) => {
+            let arr: Vec<std.json.Value> = Vec.new()
+            for i in 0..items.len() { arr.push(orm_json_value(items[i].clone())) }
+            lealone.orm.json.json_array(arr)
+        },
+    }
+}
+
+fn orm_from_json_any(v: std.json.Value) -> lealone.common.Value {
+    match v {
+        std.json.Value.Null => lealone.common.Value.Null,
+        std.json.Value.Str { value } => lealone.common.Value.Text(value.clone()),
+        std.json.Value.Number { value } => {
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(value.text.clone())?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+            match parsed {
+                .Some(i) => lealone.common.Value.Int(i),
+                .None => lealone.common.Value.Real(std.num.parse_f64(value.text.clone()) ?? 0.0f64),
+            }
+        },
+        std.json.Value.Bool { value } => lealone.common.Value.Bool(value),
+        std.json.Value.List { items } => {
+            let out: Vec<lealone.common.Value> = Vec.new()
+            for i in 0..items.len() { out.push(orm_from_json_any(items.get(i).clone())) }
+            lealone.common.Value.Array(out)
+        },
+        std.json.Value.Object { keys, values } => {
+            let out: Vec<lealone.common.Value> = Vec.new()
+            for i in 0..keys.len() {
+                let pair: Vec<lealone.common.Value> = Vec.new()
+                pair.push(lealone.common.Value.Text(keys.get(i).clone()))
+                if i < values.len() { pair.push(orm_from_json_any(values.get(i).clone())) } else { pair.push(lealone.common.Value.Null) }
+                out.push(lealone.common.Value.Array(pair))
+            }
+            lealone.common.Value.Array(out)
+        },
+    }
+}
+
+fn orm_hex_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    let digits = "0123456789abcdef"
+    while i + 1u64 < s.len() {
+        let hi = orm_hex_nibble(s.byte(i), digits)
+        let lo = orm_hex_nibble(s.byte(i + 1u64), digits)
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+fn orm_hex_nibble(b: u8, digits: str) -> u8 {
+    let low = if b >= 'A' && b <= 'F' { b + 32u8 } else { b }
+    for i in 0..16u64 {
+        if digits.byte(i) == low { return i.to_u8() }
+    }
+    0u8
+}
+
+fn orm_spec_is_bytes_spec(spec: str) -> bool {
+    let low = ""
+    for i in 0..spec.len() {
+        let b = spec.byte(i)
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        if b >= 'A' && b <= 'Z' { one.push_byte(b + 32u8) } else { one.push_byte(b) }
+        std.text.push(mut low, std.bytes.to_str(one.view_of()) ?? "")
+    }
+    low.contains("binary") || low.contains("blob") || low.contains("bytea")
+}
+
+fn orm_from_json_value(kind: ColumnKind, spec: str, v: std.json.Value) -> lealone.common.Value {
+    match v.clone() {
+        std.json.Value.List { .. } => orm_from_json_any(v.clone()),
+        std.json.Value.Object { .. } => orm_from_json_any(v.clone()),
+        std.json.Value.Null => lealone.common.Value.Null,
+        std.json.Value.Str { value } => if orm_spec_is_bytes_spec(spec.clone()) {
+            lealone.common.Value.Bytes(orm_hex_decode(value.clone()))
+        } else { match kind {
+            ColumnKind.Int => {
+                let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(value.clone())?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+                match parsed { .Some(i) => lealone.common.Value.Int(i), .None => lealone.common.Value.Text(value.clone()) }
+            },
+            _ => lealone.common.Value.Text(value.clone()),
+        } },
+        std.json.Value.Number { value } => match kind {
+            ColumnKind.Int => {
+                let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(value.text.clone())?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+                match parsed { .Some(i) => lealone.common.Value.Int(i), .None => lealone.common.Value.Real(std.num.parse_f64(value.text.clone()) ?? 0.0f64) }
+            },
+            _ => lealone.common.Value.Real(std.num.parse_f64(value.text.clone()) ?? 0.0f64),
+        },
+        std.json.Value.Bool { value } => lealone.common.Value.Bool(value),
+    }
+}
+
+enum OrmCond {
+    Cmp { name: str, op: str, value: lealone.common.Value },
+    Ieq { name: str, value: str },
+    Like { name: str, pattern: str, ci: bool, regexp: bool, negated: bool },
+    InVals { name: str, values: Vec<lealone.common.Value>, negated: bool },
+    ArrayLen { name: str, op: str, n: i64 },
+    ArrayContains { name: str, values: Vec<lealone.common.Value>, negated: bool },
+    Not { inner: std.Box<OrmCond> },
+    And { left: std.Box<OrmCond>, right: std.Box<OrmCond> },
+    Or { left: std.Box<OrmCond>, right: std.Box<OrmCond> },
+}
+
+struct OrmCondFrame {
+    cond: Option<OrmCond>,
+    next_or: bool,
+    next_not: bool,
+}
+
+pub struct OrmModel {
+    pub table: ModelTable,
+    pub values: Vec<lealone.common.Value>,
+    pub model_type: i64,
+    priv filters: Vec<(str, str, lealone.common.Value)>,
+    priv orders: Vec<(str, bool)>,
+    priv limit_n: Option<u64>,
+    priv offset_n: u64,
+    priv cond: Option<OrmCond>,
+    priv next_or: bool,
+    priv next_not: bool,
+    priv frames: Vec<OrmCondFrame>,
+    priv having_cond: Option<OrmCond>,
+    priv select_cols: Vec<str>,
+    priv group_cols: Vec<str>,
+    pub row_id: Option<i64>,
+    priv set_fields: Vec<str>,
+}
+
+pub fn OrmModel.new(t: ModelTable) -> OrmModel {
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..t.props.len() { vals.push(lealone.common.Value.Null) }
+    OrmModel {
+        table: t.clone(),
+        values: vals,
+        model_type: 0i64,
+        filters: Vec.new(),
+        orders: Vec.new(),
+        limit_n: Option.None,
+        offset_n: 0u64,
+        cond: Option.None,
+        next_or: false,
+        next_not: false,
+        frames: Vec.new(),
+        having_cond: Option.None,
+        select_cols: Vec.new(),
+        group_cols: Vec.new(),
+        row_id: Option.None,
+        set_fields: Vec.new(),
+    }
+}
+
+pub fn OrmModel.set(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    let out = m.clone()
+    match orm_prop_index(out.table.clone(), name.clone()) {
+        .Some(idx) => out.values[idx] = value.clone(),
+        .None => {},
+    }
+    let found = false
+    for i in 0..out.set_fields.len() {
+        if orm_eq_ci_str(out.set_fields[i].clone(), name.clone()) { found = true }
+    }
+    if !found {
+        let sf = out.set_fields.clone()
+        sf.push(name.clone())
+        out.set_fields = sf
+    }
+    out
+}
+
+pub fn OrmModel.row_id(m: OrmModel) -> Option<i64> {
+    m.row_id.clone()
+}
+
+pub fn OrmModel.with_row_id(m: OrmModel, id: i64) -> OrmModel {
+    let out = m.clone()
+    out.row_id = Option.Some(id)
+    out
+}
+
+pub fn OrmModel.where_row_id(m: OrmModel, id: i64) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: "_rowid_".clone(), op: "=".clone(), value: lealone.common.Value.Int(id) })
+}
+
+pub fn OrmModel.set_fields_count(m: OrmModel) -> u64 {
+    m.set_fields.len()
+}
+
+pub fn OrmModel.get(m: OrmModel, name: str) -> lealone.common.Value {
+    match orm_prop_index(m.table.clone(), name) {
+        .Some(idx) => if idx < m.values.len() { m.values[idx].clone() } else { lealone.common.Value.Null },
+        .None => lealone.common.Value.Null,
+    }
+}
+
+pub fn OrmModel.where_eq(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    let out = m.clone()
+    let flts = out.filters.clone()
+    flts.push((name.clone(), "=".clone(), value.clone()))
+    out.filters = flts
+    out
+}
+
+pub fn OrmModel.where_in(m: OrmModel, name: str, values: Vec<lealone.common.Value>) -> OrmModel {
+    let out = m.clone()
+    let arr: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..values.len() { arr.push(values[i].clone()) }
+    let flts = out.filters.clone()
+    flts.push((name.clone(), "IN".clone(), lealone.common.Value.Array(arr)))
+    out.filters = flts
+    out
+}
+
+pub fn OrmModel.where_op(m: OrmModel, name: str, op: str, value: lealone.common.Value) -> OrmModel {
+    let out = m.clone()
+    let flts = out.filters.clone()
+    flts.push((name.clone(), op.clone(), value.clone()))
+    out.filters = flts
+    out
+}
+
+pub fn OrmModel.where_is_null(m: OrmModel, name: str) -> OrmModel {
+    OrmModel.where_op(m, name, "IS NULL".clone(), lealone.common.Value.Null)
+}
+
+pub fn OrmModel.where_is_not_null(m: OrmModel, name: str) -> OrmModel {
+    OrmModel.where_op(m, name, "IS NOT NULL".clone(), lealone.common.Value.Null)
+}
+
+pub fn OrmModel.where(m: OrmModel) -> OrmModel {
+    m.clone()
+}
+
+pub fn OrmModel.and(m: OrmModel) -> OrmModel {
+    let out = m.clone()
+    out.next_or = false
+    out
+}
+
+pub fn OrmModel.or(m: OrmModel) -> OrmModel {
+    let out = m.clone()
+    out.next_or = true
+    out
+}
+
+pub fn OrmModel.not(m: OrmModel) -> OrmModel {
+    let out = m.clone()
+    out.next_not = !out.next_not
+    out
+}
+
+pub fn OrmModel.lp(m: OrmModel) -> OrmModel {
+    let out = m.clone()
+    let fs = out.frames.clone()
+    fs.push(OrmCondFrame { cond: out.cond.clone(), next_or: out.next_or, next_not: out.next_not })
+    out.frames = fs
+    out.cond = Option.None
+    out.next_or = false
+    out.next_not = false
+    out
+}
+
+pub fn OrmModel.rp(m: OrmModel) -> OrmModel {
+    let out = m.clone()
+    if out.frames.len() == 0u64 { return out }
+    let fi = out.frames.len() - 1u64
+    let frame = out.frames[fi].clone()
+    let fs = out.frames.clone()
+    let _ = fs.try_remove(fi)
+    out.frames = fs
+    let child = match out.cond.clone() {
+        .Some(c) => c,
+        .None => return out,
+    }
+    let c2 = if frame.next_not {
+        OrmCond.Not { inner: std.Box.new(child.clone()) }
+    } else {
+        child.clone()
+    }
+    match frame.cond.clone() {
+        .None => out.cond = Option.Some(c2),
+        .Some(prev) => {
+            if frame.next_or {
+                out.cond = Option.Some(OrmCond.Or { left: std.Box.new(move prev), right: std.Box.new(move c2) })
+            } else {
+                out.cond = Option.Some(OrmCond.And { left: std.Box.new(move prev), right: std.Box.new(move c2) })
+            }
+        },
+    }
+    out.next_or = false
+    out.next_not = false
+    out
+}
+
+fn orm_cond_apply(m: OrmModel, c: OrmCond) -> OrmModel {
+    let out = m.clone()
+    let c2 = if out.next_not {
+        OrmCond.Not { inner: std.Box.new(c.clone()) }
+    } else {
+        c.clone()
+    }
+    match out.cond.clone() {
+        .None => out.cond = Option.Some(c2),
+        .Some(prev) => {
+            if out.next_or {
+                out.cond = Option.Some(OrmCond.Or { left: std.Box.new(move prev), right: std.Box.new(move c2) })
+            } else {
+                out.cond = Option.Some(OrmCond.And { left: std.Box.new(move prev), right: std.Box.new(move c2) })
+            }
+        },
+    }
+    out.next_or = false
+    out.next_not = false
+    out
+}
+
+pub fn OrmModel.eq(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: name.clone(), op: "=".clone(), value: value.clone() })
+}
+
+pub fn OrmModel.ne(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: name.clone(), op: "<>".clone(), value: value.clone() })
+}
+
+pub fn OrmModel.gt(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: name.clone(), op: ">".clone(), value: value.clone() })
+}
+
+pub fn OrmModel.ge(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: name.clone(), op: ">=".clone(), value: value.clone() })
+}
+
+pub fn OrmModel.lt(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: name.clone(), op: "<".clone(), value: value.clone() })
+}
+
+pub fn OrmModel.le(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Cmp { name: name.clone(), op: "<=".clone(), value: value.clone() })
+}
+
+pub fn OrmModel.ieq(m: OrmModel, name: str, value: str) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Ieq { name: name.clone(), value: value.clone() })
+}
+
+pub fn OrmModel.like(m: OrmModel, name: str, pattern: str) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Like { name: name.clone(), pattern: pattern.clone(), ci: false, regexp: false, negated: false })
+}
+
+pub fn OrmModel.ilike(m: OrmModel, name: str, pattern: str) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Like { name: name.clone(), pattern: pattern.clone(), ci: true, regexp: false, negated: false })
+}
+
+pub fn OrmModel.starts_with(m: OrmModel, name: str, value: str) -> OrmModel {
+    OrmModel.like(m, name, "${value}%")
+}
+
+pub fn OrmModel.istarts_with(m: OrmModel, name: str, value: str) -> OrmModel {
+    OrmModel.ilike(m, name, "${value}%")
+}
+
+pub fn OrmModel.ends_with(m: OrmModel, name: str, value: str) -> OrmModel {
+    OrmModel.like(m, name, "%${value}")
+}
+
+pub fn OrmModel.iends_with(m: OrmModel, name: str, value: str) -> OrmModel {
+    OrmModel.ilike(m, name, "%${value}")
+}
+
+pub fn OrmModel.contains(m: OrmModel, name: str, value: str) -> OrmModel {
+    OrmModel.like(m, name, "%${value}%")
+}
+
+pub fn OrmModel.icontains(m: OrmModel, name: str, value: str) -> OrmModel {
+    OrmModel.ilike(m, name, "%${value}%")
+}
+
+pub fn OrmModel.match_regex(m: OrmModel, name: str, pattern: str) -> OrmModel {
+    orm_cond_apply(m, OrmCond.Like { name: name.clone(), pattern: pattern.clone(), ci: false, regexp: true, negated: false })
+}
+
+pub fn OrmModel.in_values(m: OrmModel, name: str, values: Vec<lealone.common.Value>) -> OrmModel {
+    orm_cond_apply(m, OrmCond.InVals { name: name.clone(), values: values.clone(), negated: false })
+}
+
+pub fn OrmModel.not_in_values(m: OrmModel, name: str, values: Vec<lealone.common.Value>) -> OrmModel {
+    orm_cond_apply(m, OrmCond.InVals { name: name.clone(), values: values.clone(), negated: true })
+}
+
+pub fn OrmModel.array_is_empty(m: OrmModel, name: str) -> OrmModel {
+    orm_cond_apply(m, OrmCond.ArrayLen { name: name.clone(), op: "=".clone(), n: 0i64 })
+}
+
+pub fn OrmModel.array_is_not_empty(m: OrmModel, name: str) -> OrmModel {
+    orm_cond_apply(m, OrmCond.ArrayLen { name: name.clone(), op: ">".clone(), n: 0i64 })
+}
+
+pub fn OrmModel.array_contains(m: OrmModel, name: str, values: Vec<lealone.common.Value>) -> OrmModel {
+    orm_cond_apply(m, OrmCond.ArrayContains { name: name.clone(), values: values.clone(), negated: false })
+}
+
+pub fn OrmModel.array_not_contains(m: OrmModel, name: str, values: Vec<lealone.common.Value>) -> OrmModel {
+    orm_cond_apply(m, OrmCond.ArrayContains { name: name.clone(), values: values.clone(), negated: true })
+}
+
+pub fn OrmModel.select_cols(m: OrmModel, cols: Vec<str>) -> OrmModel {
+    let out = m.clone()
+    out.select_cols = cols.clone()
+    out
+}
+
+pub fn OrmModel.group_by(m: OrmModel, cols: Vec<str>) -> OrmModel {
+    let out = m.clone()
+    out.group_cols = cols.clone()
+    out
+}
+
+pub fn OrmModel.having_eq(m: OrmModel, name: str, value: lealone.common.Value) -> OrmModel {
+    let out = m.clone()
+    out.having_cond = Option.Some(OrmCond.Cmp { name: name.clone(), op: "=".clone(), value: value.clone() })
+    out
+}
+
+pub fn OrmModel.order_by(m: OrmModel, name: str, descending: bool) -> OrmModel {
+    let out = m.clone()
+    let ords = out.orders.clone()
+    ords.push((name.clone(), descending))
+    out.orders = ords
+    out
+}
+
+pub fn OrmModel.limit(m: OrmModel, n: u64) -> OrmModel {
+    let out = m.clone()
+    out.limit_n = Option.Some(n)
+    out
+}
+
+pub fn OrmModel.offset(m: OrmModel, n: u64) -> OrmModel {
+    let out = m.clone()
+    out.offset_n = n
+    out
+}
+
+pub fn OrmModel.as_dao(m: OrmModel) -> OrmModel {
+    let out = m.clone()
+    out.model_type = 1i64
+    out
+}
+
+pub fn OrmModel.is_dao(m: OrmModel) -> bool {
+    m.model_type > 0i64
+}
+
+pub fn OrmModel.model_type(m: OrmModel) -> i64 {
+    m.model_type
+}
+
+pub fn OrmModel.to_json_with_format(m: OrmModel, f: lealone.orm.json.JsonFormat) -> str {
+    let ob = std.json.object()
+    if lealone.orm.json.JsonFormat.includes_internal_fields(f.clone()) {
+        ob.push("modelType".clone(), std.json.Value.from_i64(m.model_type))
+    }
+    for i in 0..m.table.props.len() {
+        let p = m.table.props[i].clone()
+        let v = if i < m.values.len() { m.values[i].clone() } else { lealone.common.Value.Null }
+        let key = lealone.orm.json.JsonFormat.convert_name(f.clone(), p.name.clone())
+        ob.push(key, orm_json_value(v))
+    }
+    std.json.encode(ob.finish())
+}
+
+fn orm_table_format(t: ModelTable) -> lealone.orm.json.JsonFormat {
+    if t.json_format == "lower_underscore_format" {
+        lealone.orm.json.JsonFormat.lower_underscore_format()
+    } else if t.json_format == "frontend_format" {
+        lealone.orm.json.JsonFormat.frontend_format()
+    } else {
+        lealone.orm.json.JsonFormat.default_format()
+    }
+}
+
+pub fn OrmModel.to_json(m: OrmModel) -> str {
+    let f = orm_table_format(m.table.clone())
+    OrmModel.to_json_with_format(m, f)
+}
+
+pub fn OrmModel.from_json_with_format(
+    t: ModelTable,
+    text: str,
+    f: lealone.orm.json.JsonFormat,
+) -> OrmModel fails { lealone.common.DbError } {
+    let j = lealone.orm.json.json_decode(text)?
+    let m = OrmModel.new(t.clone())
+    match j {
+        std.json.Value.Object { keys, values } => {
+            for k in 0..keys.len() {
+                if k < values.len() && keys.get(k) == "modelType" {
+                    match lealone.orm.json.json_i64(values.get(k).clone()) {
+                        Option.Some(mt) => m.model_type = mt,
+                        Option.None => {},
+                    }
+                }
+            }
+            for i in 0..t.props.len() {
+                let p = t.props[i].clone()
+                let want = lealone.orm.json.JsonFormat.convert_name(f.clone(), p.name.clone())
+                for k in 0..keys.len() {
+                    if k < values.len() && keys.get(k) == want {
+                        let v = orm_from_json_value(p.kind, p.sql_type.clone(), values.get(k).clone())
+                        match orm_prop_index(t.clone(), p.name.clone()) {
+                            .Some(idx) => m.values[idx] = v,
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    m
+}
+
+pub fn OrmModel.from_json(t: ModelTable, text: str) -> OrmModel fails { lealone.common.DbError } {
+    let f = orm_table_format(t.clone())
+    OrmModel.from_json_with_format(t, text, f)?
+}
+
+pub fn OrmModel.encode_with_format(m: OrmModel, f: lealone.orm.json.JsonFormat) -> str {
+    OrmModel.to_json_with_format(m, f)
+}
+
+pub fn OrmModel.decode_with_format(
+    t: ModelTable,
+    text: str,
+    f: lealone.orm.json.JsonFormat,
+) -> OrmModel fails { lealone.common.DbError } {
+    OrmModel.from_json_with_format(t, text, f)?
+}
+
+pub fn OrmModel.encode(m: OrmModel) -> str {
+    OrmModel.to_json(m)
+}
+
+pub fn OrmModel.decode(t: ModelTable, text: str) -> OrmModel fails { lealone.common.DbError } {
+    OrmModel.from_json(t, text)?
+}
+
+pub fn OrmModel.insert_sql(m: OrmModel) -> str {
+    let out = "INSERT INTO ${m.table.name} ("
+    for i in 0..m.table.props.len() {
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        std.text.push(mut out, m.table.props[i].name.clone())
+    }
+    std.text.push(mut out, ") VALUES (")
+    for i in 0..m.table.props.len() {
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        let v = if i < m.values.len() { m.values[i].clone() } else { lealone.common.Value.Null }
+        std.text.push(mut out, orm_sql_literal(v))
+    }
+    std.text.push(mut out, ")")
+    out
+}
+
+pub fn OrmModel.update_sql(m: OrmModel, key_name: str, key_value: lealone.common.Value) -> str {
+    let out = "UPDATE ${m.table.name} SET "
+    let first = true
+    for i in 0..m.table.props.len() {
+        let p = m.table.props[i].clone()
+        if p.name == key_name { continue }
+        if !first { std.text.push(mut out, ", ") }
+        first = false
+        let v = if i < m.values.len() { m.values[i].clone() } else { lealone.common.Value.Null }
+        std.text.push(mut out, "${p.name} = ${orm_sql_literal(v)}")
+    }
+    std.text.push(mut out, " WHERE ${key_name} = ${orm_sql_literal(key_value)}")
+    out
+}
+
+pub fn OrmModel.delete_sql(m: OrmModel, key_name: str, key_value: lealone.common.Value) -> str {
+    "DELETE FROM ${m.table.name} WHERE ${key_name} = ${orm_sql_literal(key_value)}"
+}
+
+fn orm_cond_sql(c: OrmCond) -> str {
+    match c.clone() {
+        OrmCond.Cmp { name, op, value } => "${name} ${op} ${orm_sql_literal(value.clone())}",
+        OrmCond.Ieq { name, value } => "UPPER(${name}) = UPPER(${orm_sql_literal(lealone.common.Value.Text(value.clone()))})",
+        OrmCond.Like { name, pattern, ci, regexp, negated } => {
+            let lit = orm_sql_literal(lealone.common.Value.Text(pattern.clone()))
+            let cond = if regexp {
+                "REGEXP_MATCH(${name}, ${lit})".clone()
+            } else if ci {
+                "LIKE_CS(UPPER(${name}), UPPER(${lit}))".clone()
+            } else {
+                "LIKE_CS(${name}, ${lit})".clone()
+            }
+            if negated { "NOT (${cond})".clone() } else { cond }
+        },
+        OrmCond.InVals { name, values, negated } => {
+            if values.len() == 0u64 {
+                if negated { "1 = 1".clone() } else { "1 = 0".clone() }
+            } else {
+                let out = "${name} IN ("
+                for i in 0..values.len() {
+                    if i > 0u64 { std.text.push(mut out, ", ") }
+                    std.text.push(mut out, orm_sql_literal(values[i].clone()))
+                }
+                std.text.push(mut out, ")")
+                if negated { "NOT (${out})".clone() } else { out }
+            }
+        },
+        OrmCond.ArrayLen { name, op, n } => {
+            let ns = ""
+            std.text.push_i64(mut ns, n)
+            "ARRAY_LENGTH(${name}) ${op} ${ns}".clone()
+        },
+        OrmCond.ArrayContains { name, values, negated } => {
+            let out = "ARRAY_CONTAINS(${name}, ("
+            for i in 0..values.len() {
+                if i > 0u64 { std.text.push(mut out, ", ") }
+                std.text.push(mut out, orm_sql_literal(values[i].clone()))
+            }
+            std.text.push(mut out, "))")
+            if negated { "NOT (${out})".clone() } else { out }
+        },
+        OrmCond.Not { inner } => {
+            let sub = orm_cond_sql(std.Box.get(inner).clone())
+            "NOT (${sub})".clone()
+        },
+        OrmCond.And { left, right } => {
+            let l = orm_cond_sql(std.Box.get(left).clone())
+            let r = orm_cond_sql(std.Box.get(right).clone())
+            "(${l} AND ${r})".clone()
+        },
+        OrmCond.Or { left, right } => {
+            let l = orm_cond_sql(std.Box.get(left).clone())
+            let r = orm_cond_sql(std.Box.get(right).clone())
+            "(${l} OR ${r})".clone()
+        },
+    }
+}
+
+fn orm_filter_sql(f: (str, str, lealone.common.Value)) -> str {
+    let out = ""
+    if f.1 == "IN" {
+        std.text.push(mut out, "${f.0} IN (")
+        match f.2 {
+            lealone.common.Value.Array(parts) => {
+                for pi in 0..parts.len() {
+                    if pi > 0u64 { std.text.push(mut out, ", ") }
+                    std.text.push(mut out, orm_sql_literal(parts[pi].clone()))
+                }
+            },
+            _ => std.text.push(mut out, orm_sql_literal(f.2.clone())),
+        }
+        std.text.push(mut out, ")")
+    } else if f.1 == "IS NULL" || f.1 == "IS NOT NULL" {
+        std.text.push(mut out, "${f.0} ${f.1}")
+    } else {
+        std.text.push(mut out, "${f.0} ${f.1} ${orm_sql_literal(f.2)}")
+    }
+    out
+}
+
+pub fn OrmModel.select_sql(m: OrmModel) -> str {
+    let out = "SELECT "
+    if m.select_cols.len() > 0u64 {
+        for i in 0..m.select_cols.len() {
+            if i > 0u64 { std.text.push(mut out, ", ") }
+            std.text.push(mut out, m.select_cols[i].clone())
+        }
+    } else {
+        for i in 0..m.table.props.len() {
+            if i > 0u64 { std.text.push(mut out, ", ") }
+            std.text.push(mut out, m.table.props[i].name.clone())
+        }
+    }
+    std.text.push(mut out, ", _rowid_")
+    std.text.push(mut out, " FROM ${m.table.name}")
+    let have_where = false
+    if m.filters.len() > 0u64 {
+        std.text.push(mut out, " WHERE ")
+        have_where = true
+        for i in 0..m.filters.len() {
+            if i > 0u64 { std.text.push(mut out, " AND ") }
+            std.text.push(mut out, orm_filter_sql(m.filters[i].clone()))
+        }
+    }
+    match m.cond.clone() {
+        .Some(c) => {
+            if have_where { std.text.push(mut out, " AND ") } else {
+                std.text.push(mut out, " WHERE ")
+                have_where = true
+            }
+            std.text.push(mut out, "(")
+            std.text.push(mut out, orm_cond_sql(c))
+            std.text.push(mut out, ")")
+        },
+        .None => {},
+    }
+    if m.group_cols.len() > 0u64 {
+        std.text.push(mut out, " GROUP BY ")
+        for i in 0..m.group_cols.len() {
+            if i > 0u64 { std.text.push(mut out, ", ") }
+            std.text.push(mut out, m.group_cols[i].clone())
+        }
+        match m.having_cond.clone() {
+            .Some(hc) => {
+                std.text.push(mut out, " HAVING ")
+                std.text.push(mut out, orm_cond_sql(hc))
+            },
+            .None => {},
+        }
+    }
+    if m.orders.len() > 0u64 {
+        std.text.push(mut out, " ORDER BY ")
+        for i in 0..m.orders.len() {
+            if i > 0u64 { std.text.push(mut out, ", ") }
+            let o = m.orders[i].clone()
+            std.text.push(mut out, o.0.clone())
+            if o.1 { std.text.push(mut out, " DESC") }
+        }
+    }
+    match m.limit_n {
+        .Some(l) => {
+            std.text.push(mut out, " LIMIT ")
+            std.text.push_u64(mut out, l)
+            if m.offset_n > 0u64 {
+                std.text.push(mut out, " OFFSET ")
+                std.text.push_u64(mut out, m.offset_n)
+            }
+        },
+        .None => {
+            if m.offset_n > 0u64 {
+                std.text.push(mut out, " OFFSET ")
+                std.text.push_u64(mut out, m.offset_n)
+            }
+        },
+    }
+    out
+}
+
+fn orm_eq_ci_str(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+fn orm_prop_name_index(t: ModelTable, name: str) -> Option<u64> {
+    match orm_prop_index(t.clone(), name.clone()) {
+        .Some(i) => return Option.Some(i),
+        .None => {},
+    }
+    for i in 0..t.props.len() {
+        if orm_eq_ci_str(t.props[i].name.clone(), name.clone()) { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn orm_model_from_row_cols(t: ModelTable, columns: Vec<str>, row: lealone.db.Row) -> OrmModel {
+    let m = OrmModel.new(t.clone())
+    for ci in 0..columns.len() {
+        if ci >= row.values.len() { continue }
+        if columns[ci] == "_rowid_" {
+            match row.values[ci].as_i64() {
+                Option.Some(id) => m.row_id = Option.Some(id),
+                Option.None => {},
+            }
+            continue
+        }
+        match orm_prop_name_index(t.clone(), columns[ci].clone()) {
+            .Some(idx) => m.values[idx] = row.values[ci].clone(),
+            .None => {},
+        }
+    }
+    m
+}
+
+fn orm_where_condition(m: OrmModel) -> str {
+    let out = ""
+    let have = false
+    for i in 0..m.filters.len() {
+        if have { std.text.push(mut out, " AND ") }
+        std.text.push(mut out, orm_filter_sql(m.filters[i].clone()))
+        have = true
+    }
+    match m.cond.clone() {
+        .Some(c) => {
+            if have { std.text.push(mut out, " AND ") }
+            std.text.push(mut out, "(")
+            std.text.push(mut out, orm_cond_sql(c))
+            std.text.push(mut out, ")")
+        },
+        .None => {},
+    }
+    out
+}
+
+fn orm_set_clause(m: OrmModel) -> str {
+    let out = ""
+    let first = true
+    for i in 0..m.set_fields.len() {
+        let fname = m.set_fields[i].clone()
+        match orm_prop_index(m.table.clone(), fname.clone()) {
+            .Some(idx) => {
+                if !first { std.text.push(mut out, ", ") }
+                first = false
+                let v = if idx < m.values.len() { m.values[idx].clone() } else { lealone.common.Value.Null }
+                std.text.push(mut out, "${fname} = ${orm_sql_literal(v)}")
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn orm_partial_update_sql(m: OrmModel, key_name: str, key_value: lealone.common.Value) -> str {
+    let body = orm_set_clause(m.clone())
+    if body.len() == 0u64 { return "".clone() }
+    "UPDATE ${m.table.name} SET ${body} WHERE ${key_name} = ${orm_sql_literal(key_value)}"
+}
+
+pub fn OrmModel.insert(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if m.model_type > 0i64 { fail lealone.common.unsupported("insert is not allowed on dao model") }
+    lealone.sql.execute(mut db, mut s, OrmModel.insert_sql(m))?
+}
+
+pub fn OrmModel.insert_tracked(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> (OrmModel, i64) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = OrmModel.insert(m.clone(), mut db, mut s)?
+    let r = lealone.sql.execute(mut db, mut s, "SELECT _rowid_ FROM ${m.table.name}")?
+    let best = -1i64
+    for i in 0..r.rows.len() {
+        if r.rows[i].values.len() > 0u64 {
+            match r.rows[i].values[0u64].as_i64() {
+                Option.Some(v) => if v > best { best = v },
+                Option.None => {},
+            }
+        }
+    }
+    let out = m.clone()
+    if best >= 0i64 { out.row_id = Option.Some(best) }
+    (out, best)
+}
+
+pub fn OrmModel.find(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> Vec<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let res = lealone.sql.execute(mut db, mut s, OrmModel.select_sql(m.clone()))?
+    let out: Vec<OrmModel> = Vec.new()
+    for i in 0..res.rows.len() {
+        out.push(orm_model_from_row_cols(m.table.clone(), res.columns.clone(), res.rows[i].clone()))
+    }
+    out
+}
+
+pub fn OrmModel.find_first(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> Option<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let rows = OrmModel.find(OrmModel.limit(m, 1u64), mut db, mut s)?
+    if rows.len() == 0u64 { Option.None } else { Option.Some(rows[0].clone()) }
+}
+
+pub fn OrmModel.find_array(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let rows = OrmModel.find(m, mut db, mut s)?
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..rows.len() {
+        vals.push(lealone.common.Value.Text(OrmModel.encode(rows[i].clone())))
+    }
+    lealone.common.Value.Array(vals)
+}
+
+pub fn OrmModel.check_dao(m: OrmModel, op: str) -> () fails { lealone.common.DbError } {
+    if m.model_type <= 0i64 { fail lealone.common.unsupported("${op} requires dao model") }
+}
+
+pub fn OrmModel.find_list_dao(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> Vec<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    OrmModel.check_dao(m.clone(), "findList".clone())?
+    OrmModel.find(m, mut db, mut s)?
+}
+
+pub fn OrmModel.find_one_dao(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> Option<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    OrmModel.check_dao(m.clone(), "findOne".clone())?
+    OrmModel.find_first(m, mut db, mut s)?
+}
+
+pub fn OrmModel.find_count_dao(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    OrmModel.check_dao(m.clone(), "findCount".clone())?
+    OrmModel.count(m, mut db, mut s)?
+}
+
+pub fn OrmModel.update_by_id(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session, key_name: str, key_value: lealone.common.Value) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, OrmModel.update_sql(m, key_name, key_value))?
+}
+
+pub fn OrmModel.update(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if m.set_fields.len() == 0u64 { return 0u64 }
+    let key_name = match m.row_id {
+        Option.Some(_) => "_rowid_".clone(),
+        Option.None => ModelTable.primary_key_name(m.table.clone()),
+    }
+    let key_value = match m.row_id {
+        Option.Some(id) => lealone.common.Value.Int(id),
+        Option.None => OrmModel.get(m.clone(), key_name.clone()),
+    }
+    if key_name.len() == 0u64 || key_value.is_null() {
+        fail lealone.common.constraint("update requires primary key or rowid")
+    }
+    let none_cur: Option<OrmModel> = Option.None
+    let cur: Option<OrmModel> = if key_name == "_rowid_" {
+        match m.row_id {
+            Option.Some(id) => OrmModel.find_first(OrmModel.where_row_id(OrmModel.new(m.table.clone()), id), mut db, mut s)?,
+            Option.None => none_cur.clone(),
+        }
+    } else {
+        ModelTable.find_by_id(m.table.clone(), mut db, mut s, key_value.clone())?
+    }
+    match cur {
+        .Some(cu) => {
+            let same = true
+            for i in 0..m.set_fields.len() {
+                let fname = m.set_fields[i].clone()
+                let a = OrmModel.get(cu.clone(), fname.clone())
+                let b = OrmModel.get(m.clone(), fname)
+                if a != b { same = false }
+            }
+            if same { return 0u64 }
+        },
+        .None => {},
+    }
+    let sql = orm_partial_update_sql(m, key_name, key_value)
+    if sql.len() == 0u64 { return 0u64 }
+    lealone.sql.execute(mut db, mut s, sql)?.changes
+}
+
+pub fn OrmModel.delete_row(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    match m.row_id {
+        Option.Some(id) => lealone.sql.execute(mut db, mut s, "DELETE FROM ${m.table.name} WHERE _rowid_ = ${id}")?.changes,
+        Option.None => {
+            let pk = ModelTable.primary_key_name(m.table.clone())
+            if pk.len() == 0u64 { fail lealone.common.constraint("delete requires primary key or rowid") }
+            let key = OrmModel.get(m.clone(), pk.clone())
+            if key.is_null() { fail lealone.common.constraint("delete requires primary key or rowid") }
+            OrmModel.delete_by_id(m, mut db, mut s, pk, key)?.changes
+        },
+    }
+}
+
+pub fn OrmModel.update_matching(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let cond = orm_where_condition(m.clone())
+    if cond.len() == 0u64 || m.set_fields.len() == 0u64 { return 0u64 }
+    let body = orm_set_clause(m.clone())
+    if body.len() == 0u64 { return 0u64 }
+    let sql = "UPDATE ${m.table.name} SET ${body} WHERE ${cond}"
+    lealone.sql.execute(mut db, mut s, sql)?.changes
+}
+
+pub fn OrmModel.delete_matching(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let cond = orm_where_condition(m.clone())
+    if cond.len() == 0u64 { return 0u64 }
+    lealone.sql.execute(mut db, mut s, "DELETE FROM ${m.table.name} WHERE ${cond}")?.changes
+}
+
+pub fn OrmModel.delete_by_id(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session, key_name: str, key_value: lealone.common.Value) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, OrmModel.delete_sql(m, key_name, key_value))?
+}
+
+pub fn ModelTable.update_all_field(t: ModelTable, field: str, value: lealone.common.Value, mut db: lealone.db.Database, mut s: lealone.db.Session) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, "UPDATE ${t.name} SET ${field} = ${orm_sql_literal(value)}")?
+}
+
+pub fn ModelTable.find_by_id(t: ModelTable, mut db: lealone.db.Database, mut s: lealone.db.Session, id: lealone.common.Value) -> Option<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(t.clone())
+    if pk.len() == 0u64 { return Option.None }
+    let q = OrmModel.where_eq(OrmModel.new(t.clone()), pk.clone(), id)
+    OrmModel.find_first(q, mut db, mut s)?
+}
+
+/// One-to-many association: children referencing parent primary key via fk_col.
+pub fn ModelTable.has_many(
+    parent: ModelTable,
+    parent_model: OrmModel,
+    child: ModelTable,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(parent.clone())
+    if pk.len() == 0u64 { return Vec.new() }
+    let key = OrmModel.get(parent_model, pk)
+    if key.is_null() { return Vec.new() }
+    let q = OrmModel.where_eq(OrmModel.new(child.clone()), fk_col.clone(), key)
+    OrmModel.find(q, mut db, mut s)?
+}
+
+/// Many-to-one association: fetch parent row referenced by child[fk_col].
+pub fn ModelTable.belongs_to(
+    child_model: OrmModel,
+    parent: ModelTable,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Option<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let key = OrmModel.get(child_model, fk_col.clone())
+    if key.is_null() { return Option.None }
+    ModelTable.find_by_id(parent, mut db, mut s, key)?
+}
+
+
+/// ORM transaction helpers mirroring Model.beginTransaction/commit/rollback.
+pub fn OrmTransaction.begin(mut s: lealone.db.Session) -> i64 fails { lealone.common.DbError } {
+    if !s.auto_commit { fail lealone.common.constraint("transaction already active") }
+    s.auto_commit = false
+    s.tx.id.to_i64()
+}
+
+pub fn OrmTransaction.current_id(s: lealone.db.Session) -> i64 {
+    s.tx.id.to_i64()
+}
+
+pub fn OrmTransaction.commit(mut db: lealone.db.Database, mut s: lealone.db.Session) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    db.commit_session(mut s)?
+    s.auto_commit = true
+    ()
+}
+
+pub fn OrmTransaction.rollback(mut db: lealone.db.Database, mut s: lealone.db.Session) -> () needs { std.sys.Fs } {
+    db.rollback_session(mut s)
+    s.auto_commit = true
+    ()
+}
+
+pub fn ModelTable.delete_all_rows(
+    t: ModelTable,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, "DELETE FROM ${t.name}")?.changes
+}
+
+pub fn OrmModel.count(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    OrmModel.find(m, mut db, mut s)?.len()
+}
+
+pub fn OrmModel.save(m: OrmModel, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(m.table.clone())
+    if pk.len() > 0u64 {
+        let key = OrmModel.get(m.clone(), pk.clone())
+        if !key.is_null() {
+            match ModelTable.find_by_id(m.table.clone(), mut db, mut s, key.clone())? {
+                .Some(_) => return OrmModel.update_by_id(m, mut db, mut s, pk, key)?.changes,
+                .None => return OrmModel.insert(m, mut db, mut s)?.changes,
+            }
+        }
+    }
+    OrmModel.insert(m, mut db, mut s)?.changes
+}
+
+fn orm_tx_rollback_quiet(mut db: lealone.db.Database, mut s: lealone.db.Session) needs { std.sys.Clock,  std.sys.Fs } {
+    let _ = try {
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+    } catch {
+        err => {
+            let _ = err
+            lealone.sql.empty_result()
+        },
+    }
+}
+
+/// Insert a parent row and its children atomically, wiring the child FK to the parent PK.
+pub fn ModelTable.insert_cascade(
+    parent_model: OrmModel,
+    children: Vec<OrmModel>,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(parent_model.table.clone())
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let _ = OrmModel.insert(parent_model.clone(), mut db, mut s)?
+        let parent_key = OrmModel.get(parent_model.clone(), pk.clone())
+        let cnt = 0u64
+        for i in 0..children.len() {
+            let c = OrmModel.set(children[i].clone(), fk_col.clone(), parent_key.clone())
+            let _ = OrmModel.insert(c, mut db, mut s)?
+            cnt += 1u64
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Delete a parent row together with all children referencing its PK atomically.
+pub fn ModelTable.delete_cascade(
+    parent_table: ModelTable,
+    parent_model: OrmModel,
+    child_table: ModelTable,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let children = ModelTable.has_many(parent_table.clone(), parent_model.clone(), child_table.clone(), fk_col, mut db, mut s)?
+        let c_pk = ModelTable.primary_key_name(child_table.clone())
+        let cnt = 0u64
+        for i in 0..children.len() {
+            let key = OrmModel.get(children[i].clone(), c_pk.clone())
+            let _ = OrmModel.delete_by_id(children[i].clone(), mut db, mut s, c_pk.clone(), key)?
+            cnt += 1u64
+        }
+        let p_pk = ModelTable.primary_key_name(parent_table.clone())
+        let pkey = OrmModel.get(parent_model.clone(), p_pk.clone())
+        let _ = OrmModel.delete_by_id(parent_model, mut db, mut s, p_pk, pkey)?
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt + 1u64
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Many-to-many association through a join table (two FK columns).
+pub fn ModelTable.many_to_many(
+    left_model: OrmModel,
+    left_table: ModelTable,
+    join_table: ModelTable,
+    join_left_col: str,
+    join_right_col: str,
+    right_table: ModelTable,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let lpk = ModelTable.primary_key_name(left_table)
+    let lkey = OrmModel.get(left_model, lpk)
+    if lkey.is_null() { return Vec.new() }
+    let jq = OrmModel.where_eq(OrmModel.new(join_table), join_left_col, lkey)
+    let joins = OrmModel.find(jq, mut db, mut s)?
+    let rpk = ModelTable.primary_key_name(right_table.clone())
+    let ids: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..joins.len() {
+        let rv = OrmModel.get(joins[i].clone(), join_right_col.clone())
+        if !rv.is_null() { ids.push(rv) }
+    }
+    if ids.len() == 0u64 { return Vec.new() }
+    let rq = OrmModel.where_in(OrmModel.new(right_table), rpk, ids)
+    OrmModel.find(rq, mut db, mut s)?
+}
+
+
+/// Insert many rows atomically; rolls back the whole batch on any error.
+pub fn ModelTable.insert_batch(
+    t: ModelTable,
+    models: Vec<OrmModel>,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        for i in 0..models.len() {
+            let _ = OrmModel.insert(models[i].clone(), mut db, mut s)?
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        models.len()
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Delete many rows by primary key IDs atomically.
+pub fn ModelTable.delete_batch(
+    t: ModelTable,
+    ids: Vec<lealone.common.Value>,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(t.clone())
+    if pk.len() == 0u64 { return 0u64 }
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let cnt = 0u64
+        for i in 0..ids.len() {
+            let q = OrmModel.where_eq(OrmModel.new(t.clone()), pk.clone(), ids[i].clone())
+            let _ = OrmModel.find(q, mut db, mut s)?
+            let _ = OrmModel.delete_by_id(OrmModel.new(t.clone()), mut db, mut s, pk.clone(), ids[i].clone())?
+            cnt += 1u64
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Save (upsert) many rows atomically.
+pub fn ModelTable.save_batch(
+    models: Vec<OrmModel>,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let cnt = 0u64
+        for i in 0..models.len() {
+            let _ = OrmModel.save(models[i].clone(), mut db, mut s)?
+            cnt += 1u64
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+
+/// Update a parent row and its children atomically.
+pub fn ModelTable.update_cascade(
+    parent_table: ModelTable,
+    parent_model: OrmModel,
+    child_table: ModelTable,
+    children: Vec<OrmModel>,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let ppk = ModelTable.primary_key_name(parent_table)
+        let pkey = OrmModel.get(parent_model.clone(), ppk.clone())
+        let _ = OrmModel.update_by_id(parent_model.clone(), mut db, mut s, ppk, pkey.clone())?
+        let cpk = ModelTable.primary_key_name(child_table)
+        let cnt = 1u64
+        for i in 0..children.len() {
+            let c = OrmModel.set(children[i].clone(), fk_col.clone(), pkey.clone())
+            let ckey = OrmModel.get(c.clone(), cpk.clone())
+            let _ = OrmModel.update_by_id(c, mut db, mut s, cpk, ckey)?
+            cnt += 1u64
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+
+/// Delete a parent row and set children's FK to NULL atomically.
+pub fn ModelTable.delete_set_null(
+    parent_table: ModelTable,
+    parent_model: OrmModel,
+    child_table: ModelTable,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let children = ModelTable.has_many(parent_table.clone(), parent_model.clone(), child_table.clone(), fk_col.clone(), mut db, mut s)?
+        let cpk = ModelTable.primary_key_name(child_table.clone())
+        let cnt = 0u64
+        for i in 0..children.len() {
+            let c = OrmModel.set(children[i].clone(), fk_col.clone(), lealone.common.Value.Null)
+            let ckey = OrmModel.get(c.clone(), cpk.clone())
+            let _ = OrmModel.update_by_id(c, mut db, mut s, cpk.clone(), ckey)?
+            cnt += 1u64
+        }
+        let ppk = ModelTable.primary_key_name(parent_table.clone())
+        let pkey = OrmModel.get(parent_model.clone(), ppk.clone())
+        let _ = OrmModel.delete_by_id(parent_model, mut db, mut s, ppk, pkey)?
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt + 1u64
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+
+pub fn ModelTable.find_all(t: ModelTable, mut db: lealone.db.Database, mut s: lealone.db.Session) -> Vec<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    OrmModel.find(OrmModel.new(t), mut db, mut s)?
+}
+
+pub fn ModelTable.count(t: ModelTable, mut db: lealone.db.Database, mut s: lealone.db.Session) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    OrmModel.count(OrmModel.new(t), mut db, mut s)?
+}
+
+/// Delete rows matching a column equality filter atomically.
+pub fn ModelTable.delete_where_eq(
+    t: ModelTable,
+    col: str,
+    value: lealone.common.Value,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(t.clone())
+    if pk.len() == 0u64 { return 0u64 }
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let q = OrmModel.where_eq(OrmModel.new(t.clone()), col, value)
+        let rows = OrmModel.find(q, mut db, mut s)?
+        let cnt = 0u64
+        for i in 0..rows.len() {
+            let key = OrmModel.get(rows[i].clone(), pk.clone())
+            let _ = OrmModel.delete_by_id(rows[i].clone(), mut db, mut s, pk.clone(), key)?
+            cnt += 1u64
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+
+/// One-to-many association with an explicit order column.
+pub fn ModelTable.has_many_ordered(
+    parent: ModelTable,
+    parent_model: OrmModel,
+    child: ModelTable,
+    fk_col: str,
+    order_col: str,
+    descending: bool,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<OrmModel> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(parent)
+    if pk.len() == 0u64 { return Vec.new() }
+    let key = OrmModel.get(parent_model, pk)
+    if key.is_null() { return Vec.new() }
+    let q = OrmModel.where_eq(OrmModel.new(child.clone()), fk_col, key)
+    let q = OrmModel.order_by(q, order_col, descending)
+    OrmModel.find(q, mut db, mut s)?
+}
+
+
+/// Pair join two tables on column equality, returning matched model pairs.
+pub fn ModelTable.pair_join(
+    left: ModelTable,
+    right: ModelTable,
+    left_col: str,
+    right_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(OrmModel, OrmModel)> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let q = "SELECT "
+    for i in 0..left.props.len() {
+        if i > 0u64 { std.text.push(mut q, ", ") }
+        let p = left.props[i].clone()
+        std.text.push(mut q, "l.${p.name} AS lc_${i}")
+    }
+    for i in 0..right.props.len() {
+        std.text.push(mut q, ", r.${right.props[i].name} AS rc_${i}")
+    }
+    std.text.push(mut q, " FROM ${left.name} l JOIN ${right.name} r ON l.${left_col} = r.${right_col}")
+    let res = lealone.sql.execute(mut db, mut s, q)?
+    let out: Vec<(OrmModel, OrmModel)> = Vec.new()
+    for ri in 0..res.rows.len() {
+        let row = res.rows[ri].clone()
+        let lm = OrmModel.new(left.clone())
+        for i in 0..left.props.len() {
+            if i < row.values.len() { lm.values[i] = row.values[i].clone() }
+        }
+        let rm = OrmModel.new(right.clone())
+        for i in 0..right.props.len() {
+            let idx = left.props.len() + i
+            if idx < row.values.len() { rm.values[i] = row.values[idx].clone() }
+        }
+        out.push((lm, rm))
+    }
+    out
+}
+
+
+/// Group SQL JOIN pairs into parents with their matching child lists.
+pub fn ModelTable.join_children(
+    parent: ModelTable,
+    child: ModelTable,
+    parent_col: str,
+    child_fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(OrmModel, Vec<OrmModel>)> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pairs = ModelTable.pair_join(parent.clone(), child.clone(), parent_col, child_fk_col, mut db, mut s)?
+    let keys: Vec<str> = Vec.new()
+    let parents: Vec<OrmModel> = Vec.new()
+    let groups: Vec<Vec<OrmModel>> = Vec.new()
+    let pk = ModelTable.primary_key_name(parent.clone())
+    for i in 0..pairs.len() {
+        let pm = pairs[i].0.clone()
+        let cm = pairs[i].1.clone()
+        let key = if pk.len() > 0u64 {
+            lealone.common.Value.to_text(OrmModel.get(pm.clone(), pk.clone()))
+        } else {
+            OrmModel.to_json(pm.clone())
+        }
+        let found = false
+        let gi = 0u64
+        for k in 0..keys.len() {
+            if !found && keys[k] == key { found = true; gi = k }
+        }
+        if found {
+            groups[gi].push(cm)
+        } else {
+            keys.push(key)
+            parents.push(pm)
+            let g: Vec<OrmModel> = Vec.new()
+            g.push(cm)
+            groups.push(g)
+        }
+    }
+    let out: Vec<(OrmModel, Vec<OrmModel>)> = Vec.new()
+    for i in 0..parents.len() {
+        out.push((parents[i].clone(), groups[i].clone()))
+    }
+    out
+}
+
+fn orm_value_cmp(a: lealone.common.Value, b: lealone.common.Value) -> i64 {
+    match (a.clone(), b.clone()) {
+        (lealone.common.Value.Int(x), lealone.common.Value.Int(y)) => {
+            if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 }
+        },
+        (lealone.common.Value.Real(x), lealone.common.Value.Real(y)) => {
+            if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 }
+        },
+        (lealone.common.Value.Int(x), lealone.common.Value.Real(y)) => {
+            let xf = x.to_f64()
+            if xf < y { -1i64 } else if xf > y { 1i64 } else { 0i64 }
+        },
+        (lealone.common.Value.Real(x), lealone.common.Value.Int(y)) => {
+            let yf = y.to_f64()
+            if x < yf { -1i64 } else if x > yf { 1i64 } else { 0i64 }
+        },
+        _ => {
+            let xa = lealone.common.Value.to_text(a.clone())
+            let ya = lealone.common.Value.to_text(b.clone())
+            if xa < ya { -1i64 } else if xa > ya { 1i64 } else { 0i64 }
+        },
+    }
+}
+
+pub fn ModelTable.join_children_ordered(
+    parent: ModelTable,
+    child: ModelTable,
+    parent_col: str,
+    child_fk_col: str,
+    order_col: str,
+    desc: bool,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(OrmModel, Vec<OrmModel>)> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pairs = ModelTable.join_children(parent, child, parent_col, child_fk_col, mut db, mut s)?
+    for i in 1..pairs.len() {
+        let key = pairs[i].clone()
+        let kv = OrmModel.get(key.0.clone(), order_col.clone())
+        let j = i
+        while j > 0u64 {
+            let prev = OrmModel.get(pairs[j - 1u64].0.clone(), order_col.clone())
+            let c = orm_value_cmp(prev, kv.clone())
+            let swap = if desc { c < 0i64 } else { c > 0i64 }
+            if !swap { break }
+            pairs[j] = pairs[j - 1u64].clone()
+            j -= 1u64
+        }
+        pairs[j] = key
+    }
+    pairs
+}
+
+pub fn ModelTable.left_join_children(
+    parent: ModelTable,
+    child: ModelTable,
+    child_fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(OrmModel, Vec<OrmModel>)> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    ModelTable.parents_with_children(parent, child, child_fk_col, mut db, mut s)?
+}
+
+pub fn ModelTable.right_join_children(
+    parent: ModelTable,
+    child: ModelTable,
+    parent_col: str,
+    child_fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(OrmModel, Vec<OrmModel>)> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    ModelTable.join_children(parent, child, parent_col, child_fk_col, mut db, mut s)?
+}
+
+/// Return every parent row with its children (including parents without children).
+pub fn ModelTable.parents_with_children(
+    parent: ModelTable,
+    child: ModelTable,
+    child_fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(OrmModel, Vec<OrmModel>)> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let all = ModelTable.find_all(parent.clone(), mut db, mut s)?
+    let out: Vec<(OrmModel, Vec<OrmModel>)> = Vec.new()
+    for i in 0..all.len() {
+        let p = all[i].clone()
+        let kids = ModelTable.has_many(parent.clone(), p.clone(), child.clone(), child_fk_col.clone(), mut db, mut s)?
+        out.push((p, kids))
+    }
+    out
+}
+
+/// Upsert a parent row and its children atomically, wiring child FK values.
+pub fn ModelTable.save_cascade(
+    parent_model: OrmModel,
+    children: Vec<OrmModel>,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(parent_model.table.clone())
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let _ = OrmModel.save(parent_model.clone(), mut db, mut s)?
+        let pkey = OrmModel.get(parent_model.clone(), pk.clone())
+        for i in 0..children.len() {
+            let c = OrmModel.set(children[i].clone(), fk_col.clone(), pkey.clone())
+            let _ = OrmModel.save(c, mut db, mut s)?
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        children.len() + 1u64
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Delete all children of a parent atomically while keeping the parent row.
+pub fn ModelTable.delete_children(
+    parent_table: ModelTable,
+    parent_model: OrmModel,
+    child_table: ModelTable,
+    fk_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let children = ModelTable.has_many(parent_table, parent_model, child_table.clone(), fk_col, mut db, mut s)?
+        let cpk = ModelTable.primary_key_name(child_table)
+        for i in 0..children.len() {
+            let key = OrmModel.get(children[i].clone(), cpk.clone())
+            let _ = OrmModel.delete_by_id(children[i].clone(), mut db, mut s, cpk.clone(), key)?
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        children.len()
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+
+pub struct CascadeChild {
+    pub table: ModelTable,
+    pub models: Vec<OrmModel>,
+    pub fk_col: str,
+}
+
+pub fn CascadeChild.new(table: ModelTable, models: Vec<OrmModel>, fk_col: str) -> CascadeChild {
+    CascadeChild { table: table.clone(), models: models.clone(), fk_col: fk_col.clone() }
+}
+
+/// Insert a parent row plus children in multiple child tables atomically.
+pub fn ModelTable.insert_cascade_many(
+    parent_model: OrmModel,
+    children: Vec<CascadeChild>,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let pk = ModelTable.primary_key_name(parent_model.table.clone())
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let _ = OrmModel.insert(parent_model.clone(), mut db, mut s)?
+        let pkey = OrmModel.get(parent_model.clone(), pk.clone())
+        let cnt = 1u64
+        for ci in 0..children.len() {
+            let ch = children[ci].clone()
+            for mi in 0..ch.models.len() {
+                let m = OrmModel.set(ch.models[mi].clone(), ch.fk_col.clone(), pkey.clone())
+                let _ = OrmModel.insert(m, mut db, mut s)?
+                cnt += 1u64
+            }
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Delete a parent row and all matching children across multiple child tables atomically.
+pub fn ModelTable.delete_cascade_many(
+    parent_table: ModelTable,
+    parent_model: OrmModel,
+    children: Vec<CascadeChild>,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let cnt = 0u64
+        for ci in 0..children.len() {
+            let ch = children[ci].clone()
+            let rows = ModelTable.has_many(parent_table.clone(), parent_model.clone(), ch.table.clone(), ch.fk_col.clone(), mut db, mut s)?
+            let cpk = ModelTable.primary_key_name(ch.table.clone())
+            for i in 0..rows.len() {
+                let key = OrmModel.get(rows[i].clone(), cpk.clone())
+                let _ = OrmModel.delete_by_id(rows[i].clone(), mut db, mut s, cpk.clone(), key)?
+                cnt += 1u64
+            }
+        }
+        let ppk = ModelTable.primary_key_name(parent_table)
+        let pkey = OrmModel.get(parent_model.clone(), ppk.clone())
+        let _ = OrmModel.delete_by_id(parent_model, mut db, mut s, ppk, pkey)?
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt + 1u64
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Insert a join-table row linking two many-to-many models.
+pub fn ModelTable.many_to_many_link(
+    left_model: OrmModel,
+    left_table: ModelTable,
+    join_table: ModelTable,
+    join_left_col: str,
+    join_right_col: str,
+    right_model: OrmModel,
+    right_table: ModelTable,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let lpk = ModelTable.primary_key_name(left_table)
+    let rpk = ModelTable.primary_key_name(right_table)
+    let lkey = OrmModel.get(left_model, lpk)
+    let rkey = OrmModel.get(right_model, rpk)
+    let jm = OrmModel.new(join_table)
+    let jm = OrmModel.set(jm, join_left_col, lkey)
+    let jm = OrmModel.set(jm, join_right_col, rkey)
+    OrmModel.insert(jm, mut db, mut s)?.changes
+}
+
+/// Delete all join-table rows linking two many-to-many models.
+pub fn ModelTable.many_to_many_unlink(
+    left_model: OrmModel,
+    left_table: ModelTable,
+    join_table: ModelTable,
+    join_left_col: str,
+    join_right_col: str,
+    right_model: OrmModel,
+    right_table: ModelTable,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let lpk = ModelTable.primary_key_name(left_table)
+    let rpk = ModelTable.primary_key_name(right_table)
+    let lkey = OrmModel.get(left_model, lpk)
+    let rkey = OrmModel.get(right_model, rpk)
+    let sql = "DELETE FROM ${join_table.name} WHERE ${join_left_col} = ${orm_sql_literal(lkey)} AND ${join_right_col} = ${orm_sql_literal(rkey)}"
+    lealone.sql.execute(mut db, mut s, sql)?.changes
+}
+
+
+/// Delete all rows from a table and return affected row count.
+pub fn ModelTable.delete_all(
+    t: ModelTable,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, "DELETE FROM ${t.name}")?.changes
+}
+
+/// Save a left model and its right models, linking new join rows without duplicates.
+pub fn ModelTable.many_to_many_save_left(
+    left_model: OrmModel,
+    left_table: ModelTable,
+    join_table: ModelTable,
+    join_left_col: str,
+    join_right_col: str,
+    right_table: ModelTable,
+    right_models: Vec<OrmModel>,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let lpk = ModelTable.primary_key_name(left_table)
+    let rpk = ModelTable.primary_key_name(right_table)
+    let own_tx = s.auto_commit
+    if own_tx { let _ = lealone.sql.execute(mut db, mut s, "BEGIN")? }
+    let res = try {
+        let cnt = OrmModel.save(left_model.clone(), mut db, mut s)?
+        let lkey = OrmModel.get(left_model.clone(), lpk.clone())
+        for i in 0..right_models.len() {
+            let rm = right_models[i].clone()
+            cnt += OrmModel.save(rm.clone(), mut db, mut s)?
+            let rkey = OrmModel.get(rm.clone(), rpk.clone())
+            let q = OrmModel.where_eq(OrmModel.where_eq(OrmModel.new(join_table.clone()), join_left_col.clone(), lkey.clone()), join_right_col.clone(), rkey.clone())
+            match OrmModel.find_first(q, mut db, mut s)? {
+                .Some(_) => {},
+                .None => {
+                    let jm = OrmModel.set(OrmModel.set(OrmModel.new(join_table.clone()), join_left_col.clone(), lkey.clone()), join_right_col.clone(), rkey.clone())
+                    cnt += OrmModel.insert(jm, mut db, mut s)?.changes
+                },
+            }
+        }
+        if own_tx { let _ = lealone.sql.execute(mut db, mut s, "COMMIT")? }
+        cnt
+    } catch {
+        err => {
+            if own_tx { orm_tx_rollback_quiet(mut db, mut s) }
+            fail err
+        },
+    }
+    res
+}
+
+/// Unlink all join rows for a left model, keeping the linked models.
+pub fn ModelTable.many_to_many_unlink_all(
+    left_model: OrmModel,
+    left_table: ModelTable,
+    join_table: ModelTable,
+    join_left_col: str,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let lpk = ModelTable.primary_key_name(left_table)
+    let lkey = OrmModel.get(left_model, lpk)
+    let sql = "DELETE FROM ${join_table.name} WHERE ${join_left_col} = ${orm_sql_literal(lkey)}"
+    lealone.sql.execute(mut db, mut s, sql)?.changes
+}

@@ -1,0 +1,51 @@
+namespace lealone.sql.tests;
+
+priv fn oddl_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "OnlineDDLTest schema view constraints sequence auto_increment before drop column" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("online_ddl_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS schema_test")?
+        lealone.sql.execute(mut db, mut s, "USE schema_test")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS test CASCADE")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS test (f1 int primary key, f2 long, f3 int, f_blob blob)")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW IF NOT EXISTS test_view (v_f1,v_f2) AS SELECT f1,f2 FROM test")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test ADD CONSTRAINT test_constraint_check CHECK (f1 > 1)")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test ADD CONSTRAINT test_constraint_unique UNIQUE KEY (f2)")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ConstraintReferentialTestTable CASCADE")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS ConstraintReferentialTestTable (f1 int PRIMARY KEY not null)")?
+        let c0 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM test")?
+        assert oddl_text(c0, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test ADD CONSTRAINT test_constraint_referential FOREIGN KEY (f3) REFERENCES ConstraintReferentialTestTable(f1)")?
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT,DELETE,INSERT ON test TO PUBLIC")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE IF NOT EXISTS test_sequence START WITH 1000 INCREMENT BY 1 CACHE 20")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConstraintReferentialTestTable(f1) VALUES(3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO test(f1, f2, f3) VALUES(2, 2, 3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO test(f1, f2, f3) VALUES(6, 6, 3)")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test ADD COLUMN f4 int AUTO_INCREMENT")?
+        let rs = lealone.sql.execute(mut db, mut s, "SELECT * FROM test")?
+        assert rs.rows.len() == 2u64
+        assert oddl_text(rs.clone(), 0u64, 0u64) == "2"
+        assert oddl_text(rs.clone(), 1u64, 0u64) == "6"
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test ADD COLUMN f5 int SEQUENCE test_sequence")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test ADD COLUMN f6 int BEFORE f5")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE test DROP COLUMN f4")?
+        let rs2 = lealone.sql.execute(mut db, mut s, "SELECT * FROM test")?
+        assert rs2.rows.len() == 2u64
+        let mut_found_f4 = false
+        for c in 0..rs2.columns.len() {
+            if rs2.columns[c] == "f4" { mut_found_f4 = true }
+        }
+        assert !mut_found_f4
+        assert oddl_text(rs2.clone(), 0u64, 0u64) == "2"
+        assert oddl_text(rs2.clone(), 1u64, 0u64) == "6"
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX test_index ON test(f5)")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS test CASCADE")?
+        lealone.sql.execute(mut db, mut s, "DROP SCHEMA IF EXISTS schema_test")?
+        db.close_session(mut s)
+        db.close()
+    }
+}

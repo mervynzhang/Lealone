@@ -1,0 +1,581 @@
+/// SLT failure-key/signature and baseline classification helpers.
+namespace lealone.slt;
+
+fn slt_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn slt_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    slt_slice(s, a, b)
+}
+
+fn slt_split_char(text: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(64u64)
+    let start = 0u64
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == sep {
+            out.push(slt_slice(text, start, i))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn slt_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn slt_has(v: Vec<str>, needle: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+fn slt_push_unique(mut v: Vec<str>, s: str) {
+    if !slt_has(v.clone(), s.clone()) { v.push(s.clone()) }
+}
+
+fn slt_parse_i64(s: str) -> i64 fails { lealone.common.DbError } {
+    let t = slt_trim(s)
+    let neg = false
+    let start = 0u64
+    if t.len() > 0u64 && t.byte(0u64) == '-' {
+        neg = true
+        start = 1u64
+    }
+    if start >= t.len() { fail lealone.common.corrupt("bad baseline count") }
+    let v = 0i64
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { fail lealone.common.corrupt("bad baseline count") }
+        v = v * 10i64 + (b.to_i64() - 48i64)
+    }
+    if neg { -v } else { v }
+}
+
+fn slt_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i = 0u64
+    while i < 16u64 {
+        let shift = 60u64 - i * 4u64
+        let nib = ((v >> shift) & 15u64).to_i64().to_u64()
+        out.push_byte(digits.byte(nib))
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn slt_hash_key(text: str) -> str {
+    let h = 14695981039346656037u64
+    for i in 0..text.len() {
+        h = h ^ text.byte(i).to_u64()
+        h = std.u64.wrapping_mul(h, 1099511628211u64)
+    }
+    // mix length to make trailing changes affect all output bytes
+    let h2 = h ^ std.u64.wrapping_mul(text.len(), 1099511628211u64)
+    let hi = slt_hex_u64(h)
+    let lo = slt_hex_u64(h2)
+    "${hi}${lo}".clone()
+}
+
+@derive(std.Eq, std.Show)
+pub struct Failure {
+    pub file: str,
+    pub line: i64,
+    pub kind: str,
+    pub subtype: str,
+    pub sql: str,
+    pub sql_full: Option<str>,
+    pub expected: str,
+    pub actual: str,
+    pub detail: str,
+    pub allow_rule: str,
+    pub sql_has_all: bool,
+}
+
+pub fn Failure.new() -> Failure {
+    Failure {
+        file: "".clone(),
+        line: 0i64,
+        kind: "".clone(),
+        subtype: "".clone(),
+        sql: "".clone(),
+        sql_full: Option.None,
+        expected: "".clone(),
+        actual: "".clone(),
+        detail: "".clone(),
+        allow_rule: "".clone(),
+        sql_has_all: false,
+    }
+}
+
+pub fn Failure.key(f: Failure) -> str {
+    let full = match f.sql_full.clone() {
+        .Some(s) => s,
+        .None => f.sql.clone(),
+    }
+    slt_hash_key("${f.subtype}\t${full}")
+}
+
+pub fn Failure.signature(f: Failure) -> str {
+    if f.sql_has_all {
+        "${f.subtype}\t${f.sql}\t${f.detail}\tALL".clone()
+    } else {
+        "${f.subtype}\t${f.sql}\t${f.detail}".clone()
+    }
+}
+
+pub fn Failure.gated(f: Failure) -> bool {
+    let _ = f
+    true
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileResult {
+    pub file: str,
+    pub failures: Vec<Failure>,
+    pub records: i64,
+    pub executed: i64,
+    pub skipped: i64,
+    pub q_total: i64,
+    pub q_pass: i64,
+    pub q_fail: i64,
+    pub q_exception: i64,
+    pub q_row_count: i64,
+    pub q_value: i64,
+    pub q_hash: i64,
+    pub q_column_count: i64,
+    pub stmt_ok_pass: i64,
+    pub stmt_ok_fail: i64,
+    pub stmt_err_pass: i64,
+    pub stmt_err_fail: i64,
+    pub label_checks: i64,
+    pub label_fails: i64,
+    pub ms: i64,
+    pub timeout: bool,
+    pub setup_error: str,
+    pub allowlisted: i64,
+    pub gated_fail: i64,
+    pub unexpected: i64,
+    pub baseline: i64,
+    pub delta: i64,
+    pub status: str,
+    pub unexpected_keys: Vec<str>,
+    pub baseline_keys: Vec<str>,
+    pub new_keys: Vec<str>,
+    pub stale_keys: Vec<str>,
+    pub baseline_by_count_only: bool,
+    pub skipped_by: Vec<(str, i64)>,
+}
+
+pub fn FileResult.new() -> FileResult {
+    FileResult {
+        file: "".clone(),
+        failures: Vec.new(),
+        records: 0i64,
+        executed: 0i64,
+        skipped: 0i64,
+        q_total: 0i64,
+        q_pass: 0i64,
+        q_fail: 0i64,
+        q_exception: 0i64,
+        q_row_count: 0i64,
+        q_value: 0i64,
+        q_hash: 0i64,
+        q_column_count: 0i64,
+        stmt_ok_pass: 0i64,
+        stmt_ok_fail: 0i64,
+        stmt_err_pass: 0i64,
+        stmt_err_fail: 0i64,
+        label_checks: 0i64,
+        label_fails: 0i64,
+        ms: 0i64,
+        timeout: false,
+        setup_error: "".clone(),
+        allowlisted: 0i64,
+        gated_fail: 0i64,
+        unexpected: 0i64,
+        baseline: -1i64,
+        delta: 0i64,
+        status: "OK".clone(),
+        unexpected_keys: Vec.new(),
+        baseline_keys: Vec.new(),
+        new_keys: Vec.new(),
+        stale_keys: Vec.new(),
+        baseline_by_count_only: false,
+        skipped_by: Vec.new(),
+    }
+}
+
+pub fn FileResult.total_failures(r: FileResult) -> i64 {
+    r.failures.len().to_i64()
+}
+
+@derive(std.Eq, std.Show)
+pub struct Problem {
+    pub file: str,
+    pub kind: str,
+    pub message: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Rule {
+    pub id: str,
+    pub regex: str,
+    pub reason: str,
+}
+
+fn slt_find_from(text: str, needle: str, start: u64, at_start: bool) -> i64 {
+    if needle.len() == 0u64 { return start.to_i64() }
+    if at_start {
+        if start + needle.len() > text.len() { return -1i64 }
+        for k in 0..needle.len() {
+            if text.byte(start + k) != needle.byte(k) { return -1i64 }
+        }
+        return start.to_i64()
+    }
+    if needle.len() > text.len() { return -1i64 }
+    let i = start
+    while i + needle.len() <= text.len() {
+        let ok = true
+        for k in 0..needle.len() {
+            if text.byte(i + k) != needle.byte(k) { ok = false }
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn slt_unescape_pattern(p: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == '\\' && i + 1u64 < p.len() {
+            let nb = p.byte(i + 1u64)
+            if nb == 't' { std.text.push(mut out, "\t") }
+            else if nb == 'n' { std.text.push(mut out, "\n") }
+            else {
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                one.push_byte(nb)
+                std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            }
+            i += 2u64
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn Rule.matches(rule: Rule, text: str) -> bool {
+    SltRegex.matches(rule.regex.clone(), text)
+}
+
+pub fn SltBaseline.load_allowlist_file(path: str) -> Vec<Rule> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let text = slt_fs_read(path)?
+    SltBaseline.load_allowlist(text)?
+}
+
+pub fn SltBaseline.load_allowlist(text: str) -> Vec<Rule> fails { lealone.common.DbError } {
+    let rules: Vec<Rule> = Vec.new()
+    let lines = slt_split_char(text, '\n')
+    for li in 0..lines.len() {
+        let raw = lines[li].clone()
+        if raw.len() == 0u64 { continue }
+        let tr = slt_trim(raw.clone())
+        if tr.len() == 0u64 || slt_starts_with(tr.clone(), "#".clone()) { continue }
+        let p = slt_split_char(raw.clone(), '\t')
+        if p.len() < 3u64 { fail lealone.common.corrupt("bad allowlist line") }
+        rules.push(Rule { id: slt_trim(p[0].clone()), regex: p[1].clone(), reason: slt_trim(p[2].clone()) })
+    }
+    rules
+}
+
+@derive(std.Eq, std.Show)
+pub struct Baseline {
+    pub counts: Vec<(str, i64)>,
+    pub keys: Vec<(str, Vec<str>)>,
+}
+
+pub fn Baseline.new() -> Baseline {
+    Baseline { counts: Vec.new(), keys: Vec.new() }
+}
+
+pub fn Baseline.count_of(b: Baseline, file: str) -> i64 {
+    for i in 0..b.counts.len() {
+        if b.counts[i].0 == file { return b.counts[i].1 }
+    }
+    0i64
+}
+
+pub fn Baseline.keys_of(b: Baseline, file: str) -> Vec<str> {
+    for i in 0..b.keys.len() {
+        if b.keys[i].0 == file { return b.keys[i].1.clone() }
+    }
+    Vec.new()
+}
+
+fn slt_baseline_set_count(mut b: Baseline, file: str, count: i64) {
+    for i in 0..b.counts.len() {
+        if b.counts[i].0 == file {
+            b.counts[i] = (file.clone(), count)
+            return ()
+        }
+    }
+    b.counts.push((file.clone(), count))
+}
+
+fn slt_baseline_add_key(mut b: Baseline, file: str, key: str) {
+    for i in 0..b.keys.len() {
+        if b.keys[i].0 == file {
+            let ks = b.keys[i].1.clone()
+            slt_push_unique(mut ks, key.clone())
+            b.keys[i] = (file.clone(), ks)
+            return ()
+        }
+    }
+    let ks: Vec<str> = Vec.new()
+    ks.push(key.clone())
+    b.keys.push((file.clone(), ks))
+}
+
+pub fn SltBaseline.load_baseline_file(path: str) -> Baseline needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let text = slt_fs_read(path)?
+    SltBaseline.load_baseline(text)?
+}
+
+pub fn SltBaseline.load_baseline(text: str) -> Baseline fails { lealone.common.DbError } {
+    let b = Baseline.new()
+    let lines = slt_split_char(text, '\n')
+    let line_no = 0i64
+    for li in 0..lines.len() {
+        line_no += 1i64
+        let raw = lines[li].clone()
+        if raw.len() == 0u64 { continue }
+        let trimmed = slt_trim(raw.clone())
+        if trimmed.len() == 0u64 || slt_starts_with(trimmed.clone(), "#".clone()) { continue }
+        let p = slt_split_char(raw.clone(), '\t')
+        let tag = slt_trim(p[0].clone())
+        if tag == "fail" {
+            if p.len() < 3u64 { fail lealone.common.corrupt("bad baseline fail line ${line_no}") }
+            slt_baseline_add_key(mut b, slt_trim(p[1].clone()), slt_trim(p[2].clone()))
+        } else if tag == "file" {
+            if p.len() < 3u64 { fail lealone.common.corrupt("bad baseline file line ${line_no}") }
+            let c = slt_parse_i64(p[2].clone())?
+            slt_baseline_set_count(mut b, slt_trim(p[1].clone()), c)
+        } else {
+            if p.len() < 2u64 { fail lealone.common.corrupt("bad baseline line ${line_no}") }
+            let c = slt_parse_i64(p[1].clone())?
+            slt_baseline_set_count(mut b, tag.clone(), c)
+        }
+    }
+    b
+}
+
+fn slt_abbrev(s: str, n: u64) -> str {
+    let clean = slt_slice(s.clone(), 0u64, if s.len() < n { s.len() } else { n })
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { out.push_byte(' ') } else { out.push_byte(b) }
+    }
+    let base = std.bytes.to_str(out.view_of()) ?? ""
+    if s.len() > n { "${base}..." } else { base }
+}
+
+pub fn SltBaseline.render_baseline(results: Vec<FileResult>) -> str {
+    let out = "# sqllogictest baseline for the Lealone build.\n"
+    out = "${out}# Format:\n"
+    out = "${out}#   file <TAB> path <TAB> expected non-allowlisted failures [<TAB> observed]\n"
+    out = "${out}#   fail <TAB> path <TAB> key [<TAB> subtype <TAB> line <TAB> sql(only for reading)]\n"
+    for ri in 0..results.len() {
+        let r = results[ri].clone()
+        if r.timeout || r.setup_error.len() > 0u64 {
+            let why = if r.timeout { "timeout".clone() } else { r.setup_error.clone() }
+            out = "${out}# WARNING: run did not complete cleanly for this file: ${why}\n"
+        }
+        let unexpected: Vec<Failure> = Vec.new()
+        for fi in 0..r.failures.len() {
+            let f = r.failures[fi].clone()
+            if Failure.gated(f.clone()) && f.allow_rule.len() == 0u64 {
+                unexpected.push(f)
+            }
+        }
+        out = "${out}file\t${r.file}\t${unexpected.len().to_i64()}\t${r.gated_fail}\n"
+        // insertion sort by key
+        let sorted: Vec<Failure> = Vec.new()
+        for i in 0..unexpected.len() {
+            let f = unexpected[i].clone()
+            let k = Failure.key(f.clone())
+            let pos = sorted.len()
+            let j = 0u64
+            while j < sorted.len() && pos == sorted.len() {
+                if k < Failure.key(sorted[j].clone()) { pos = j }
+                j += 1u64
+            }
+            let ns: Vec<Failure> = Vec.new()
+            for p in 0..pos { ns.push(sorted[p].clone()) }
+            ns.push(f)
+            for p in pos..sorted.len() { ns.push(sorted[p].clone()) }
+            sorted = ns
+        }
+        for fi in 0..sorted.len() {
+            let f = sorted[fi].clone()
+            let sqlclip = slt_abbrev(f.sql.clone(), 120u64)
+            out = "${out}fail\t${r.file}\t${Failure.key(f.clone())}\t${f.subtype}\t${f.line}\t${sqlclip}\n"
+        }
+    }
+    out
+}
+
+pub fn SltBaseline.classify(mut results: Vec<FileResult>, baseline: Baseline) {
+    SltBaseline.classify_with_rules(mut results, Vec.new(), baseline)
+}
+
+pub fn SltBaseline.classify_with_rules(mut results: Vec<FileResult>, rules: Vec<Rule>, baseline: Baseline) {
+    for ri in 0..results.len() {
+        let r = results[ri].clone()
+        r.allowlisted = 0i64
+        r.gated_fail = 0i64
+        for fi in 0..r.failures.len() {
+            let f = r.failures[fi].clone()
+            f.allow_rule = "".clone()
+            if Failure.gated(f.clone()) {
+                r.gated_fail += 1i64
+                let sig = Failure.signature(f.clone())
+                for rli in 0..rules.len() {
+                    if Rule.matches(rules[rli].clone(), sig.clone()) {
+                        f.allow_rule = rules[rli].id.clone()
+                        r.allowlisted += 1i64
+                        break
+                    }
+                }
+            }
+            r.failures[fi] = f
+        }
+        r.unexpected = r.gated_fail - r.allowlisted
+        r.unexpected_keys = Vec.new()
+        for fi in 0..r.failures.len() {
+            let f = r.failures[fi].clone()
+            if Failure.gated(f.clone()) && f.allow_rule.len() == 0u64 {
+                slt_push_unique(mut r.unexpected_keys, Failure.key(f))
+            }
+        }
+        r.baseline = Baseline.count_of(baseline.clone(), r.file.clone())
+        let base_keys = Baseline.keys_of(baseline.clone(), r.file.clone())
+        r.baseline_by_count_only = base_keys.len() == 0u64 && r.baseline > 0i64
+        r.baseline_keys = base_keys.clone()
+        r.new_keys = Vec.new()
+        r.stale_keys = Vec.new()
+        if r.baseline_by_count_only {
+            r.delta = r.unexpected - r.baseline
+        } else {
+            for i in 0..r.unexpected_keys.len() {
+                let k = r.unexpected_keys[i].clone()
+                if !slt_has(base_keys.clone(), k.clone()) { slt_push_unique(mut r.new_keys, k) }
+            }
+            for i in 0..base_keys.len() {
+                let k = base_keys[i].clone()
+                if !slt_has(r.unexpected_keys.clone(), k.clone()) { slt_push_unique(mut r.stale_keys, k) }
+            }
+            r.delta = r.new_keys.len().to_i64()
+            if r.delta == 0i64 && r.stale_keys.len() > 0u64 {
+                r.delta = -(r.stale_keys.len().to_i64())
+            }
+        }
+        if r.timeout {
+            r.status = "TIMEOUT".clone()
+        } else if r.setup_error.len() > 0u64 {
+            r.status = "SETUP".clone()
+        } else if r.delta > 0i64 {
+            r.status = "NEW(+${r.delta})".clone()
+        } else if r.delta < 0i64 {
+            r.status = "STALE(${r.delta})".clone()
+        } else {
+            r.status = "OK".clone()
+        }
+        results[ri] = r
+    }
+}
+
+pub fn SltBaseline.regressions(results: Vec<FileResult>, include_stale: bool) -> Vec<Problem> {
+    let out: Vec<Problem> = Vec.new()
+    for i in 0..results.len() {
+        let r = results[i].clone()
+        if r.timeout {
+            out.push(Problem { file: r.file.clone(), kind: "TIMEOUT".clone(), message: "file timed out".clone() })
+        } else if r.status == "MISSING" {
+            out.push(Problem { file: r.file.clone(), kind: "MISSING".clone(), message: r.setup_error.clone() })
+        } else if r.setup_error.len() > 0u64 {
+            out.push(Problem { file: r.file.clone(), kind: "SETUP".clone(), message: r.setup_error.clone() })
+        } else if r.delta > 0i64 {
+            out.push(Problem { file: r.file.clone(), kind: "NEW".clone(), message: "${r.delta} new failure(s) beyond baseline".clone() })
+        } else if include_stale && r.delta < 0i64 {
+            out.push(Problem { file: r.file.clone(), kind: "STALE".clone(), message: "only ${r.unexpected} failure(s), baseline ${r.baseline}".clone() })
+        }
+    }
+    out
+}
+
+
+pub fn SltBaseline.rule_usage(results: Vec<FileResult>, rules: Vec<Rule>) -> str {
+    let out = "[slt] allowlisted failures by rule:\n"
+    for ri in 0..rules.len() {
+        let rule = rules[ri].clone()
+        let count = 0i64
+        for fi in 0..results.len() {
+            let r = results[fi].clone()
+            for k in 0..r.failures.len() {
+                let f = r.failures[k].clone()
+                if f.allow_rule == rule.id { count += 1i64 }
+            }
+        }
+        out = "${out}  ${rule.id} ${count}  ${rule.reason}\n"
+    }
+    out
+}
+
+pub fn SltBaseline.delta_table(results: Vec<FileResult>, details: bool) -> str {
+    let out = "file queries pass fail allowed unexp base delta status\n"
+    let queries = 0i64
+    let pass = 0i64
+    let fail = 0i64
+    let allowed = 0i64
+    let unexp = 0i64
+    let base = 0i64
+    let delta_sum = 0i64
+    for ri in 0..results.len() {
+        let r = results[ri].clone()
+        queries += r.q_total
+        pass += r.q_pass
+        fail += r.gated_fail
+        allowed += r.allowlisted
+        unexp += r.unexpected
+        base += r.baseline
+        delta_sum += r.delta
+        out = "${out}${r.file} ${r.q_total} ${r.q_pass} ${r.gated_fail} ${r.allowlisted} ${r.unexpected} ${r.baseline} ${r.delta} ${r.status}\n"
+        if details && r.delta > 0i64 {
+            out = "${out}  ! ${r.file}: ${r.new_keys.len()} new failure signature(s)\n"
+        }
+    }
+    let total_status = if delta_sum == 0i64 { "PASS".clone() } else if delta_sum > 0i64 { "FAIL".clone() } else { "STALE".clone() }
+    out = "${out}TOTAL ${queries} ${pass} ${fail} ${allowed} ${unexp} ${base} ${delta_sum} ${total_status}\n"
+    out
+}

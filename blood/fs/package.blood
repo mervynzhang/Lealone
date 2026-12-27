@@ -1,0 +1,11 @@
+/// Lealone filesystem abstraction: FilePath schemes and basic/encrypted FileStorage streams.
+Package {
+    name: "fs"
+    caps: [.Fs]
+    test_caps: [.Fs, .Clock]
+    deps: [Dep { name: "common", caps: [], allow_ffi: true }]
+    batches: [
+        Batch { name: "fs", include: ["fs/*.blood"], exclude: ["fs/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["fs/*_tests.blood"] }
+    ]
+}

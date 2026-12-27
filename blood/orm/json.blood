@@ -1,0 +1,258 @@
+/// JSON helpers backing ORM model serialization (Lealone Json/JsonObject/JsonArray shape).
+namespace lealone.orm.json;
+
+pub fn json_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn json_array(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        b.push(items[i].clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn json_put(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            let nk = keys.clone()
+            let nv = values.clone()
+            nk.push(key.clone())
+            nv.push(value.clone())
+            std.json.Value.Object { keys: nk, values: nv }
+        },
+        _ => {
+            let ob = std.json.object()
+            ob.push(key, value)
+            ob.finish()
+        },
+    }
+}
+
+pub fn json_encode(v: std.json.Value) -> str {
+    std.json.encode(v)
+}
+
+pub fn json_decode(text: str) -> std.json.Value fails { lealone.common.DbError } {
+    try {
+        std.json.decode<std.json.Value>(text)?
+    } catch {
+        std.json.Bad { .. } => fail lealone.common.general("invalid json"),
+    }
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if i < values.len() && keys.get(i) == key {
+                    return Option.Some(values.get(i).clone())
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn json_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn json_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let parsed: Option<i64> = try {
+                Option.Some(std.num.parse_i64(value.text.clone())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow {} => Option.None,
+            }
+            parsed
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn json_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let parsed: Option<f64> = try {
+                Option.Some(std.num.parse_f64(value.text.clone())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        },
+        _ => Option.None,
+    }
+}
+
+/// JSON naming/format policies mirroring ORM JsonFormat.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum JsonFormat {
+    Default,
+    LowerUnderscore,
+    Frontend,
+}
+
+pub fn JsonFormat.default_format() -> JsonFormat { JsonFormat.Default }
+pub fn JsonFormat.lower_underscore_format() -> JsonFormat { JsonFormat.LowerUnderscore }
+pub fn JsonFormat.frontend_format() -> JsonFormat { JsonFormat.Frontend }
+
+fn oj_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn oj_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(oj_lower(s.byte(i))) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn oj_camel_from_underscore(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let upper_next = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' { upper_next = true }
+        else if upper_next {
+            if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+            upper_next = false
+        } else {
+            out.push_byte(oj_lower(b))
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn JsonFormat.convert_name(f: JsonFormat, name: str) -> str {
+    match f {
+        JsonFormat.Default => name.clone(),
+        JsonFormat.LowerUnderscore => oj_lower_str(name),
+        JsonFormat.Frontend => oj_camel_from_underscore(name),
+    }
+}
+
+pub fn JsonFormat.includes_internal_fields(f: JsonFormat) -> bool {
+    !(f is JsonFormat.Frontend)
+}
+
+pub fn JsonFormat.encode_boolean(f: JsonFormat, v: bool) -> std.json.Value {
+    match f {
+        JsonFormat.Frontend => std.json.Value.Bool { value: v },
+        _ => std.json.Value.from_i64(if v { 1i64 } else { 0i64 }),
+    }
+}
+
+pub fn JsonFormat.decode_boolean(f: JsonFormat, v: std.json.Value) -> Option<bool> {
+    match f {
+        JsonFormat.Frontend => match v {
+            std.json.Value.Bool { value } => Option.Some(value),
+            _ => Option.None,
+        },
+        _ => match json_i64(v.clone()) {
+            Option.Some(0i64) => Option.Some(false),
+            Option.Some(_) => Option.Some(true),
+            Option.None => match v {
+                std.json.Value.Bool { value } => Option.Some(value),
+                _ => Option.None,
+            },
+        },
+    }
+}
+
+fn oj_value(v: std.json.Value) -> lealone.common.Value {
+    match v {
+        std.json.Value.Null => lealone.common.Value.Null,
+        std.json.Value.Str { value } => lealone.common.Value.Text(value.clone()),
+        std.json.Value.Number { value } => {
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(value.text.clone())?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+            match parsed {
+                Option.Some(i) => lealone.common.Value.Int(i),
+                Option.None => lealone.common.Value.Real(std.num.parse_f64(value.text.clone()) ?? 0.0f64),
+            }
+        },
+        std.json.Value.Bool { value } => lealone.common.Value.Bool(value),
+        std.json.Value.List { items } => {
+            let out: Vec<lealone.common.Value> = Vec.new()
+            for i in 0..items.len() { out.push(oj_value(items.get(i).clone())) }
+            lealone.common.Value.Array(out)
+        },
+        std.json.Value.Object { keys, values } => {
+            let out: Vec<lealone.common.Value> = Vec.new()
+            for i in 0..keys.len() {
+                let pair: Vec<lealone.common.Value> = Vec.new()
+                pair.push(lealone.common.Value.Text(keys.get(i).clone()))
+                if i < values.len() { pair.push(oj_value(values.get(i).clone())) }
+                else { pair.push(lealone.common.Value.Null) }
+                out.push(lealone.common.Value.Array(pair))
+            }
+            lealone.common.Value.Array(out)
+        },
+    }
+}
+
+pub struct JsonArray {
+    priv value: std.json.Value,
+}
+
+pub fn JsonArray.new(items: Vec<std.json.Value>) -> JsonArray {
+    JsonArray { value: json_array(items) }
+}
+
+pub fn JsonArray.encode(a: JsonArray) -> str {
+    json_encode(a.value.clone())
+}
+
+pub fn JsonArray.parse(text: str) -> JsonArray fails { lealone.common.DbError } {
+    JsonArray { value: json_decode(text)? }
+}
+
+fn oj_array_item(a: JsonArray, index: u64) -> Option<std.json.Value> {
+    match a.value {
+        std.json.Value.List { items } => {
+            if index < items.len() { Option.Some(items.get(index).clone()) } else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn JsonArray.get_list(a: JsonArray, index: u64) -> Vec<lealone.common.Value> {
+    let out: Vec<lealone.common.Value> = Vec.new()
+    match oj_array_item(a, index) {
+        Option.Some(v) => match v {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() { out.push(oj_value(items.get(i).clone())) }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    out
+}
+
+pub fn JsonArray.get_set(a: JsonArray, index: u64) -> Vec<lealone.common.Value> {
+    JsonArray.get_list(a, index)
+}
+
+pub fn JsonArray.get_map(a: JsonArray, index: u64) -> Vec<(str, lealone.common.Value)> {
+    let out: Vec<(str, lealone.common.Value)> = Vec.new()
+    match oj_array_item(a, index) {
+        Option.Some(v) => match v {
+            std.json.Value.Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let val = if i < values.len() { oj_value(values.get(i).clone()) } else { lealone.common.Value.Null }
+                    out.push((keys.get(i).clone(), val))
+                }
+            },
+            _ => {},
+        },
+        Option.None => {},
+    }
+    out
+}

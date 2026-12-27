@@ -1,0 +1,215 @@
+namespace lealone.server.tests;
+
+test "packet handler executes SQL on a server session" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("srv", lealone.common.default_config())
+        let s = db.create_session()
+        let r0 = lealone.server.handle_request(
+            mut db,
+            mut s,
+            lealone.net.Request.Execute { sql: "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)" },
+        )
+        match r0 {
+            .Ok { .. } => {},
+            .Error { msg } => { dbg(msg); assert false },
+        }
+        let r1 = lealone.server.handle_request(
+            mut db,
+            mut s,
+            lealone.net.Request.Execute { sql: "INSERT INTO t VALUES (1, 'a')" },
+        )
+        match r1 {
+            .Ok { changes, .. } => assert changes == 1u64,
+            .Error { msg } => { dbg(msg); assert false },
+        }
+        let r2 = lealone.server.handle_request(
+            mut db,
+            mut s,
+            lealone.net.Request.Execute { sql: "SELECT * FROM t" },
+        )
+        match r2 {
+            .Ok { rows, .. } => assert rows.len() == 1u64,
+            .Error { msg } => { dbg(msg); assert false },
+        }
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "packet handler executes prepared batch request" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("srv_batch", lealone.common.default_config())
+        let s = db.create_session()
+        let r0 = lealone.server.handle_request(
+            mut db, mut s,
+            lealone.net.Request.Execute { sql: "CREATE TABLE b (id INT PRIMARY KEY, v INT)".clone() },
+        )
+        match r0 { .Ok { .. } => {}, .Error { msg } => { dbg(msg); assert false } }
+        let params: Vec<Vec<lealone.common.Value>> = Vec.new()
+        for i in 1i64..=5i64 {
+            let row: Vec<lealone.common.Value> = Vec.new()
+            row.push(lealone.common.int(i))
+            row.push(lealone.common.int(i * 10i64))
+            params.push(row)
+        }
+        let r1 = lealone.server.handle_request(
+            mut db, mut s,
+            lealone.net.Request.Batch { sql: "INSERT INTO b VALUES(?, ?)".clone(), params },
+        )
+        match r1 {
+            .Ok { columns, rows, changes } => {
+                assert changes == 5u64
+                assert columns.len() == 1u64 && columns[0] == "COUNT"
+                assert rows.len() == 5u64
+                for i in 0..rows.len() { assert rows[i][0].as_i64() == Option.Some(1i64) }
+            },
+            .Error { msg } => { dbg(msg); assert false },
+        }
+        let r2 = lealone.server.handle_request(
+            mut db, mut s,
+            lealone.net.Request.Execute { sql: "SELECT count(*), sum(v) FROM b".clone() },
+        )
+        match r2 {
+            .Ok { rows, .. } => {
+                assert rows.len() == 1u64
+                assert rows[0][0].as_i64() == Option.Some(5i64)
+                assert rows[0][1].as_i64() == Option.Some(150i64)
+            },
+            .Error { msg } => { dbg(msg); assert false },
+        }
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+fn client_roundtrip_probe(port: u16, id: i64) -> bool needs { std.sys.Net } {
+    let good = try {
+        let c = lealone.client.ClientSession.open(port)?
+        defer c.close()
+        let r1 = c.execute("INSERT INTO t VALUES (${id}, 'client${id}')")?
+        let inserted = match r1 {
+            .Ok { changes, .. } => changes == 1u64,
+            .Error { msg } => { dbg(msg); false },
+        }
+        let r2 = c.execute("SELECT name FROM t WHERE id = ${id}")?
+        let found = match r2 {
+            .Ok { rows, .. } => {
+                if rows.len() != 1u64 {
+                    false
+                } else {
+                    lealone.common.Value.to_text(rows[0][0].clone()) == "client${id}"
+                }
+            },
+            .Error { msg } => { dbg(msg); false },
+        }
+        inserted && found
+    } catch {
+        err => { dbg(err); false },
+    }
+    good
+}
+
+test "scheduled server serves multiple clients over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("sched_net", lealone.common.default_config())
+        let setup = db.create_session()
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+        db.close_session(mut setup)
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let inboxes = std.Vec.new_linear<std.sync.Channel<lealone.server.ServerJob>>()
+        inboxes.push_linear(std.sync.Channel.new<lealone.server.ServerJob>(32u64))
+        inboxes.push_linear(std.sync.Channel.new<lealone.server.ServerJob>(32u64))
+        let inbox_view = std.Vec.view_linear(inboxes)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, inbox_view[0])
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, inbox_view[1])
+            }
+            let c0 = fork { client_roundtrip_probe(port, 1i64) }
+            let c1 = fork { client_roundtrip_probe(port, 2i64) }
+            let served = try {
+                lealone.server.serve_scheduled(move srv, inbox_view, 2u64, 16u64)?
+            } catch {
+                err => { dbg(err); 0u64 }
+            }
+            match inbox_view[0].send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item) },
+            }
+            match inbox_view[1].send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item) },
+            }
+            let j0 = c0.join_ok()
+            let j1 = c1.join_ok()
+            let a = s0.join_ok()
+            let b = s1.join_ok()
+            j0 && j1 && served == 4u64 && a == 4u64 && b == 4u64
+        }
+        std.Vec.drain_with(move inboxes, |move inbox| {
+            std.sync.Channel.close_drain<lealone.server.ServerJob>(move inbox, |move job| { lealone.server.release_job(move job) })
+        })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "scheduler session executes prepared batch job" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("sched_batch", lealone.common.default_config())
+        let setup = db.create_session()
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE sb (id INT PRIMARY KEY, v INT)")?
+        db.close_session(mut setup)
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let sid = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let params: Vec<Vec<lealone.common.Value>> = Vec.new()
+            for i in 1i64..=4i64 {
+                let row: Vec<lealone.common.Value> = Vec.new()
+                row.push(lealone.common.int(i))
+                row.push(lealone.common.int(i * 10i64))
+                params.push(row)
+            }
+            let reply = try { lealone.server.execute_session_batch_async(in0, sid, "INSERT INTO sb VALUES(?, ?)".clone(), params)? } catch {
+                err => { let _ = err; std.sync.Channel.new<lealone.net.Response>(1u64) }
+            }
+            let batch_resp = try { lealone.server.recv_response(move reply)? } catch { _ => lealone.net.Response.Error { msg: "recv".clone() } }
+            let batch_ok = match batch_resp {
+                .Ok { rows, changes, .. } => changes == 4u64 && rows.len() == 4u64,
+                .Error { msg } => { let _ = msg; false },
+            }
+            let sel = try { lealone.server.execute_session(in0, sid, "SELECT count(*), sum(v) FROM sb".clone())? } catch { _ => lealone.net.Response.Error { msg: "sel".clone() } }
+            let value_ok = match sel {
+                .Ok { rows, .. } => rows.len() == 1u64
+                    && rows[0][0].as_i64() == Option.Some(4i64)
+                    && rows[0][1].as_i64() == Option.Some(100i64),
+                .Error { msg } => { let _ = msg; false },
+            }
+            match in0.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err {
+                    std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item),
+                },
+            }
+            let h0 = s0.join_ok()
+            batch_ok && value_ok && h0 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

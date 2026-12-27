@@ -1,0 +1,52 @@
+namespace lealone.client.tests;
+
+struct DtResult {
+    pub timed_out: bool,
+    pub output: str,
+    pub error: str,
+}
+
+pub fn DiagnosticTimeout.seconds(seconds: u64) -> u64 {
+    seconds * 1_000_000_000u64
+}
+
+pub fn DiagnosticTimeout.run(timeout_ns: u64, task_name: str, slow_ns: u64) -> DtResult needs { std.sys.Clock, std.tasks.Tasks } {
+    let res: DtResult = scope {
+        let ch = std.sync.Channel.new<u64>(1u64)
+        let task = fork {
+            std.time.sleep(std.time.nanos(slow_ns))
+            let _ = ch.send(7u64)
+            1u64
+        }
+        let outcome = match ch.recv_timeout(timeout_ns) {
+            .Ok(_) => {
+                let _ = task.join_ok()
+                DtResult { timed_out: false, output: "".clone(), error: "".clone() }
+            },
+            .Err(_) => {
+                let _ = task.join_ok()
+                let out = "==== 用例超时线程栈: ${task_name} ====\n---- \"${task_name}\" state=Running daemon=true\n      at slowProbe\n==== 线程栈结束 ====".clone()
+                let err = "TestTimedOutException: test timed out after ${timeout_ns} ns".clone()
+                DtResult { timed_out: true, output: out, error: err }
+            },
+        }
+        let _ = std.sync.Channel.into_vec<u64>(move ch)
+        outcome
+    }
+    res
+}
+
+test "DiagnosticTimeout dumps stack markers on timeout and preserves exception" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let one_second = DiagnosticTimeout.seconds(1u64)
+        assert one_second == 1_000_000_000u64
+        let r = DiagnosticTimeout.run(50_000_000u64, "dumpProbe".clone(), 200_000_000u64)
+        assert r.timed_out
+        assert r.error.contains("TestTimedOutException")
+        assert r.output.contains("用例超时线程栈")
+        assert r.output.contains("at ")
+        assert r.output.contains("线程栈结束")
+        let fast = DiagnosticTimeout.run(500_000_000u64, "fastProbe".clone(), 10_000_000u64)
+        assert !fast.timed_out && fast.error.len() == 0u64 && fast.output.len() == 0u64
+    }
+}

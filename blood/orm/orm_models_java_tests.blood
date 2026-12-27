@@ -1,0 +1,162 @@
+namespace lealone.orm.tests;
+
+priv fn omj_table(name: str, props: Vec<lealone.orm.Property>) -> lealone.orm.ModelTable {
+    lealone.orm.ModelTable.new(name.clone(), props)
+}
+
+priv fn omj_p(name: str, kind: lealone.orm.ColumnKind, pk: bool, nullable: bool) -> lealone.orm.Property {
+    lealone.orm.Property.new(name.clone(), kind, pk, nullable)
+}
+
+test "ORM generated model tables Customer CustomerAddress Product Order OrderItem User JsonTestTable" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_models_java", lealone.common.default_config())
+        let s = db.create_session()
+
+        // Customer / CustomerAddress / Product / Order / OrderItem / User / JsonTestTable model tables
+        let cp: Vec<lealone.orm.Property> = Vec.new()
+        cp.push(omj_p("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        cp.push(omj_p("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        cp.push(omj_p("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+        cp.push(omj_p("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let customer = omj_table("customer".clone(), cp)
+
+        let cap: Vec<lealone.orm.Property> = Vec.new()
+        cap.push(omj_p("customer_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        cap.push(omj_p("city".clone(), lealone.orm.ColumnKind.Text, false, true))
+        cap.push(omj_p("street".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let customer_address = omj_table("customer_address".clone(), cap)
+
+        let pp: Vec<lealone.orm.Property> = Vec.new()
+        pp.push(omj_p("product_id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        pp.push(omj_p("product_name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        pp.push(omj_p("category".clone(), lealone.orm.ColumnKind.Text, false, true))
+        pp.push(omj_p("unit_price".clone(), lealone.orm.ColumnKind.Real, false, true))
+        let product = omj_table("product".clone(), pp)
+
+        let op: Vec<lealone.orm.Property> = Vec.new()
+        op.push(omj_p("customer_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        op.push(omj_p("order_id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        op.push(omj_p("order_date".clone(), lealone.orm.ColumnKind.Text, false, true))
+        op.push(omj_p("total".clone(), lealone.orm.ColumnKind.Real, false, true))
+        let order = omj_table("orders".clone(), op)
+
+        let oip: Vec<lealone.orm.Property> = Vec.new()
+        oip.push(omj_p("order_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        oip.push(omj_p("product_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        oip.push(omj_p("product_count".clone(), lealone.orm.ColumnKind.Int, false, true))
+        let order_item = omj_table("order_item".clone(), oip)
+
+        let up: Vec<lealone.orm.Property> = Vec.new()
+        up.push(omj_p("name".clone(), lealone.orm.ColumnKind.Text, true, false))
+        up.push(omj_p("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+        up.push(omj_p("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+        up.push(omj_p("id".clone(), lealone.orm.ColumnKind.Int, false, true))
+        up.push(lealone.orm.Property.with_sql_type(omj_p("phones".clone(), lealone.orm.ColumnKind.Text, false, true), "array".clone()))
+        let user = omj_table("user".clone(), up)
+
+        let jp: Vec<lealone.orm.Property> = Vec.new()
+        jp.push(omj_p("property_name1".clone(), lealone.orm.ColumnKind.Int, false, true))
+        jp.push(omj_p("property_name2".clone(), lealone.orm.ColumnKind.Int, false, true))
+        jp.push(omj_p("b".clone(), lealone.orm.ColumnKind.Bool, false, true))
+        let json_table = lealone.orm.ModelTable.with_json_format(omj_table("json_test_table".clone(), jp), "lower_underscore_format".clone())
+
+        // create all tables via ModelTable.create_sql
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(customer.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(customer_address.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(product.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(order.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(order_item.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(user.clone()))?
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(json_table.clone()))?
+
+        // Customer insert/find/json and has_many relation
+        let cust = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer.clone()), "id".clone(), lealone.common.Value.Int(100i64))
+        let cust = lealone.orm.OrmModel.set(cust, "name".clone(), lealone.common.Value.Text("c1".clone()))
+        let cust = lealone.orm.OrmModel.set(cust, "notes".clone(), lealone.common.Value.Text("n1".clone()))
+        let cust = lealone.orm.OrmModel.set(cust, "phone".clone(), lealone.common.Value.Int(123i64))
+        assert lealone.orm.OrmModel.insert(cust.clone(), mut db, mut s)?.changes == 1u64
+        let cfound = match lealone.orm.ModelTable.find_by_id(customer.clone(), mut db, mut s, lealone.common.Value.Int(100i64))? { .Some(m) => m, .None => { assert false; cust.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(cfound.clone(), "name".clone())) == "c1"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(cfound.clone(), "notes".clone())) == "n1"
+        let cjson = lealone.orm.OrmModel.encode(cfound.clone())
+        let cback = lealone.orm.OrmModel.decode(customer.clone(), cjson)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(cback, "phone".clone())) == "123"
+
+        // CustomerAddress + belongs_to Customer via customer_id
+        let addr = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(customer_address.clone()), "customer_id".clone(), lealone.common.Value.Int(100i64))
+        let addr = lealone.orm.OrmModel.set(addr, "city".clone(), lealone.common.Value.Text("c1".clone()))
+        let addr = lealone.orm.OrmModel.set(addr, "street".clone(), lealone.common.Value.Text("s1".clone()))
+        assert lealone.orm.OrmModel.insert(addr.clone(), mut db, mut s)?.changes == 1u64
+        let addrs = lealone.orm.ModelTable.has_many(customer.clone(), cfound.clone(), customer_address.clone(), "customer_id".clone(), mut db, mut s)?
+        assert addrs.len() == 1u64 && lealone.common.Value.to_text(lealone.orm.OrmModel.get(addrs[0u64].clone(), "city".clone())) == "c1"
+        match lealone.orm.ModelTable.belongs_to(addr.clone(), customer.clone(), "customer_id".clone(), mut db, mut s)? {
+            .Some(c) => assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(c, "id".clone())) == "100",
+            .None => assert false,
+        }
+
+        // Product
+        let prod = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(product.clone()), "product_id".clone(), lealone.common.Value.Int(10i64))
+        let prod = lealone.orm.OrmModel.set(prod, "product_name".clone(), lealone.common.Value.Text("p1".clone()))
+        let prod = lealone.orm.OrmModel.set(prod, "category".clone(), lealone.common.Value.Text("cat1".clone()))
+        let prod = lealone.orm.OrmModel.set(prod, "unit_price".clone(), lealone.common.Value.Real(12.5f64))
+        assert lealone.orm.OrmModel.insert(prod.clone(), mut db, mut s)?.changes == 1u64
+        let pfound = match lealone.orm.ModelTable.find_by_id(product.clone(), mut db, mut s, lealone.common.Value.Int(10i64))? { .Some(m) => m, .None => { assert false; prod.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(pfound.clone(), "product_name".clone())) == "p1"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(pfound.clone(), "category".clone())) == "cat1"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(pfound.clone(), "unit_price".clone())) == "12.5"
+
+        // Order
+        let ord = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(order.clone()), "order_id".clone(), lealone.common.Value.Int(2001i64))
+        let ord = lealone.orm.OrmModel.set(ord, "customer_id".clone(), lealone.common.Value.Int(100i64))
+        let ord = lealone.orm.OrmModel.set(ord, "order_date".clone(), lealone.common.Value.Text("2018-01-01".clone()))
+        let ord = lealone.orm.OrmModel.set(ord, "total".clone(), lealone.common.Value.Real(99.5f64))
+        assert lealone.orm.OrmModel.insert(ord.clone(), mut db, mut s)?.changes == 1u64
+        let ofound = match lealone.orm.ModelTable.find_by_id(order.clone(), mut db, mut s, lealone.common.Value.Int(2001i64))? { .Some(m) => m, .None => { assert false; ord.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(ofound.clone(), "order_date".clone())) == "2018-01-01"
+        let orders = lealone.orm.ModelTable.has_many(customer.clone(), cfound.clone(), order.clone(), "customer_id".clone(), mut db, mut s)?
+        assert orders.len() == 1u64
+
+        // OrderItem with order/product association fields
+        let item = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(order_item.clone()), "order_id".clone(), lealone.common.Value.Int(2001i64))
+        let item = lealone.orm.OrmModel.set(item, "product_id".clone(), lealone.common.Value.Int(10i64))
+        let item = lealone.orm.OrmModel.set(item, "product_count".clone(), lealone.common.Value.Int(3i64))
+        assert lealone.orm.OrmModel.insert(item.clone(), mut db, mut s)?.changes == 1u64
+        let ihp = Vec.new()
+        ihp.push(lealone.common.Value.Int(2001i64))
+        let iq = lealone.orm.OrmModel.where_eq(lealone.orm.OrmModel.new(order_item.clone()), "order_id".clone(), lealone.common.Value.Int(2001i64))
+        let ifound = match lealone.orm.OrmModel.find_first(iq, mut db, mut s)? { .Some(m) => m, .None => { assert false; item.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(ifound.clone(), "product_id".clone())) == "10"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(ifound.clone(), "product_count".clone())) == "3"
+
+        // User with phones array JSON roundtrip (covered by generated User model)
+        let upv: Vec<lealone.common.Value> = Vec.new()
+        upv.push(lealone.common.Value.Int(1i64)); upv.push(lealone.common.Value.Int(2i64)); upv.push(lealone.common.Value.Int(3i64))
+        let u = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(user.clone()), "name".clone(), lealone.common.Value.Text("Rob".clone()))
+        let u = lealone.orm.OrmModel.set(u, "notes".clone(), lealone.common.Value.Text("u-notes".clone()))
+        let u = lealone.orm.OrmModel.set(u, "phone".clone(), lealone.common.Value.Int(555i64))
+        let u = lealone.orm.OrmModel.set(u, "id".clone(), lealone.common.Value.Int(12345i64))
+        let u = lealone.orm.OrmModel.set(u, "phones".clone(), lealone.common.Value.Array(upv))
+        assert lealone.orm.OrmModel.insert(u.clone(), mut db, mut s)?.changes == 1u64
+        let ufound = match lealone.orm.ModelTable.find_by_id(user.clone(), mut db, mut s, lealone.common.Value.Text("Rob".clone()))? { .Some(m) => m, .None => { assert false; u.clone() } }
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(ufound.clone(), "phones".clone())) == "[1,2,3]"
+        let uj = lealone.orm.OrmModel.encode(ufound.clone())
+        let ub = lealone.orm.OrmModel.decode(user.clone(), uj)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(ub.clone(), "notes".clone())) == "u-notes"
+
+        // JsonTestTable lower_underscore format
+        let jt = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(json_table.clone()), "property_name1".clone(), lealone.common.Value.Int(1i64))
+        let jt = lealone.orm.OrmModel.set(jt, "property_name2".clone(), lealone.common.Value.Int(30i64))
+        let jt = lealone.orm.OrmModel.set(jt, "b".clone(), lealone.common.Value.Bool(true))
+        assert lealone.orm.OrmModel.insert(jt.clone(), mut db, mut s)?.changes == 1u64
+        let jt_found = lealone.orm.OrmModel.find(lealone.orm.OrmModel.new(json_table.clone()), mut db, mut s)?
+        assert jt_found.len() == 1u64
+        let jt_json = lealone.orm.OrmModel.encode(jt_found[0u64].clone())
+        assert jt_json.contains("\"property_name1\":1") && jt_json.contains("\"property_name2\":30") && jt_json.contains("\"b\":true")
+        let jt_back = lealone.orm.OrmModel.decode(json_table.clone(), jt_json)?
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(jt_back, "b".clone())) == "true"
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,33 @@
+namespace lealone.client.tests;
+
+test "LealoneClient connection lifecycle and concurrent open/close" {
+    let url = "jdbc:lealone:embed:lealone;user=root;password="
+    let client = lealone.client.LealoneClient.new()
+    let total = 0u64
+    let loops = 0u64
+    while loops < 2u64 {
+        let conns: Vec<lealone.client.JdbcConnection> = Vec.new()
+        let i = 0u64
+        while i < 20u64 {
+            let c = lealone.client.LealoneClient.open(mut client, url.clone())?
+            assert !c.closed && c.slot < 10u64
+            conns.push(c)
+            i += 1u64
+        }
+        assert conns.len() == 20u64
+        for j in 0..conns.len() {
+            let mut_c = conns[j].clone()
+            lealone.client.JdbcConnection.close(mut mut_c)
+            assert mut_c.closed
+        }
+        total += 20u64
+        loops += 1u64
+    }
+    assert client.opened == total
+    assert total == 40u64
+    let ar = lealone.client.LealoneClient.get_connection(mut client, url.clone())
+    assert lealone.common.AsyncResult.is_ok(ar)
+    assert client.opened == 41u64
+    let bad = lealone.client.LealoneClient.get_connection(mut client, "not-a-url".clone())
+    assert lealone.common.AsyncResult.is_error(bad)
+}

@@ -1,0 +1,335 @@
+namespace lealone.aose.tests;
+
+test "btree map put get remove and order" {
+    let m = lealone.aose.BTreeMap.new<lealone.common.Value, lealone.common.Value>("test")
+    let _ = m.put(lealone.common.int(3i64), lealone.common.text("c"))
+    let _ = m.put(lealone.common.int(1i64), lealone.common.text("a"))
+    let _ = m.put(lealone.common.int(2i64), lealone.common.text("b"))
+    assert m.len() == 3u64
+    match m.get_cloned(lealone.common.int(2i64)) {
+        .Some(v) => assert lealone.common.Value.to_text(v) == "b",
+        .None => assert false,
+    }
+    let keys = m.keys()
+    assert keys.len() == 3u64
+    assert keys[0] == lealone.common.int(1i64)
+    assert keys[2] == lealone.common.int(3i64)
+    let removed = m.remove(lealone.common.int(2i64))
+    match removed {
+        .Some(v) => assert lealone.common.Value.to_text(v) == "b",
+        .None => assert false,
+    }
+    assert m.len() == 2u64
+}
+
+test "btree cursor and range" {
+    let m = lealone.aose.BTreeMap.new<lealone.common.Value, lealone.common.Value>("range")
+    for i in 0..5u64 {
+        let _ = m.put(lealone.common.int(i.to_i64()), lealone.common.int((i * 10u64).to_i64()))
+    }
+    let c = m.cursor()
+    let first = c.next()
+    match first {
+        .Some(kv) => {
+            assert kv.0 == lealone.common.int(0i64)
+            assert kv.1 == lealone.common.int(0i64)
+        },
+        .None => assert false,
+    }
+    let rest = m.range_cloned(Option.Some(lealone.common.int(2i64)), Option.Some(lealone.common.int(3i64)))
+    assert rest.len() == 2u64
+    assert rest[0].0 == lealone.common.int(2i64)
+    assert rest[1].0 == lealone.common.int(3i64)
+}
+
+test "chunk manager allocates and reads bytes" {
+    let cm = lealone.aose.ChunkManager.new(16u64)
+    let bytes = std.bytes.of_str("hello")
+    let ref = cm.allocate(5u64)
+    let r = match ref {
+        .Some(x) => x,
+        .None => {
+            assert false
+            lealone.aose.ChunkRef { chunk_id: 0u64, off: 0u64, len: 0u64 }
+        }
+    }
+    assert r.chunk_id == 0u64 && r.off == 0u64
+    assert cm.write(r.chunk_id, r.off, bytes.view_of())
+    let got = cm.read(r.chunk_id, r.off, 5u64)
+    match got {
+        .Some(g) => assert std.bytes.eq(g.view_of(), bytes.view_of()),
+        .None => assert false,
+    }
+    assert cm.chunk_count() == 1u64
+}
+
+test "AOStorage names maps and stores values" {
+    let cfg = lealone.common.default_config()
+    let s = lealone.aose.AOStorage.new(cfg)
+    let a = s.open_map("a")
+    let b = s.open_map("b")
+    let a2 = s.open_map("a")
+    assert a == a2 && a != b
+    assert s.map_count() == 2u64
+    s.put(a, lealone.common.int(1i64), lealone.common.text("x"))?
+    match s.get(a, lealone.common.int(1i64))? {
+        .Some(v) => assert lealone.common.Value.to_text(v) == "x",
+        .None => assert false,
+    }
+    assert s.contains(a, lealone.common.int(1i64))?
+    assert !s.contains(b, lealone.common.int(1i64))?
+    assert s.map_len(a)? == 1u64
+}
+
+test "page info and metadata" {
+    let p = lealone.aose.PageInfo.leaf(1u64, 2u64, 100u64, 50u64)
+    assert p.is_leaf()
+    assert p.end() == 150u64
+    let n = lealone.aose.PageInfo.node(2u64, 2u64, 150u64, 20u64)
+    assert !n.is_leaf()
+}
+
+test "chunk manager persists and reloads chunk files" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aose-chunk-persist"
+        let cm = lealone.aose.ChunkManager.new(16u64)
+        let bytes = std.bytes.of_str("persist-me")
+        let ref = cm.allocate(10u64)
+        let r = match ref {
+            .Some(x) => x,
+            .None => { assert false; lealone.aose.ChunkRef { chunk_id: 0u64, off: 0u64, len: 0u64 } },
+        }
+        assert cm.write(r.chunk_id, r.off, bytes.view_of())
+        cm.save(dir)?
+        let loaded = lealone.aose.ChunkManager.load(16u64, dir)?
+        assert loaded.chunk_count() == 1u64
+        let got = loaded.read(r.chunk_id, r.off, 10u64)
+        match got {
+            .Some(g) => assert std.bytes.eq(g.view_of(), bytes.view_of()),
+            .None => assert false,
+        }
+    }
+}
+
+test "AOStorage persists maps and reloads them" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aose-storage-persist"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let s = lealone.aose.AOStorage.new(cfg.clone())
+        let m = s.open_map("t")
+        s.put(m, lealone.common.int(1i64), lealone.common.text("one"))?
+        s.put(m, lealone.common.int(2i64), lealone.common.text("two"))?
+        s.save()?
+        // Java AOSE db_N/t_N/i_N directory layout is present and decodable.
+        let aose = std.path.join(dir.clone(), "aose".clone())
+        assert std.sys.Fs.exists(std.path.join(aose.clone(), "db_0/t_0_0/c_2_2.db".clone()))?
+        let meta_path = std.path.join(aose.clone(), "db_1/t_1_0/c_2_2.db".clone())
+        assert std.sys.Fs.exists(meta_path.clone())?
+        let meta_raw = std.sys.Fs.read(meta_path)?
+        let meta_leaf = match lealone.aose.decode_row_map_chunk(meta_raw) { Option.Some(l) => l, Option.None => { assert false; lealone.aose.NativeRowLeafPage.new() } }
+        assert meta_leaf.rows.len() == 1u64
+        match meta_leaf.rows[0u64][2u64].clone() { lealone.aose.NativeValue.Text(t) => assert t == "t", _ => assert false }
+        let data_path = std.path.join(aose.clone(), "db_1/t_1_8/c_2_2.db".clone())
+        assert std.sys.Fs.exists(data_path.clone())?
+        let data_raw = std.sys.Fs.read(data_path)?
+        let nf = match lealone.aose.NativeChunkFile.decode(data_raw.clone()) { Option.Some(f) => f, Option.None => { assert false; lealone.aose.NativeChunkFile { header: lealone.aose.NativeChunkHeader.new(), pages: Vec.new(), removed_pages: Vec.new(), data: Vec.new() } } }
+        assert nf.header.map_size == 2i64 && nf.pages.len() >= 1u64
+        let data_leaf = match lealone.aose.decode_value_map_chunk(data_raw) { Option.Some(l) => l, Option.None => { assert false; lealone.aose.NativeKeyValueLeafPage.new() } }
+        assert data_leaf.keys.len() == 2u64 && data_leaf.values.len() == 2u64
+        match data_leaf.keys[0u64].clone() { lealone.aose.NativeValue.Long(x) => assert x == 1i64, _ => assert false }
+        match data_leaf.values[0u64].clone() { lealone.aose.NativeValue.Text(t) => assert t == "one", _ => assert false }
+
+        let s2 = lealone.aose.AOStorage.open(cfg)?
+        let m2 = s2.open_map("t")
+        assert m2 == m
+        match s2.get(m2, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "one",
+            .None => assert false,
+        }
+        match s2.get(m2, lealone.common.int(2i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "two",
+            .None => assert false,
+        }
+        assert s2.map_len(m2)? == 2u64
+    }
+}
+
+test "AOStorage persists index maps as multi-page i_1_N native chunks" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aose-index-layout-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let s = lealone.aose.AOStorage.new(cfg.clone())
+        let mid = lealone.aose.AOStorage.open_map(mut s, "index-1-2".clone())
+        assert mid == 0u64
+        for i in 1i64..=100i64 {
+            lealone.aose.AOStorage.put(mut s, mid, lealone.common.Value.Int(i), lealone.common.Value.Text("v${i}"))?
+        }
+        let tmap = lealone.aose.AOStorage.open_map(mut s, "table-0".clone())
+        lealone.aose.AOStorage.put(mut s, tmap, lealone.common.Value.Int(1i64), lealone.common.Value.Text("row"))?
+        lealone.aose.AOStorage.save(s)?
+        let idx_path = std.path.join(dir.clone(), "aose/db_1/i_1_8/c_2_2.db".clone())
+        assert std.sys.Fs.exists(idx_path.clone())?
+        let raw = std.sys.Fs.read(idx_path)?
+        let nf = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            Option.Some(f) => f,
+            Option.None => { assert false; lealone.aose.NativeChunkFile { header: lealone.aose.NativeChunkHeader.new(), pages: Vec.new(), removed_pages: Vec.new(), data: Vec.new() } },
+        }
+        assert lealone.aose.page_type(nf.header.root_page_pos.to_u64()) == 1u32
+        assert nf.pages.len() == 3u64
+        assert nf.header.map_size == 100i64
+        let s2 = lealone.aose.AOStorage.open(cfg)?
+        assert lealone.aose.AOStorage.map_count(s2) == 2u64
+        let im = lealone.aose.AOStorage.open_map(mut s2, "index-1-2".clone())
+        assert im == 0u64
+        assert lealone.aose.AOStorage.map_len(s2, im)? == 100u64
+        match lealone.aose.AOStorage.get(s2, im, lealone.common.Value.Int(77i64))? {
+            Option.Some(v) => assert lealone.common.Value.to_text(v) == "v77",
+            Option.None => assert false,
+        }
+    }
+}
+
+test "MemoryStorageTest in-memory CRUD example" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("MemoryStorageTest", lealone.common.default_config().with_persistence(false))
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS test")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS test (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO test(f1, f2) VALUES(1, 1)")?
+        lealone.sql.execute(mut db, mut s, "UPDATE test SET f2 = 2 WHERE f1 = 1")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT * FROM test")?
+        assert r.rows.len() == 1u64
+        assert lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone()) == "1"
+        assert lealone.common.Value.to_text(r.rows[0u64].values[1u64].clone()) == "2"
+        lealone.sql.execute(mut db, mut s, "DELETE FROM test WHERE f1 = 1")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT * FROM test")?
+        assert r2.rows.len() == 0u64
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "StorageSqlTest create table engine parameters and select rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("StorageSqlTest", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS StorageSqlTest(f1 int, f2 int) ENGINE AOSE PARAMETERS(map_type='BTreeMap')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StorageSqlTest(f1, f2) VALUES(1, 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StorageSqlTest(f1, f2) VALUES(2, 20)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT * FROM StorageSqlTest ORDER BY f1")?
+        assert r.rows.len() == 2u64
+        assert lealone.common.Value.to_text(r.rows[0u64].values[1u64].clone()) == "10"
+        assert lealone.common.Value.to_text(r.rows[1u64].values[1u64].clone()) == "20"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "AOStorage persists typed Value columns in native chunk rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aose-typed-values-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let s = lealone.aose.AOStorage.new(cfg.clone())
+        let m = lealone.aose.AOStorage.open_map(mut s, "typed".clone())
+        let arr: Vec<lealone.common.Value> = Vec.new()
+        arr.push(lealone.common.int(7i64))
+        arr.push(lealone.common.text("x".clone()))
+        let bts = std.bytes.of_str("bin".clone())
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(1i64), lealone.common.Value.Null)?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(2i64), lealone.common.Value.Bool(true))?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(3i64), lealone.common.Value.Int(42i64))?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(4i64), lealone.common.Value.Real(2.5))?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(5i64), lealone.common.Value.Text("txt".clone()))?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(6i64), lealone.common.Value.Bytes(bts.clone()))?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(7i64), lealone.common.Value.Array(arr))?
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(8i64), lealone.common.Value.Enum { ordinal: 2i64, label: "GREEN".clone() })?
+        lealone.aose.AOStorage.save(s)?
+        // Raw chunk is a Java KeyValuePage (typed Value keys and values, not row cells).
+        let raw = std.sys.Fs.read(std.path.join(dir.clone(), "aose/db_1/t_1_8/c_2_2.db".clone()))?
+        let leaf = match lealone.aose.decode_value_map_chunk(raw) { Option.Some(l) => l, Option.None => { assert false; lealone.aose.NativeKeyValueLeafPage.new() } }
+        assert leaf.keys.len() == 8u64 && leaf.values.len() == 8u64
+        match leaf.keys[0u64].clone() { lealone.aose.NativeValue.Long(x) => assert x == 1i64, _ => assert false }
+        match leaf.values[0u64].clone() { lealone.aose.NativeValue.Null => {}, _ => assert false }
+        match leaf.values[1u64].clone() { lealone.aose.NativeValue.Bool(b) => assert b, _ => assert false }
+        match leaf.values[2u64].clone() { lealone.aose.NativeValue.Long(x) => assert x == 42i64, _ => assert false }
+        match leaf.values[3u64].clone() { lealone.aose.NativeValue.Double(x) => assert x == 2.5, _ => assert false }
+        match leaf.values[4u64].clone() { lealone.aose.NativeValue.Text(t) => assert t == "txt", _ => assert false }
+        match leaf.values[5u64].clone() { lealone.aose.NativeValue.Bytes(b) => assert std.bytes.eq(b.view_of(), bts.view_of()), _ => assert false }
+        match leaf.values[6u64].clone() { lealone.aose.NativeValue.Array(items) => assert items.len() == 2u64, _ => assert false }
+        match leaf.values[7u64].clone() { lealone.aose.NativeValue.Enum(ord) => assert ord == 2i64, _ => assert false }
+        let schema_raw = std.sys.Fs.read(std.path.join(dir.clone(), "aose/db_1/t_1_8/schema.meta".clone()))?
+        let cols = match lealone.aose.decode_native_column_meta(schema_raw) {
+            Option.Some(c) => c,
+            Option.None => { assert false; let empty: Vec<lealone.aose.NativeColumnMeta> = Vec.new(); empty },
+        }
+        assert cols.len() == 1u64 && cols[0].type_spec.contains("GREEN".clone())
+
+        let s2 = lealone.aose.AOStorage.open(cfg)?
+        let m2 = lealone.aose.AOStorage.open_map(mut s2, "typed".clone())
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(1i64))? { Option.Some(v) => assert v.is_null(), Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(2i64))? { Option.Some(v) => assert v.as_bool() == Option.Some(true), Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(3i64))? { Option.Some(v) => assert v.as_i64() == Option.Some(42i64), Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(4i64))? { Option.Some(v) => assert v.as_f64() == Option.Some(2.5), Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(5i64))? { Option.Some(v) => assert v.as_str() == Option.Some("txt"), Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(6i64))? { Option.Some(v) => match v { lealone.common.Value.Bytes(b) => assert std.bytes.eq(b.view_of(), bts.view_of()), _ => assert false }, Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(7i64))? { Option.Some(v) => match v { lealone.common.Value.Array(items) => assert items.len() == 2u64 && items[0u64].as_i64() == Option.Some(7i64), _ => assert false }, Option.None => assert false }
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(8i64))? { Option.Some(v) => match v { lealone.common.Value.Enum { ordinal, label } => assert ordinal == 2i64 && label == "GREEN", _ => assert false }, Option.None => assert false }
+    }
+}
+
+test "AOStorage native open ignores legacy artifacts and nested enum metadata roundtrip" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aose-enum-meta-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let s = lealone.aose.AOStorage.new(cfg.clone())
+        let m = lealone.aose.AOStorage.open_map(mut s, "nested".clone())
+        let arr: Vec<lealone.common.Value> = Vec.new()
+        arr.push(lealone.common.Value.Enum { ordinal: 3i64, label: "RED".clone() })
+        arr.push(lealone.common.int(9i64))
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(1i64), lealone.common.Value.Array(arr))?
+        lealone.aose.AOStorage.save(s)?
+        let raw = std.sys.Fs.read(std.path.join(dir.clone(), "aose/db_1/t_1_8/c_2_2.db".clone()))?
+        let leaf = match lealone.aose.decode_value_map_chunk(raw) {
+            Option.Some(l) => l,
+            Option.None => { assert false; lealone.aose.NativeKeyValueLeafPage.new() },
+        }
+        let items = match leaf.values[0u64].clone() {
+            lealone.aose.NativeValue.Array(xs) => xs,
+            _ => { assert false; let empty: Vec<lealone.aose.NativeValue> = Vec.new(); empty },
+        }
+        match items[0u64].clone() {
+            lealone.aose.NativeValue.Enum(ord) => assert ord == 3i64,
+            _ => assert false,
+        }
+        let schema_raw = std.sys.Fs.read(std.path.join(dir.clone(), "aose/db_1/t_1_8/schema.meta".clone()))?
+        let cols = match lealone.aose.decode_native_column_meta(schema_raw) {
+            Option.Some(c) => c,
+            Option.None => { assert false; let empty: Vec<lealone.aose.NativeColumnMeta> = Vec.new(); empty },
+        }
+        assert cols.len() == 1u64 && cols[0].path.len() == 2u64
+        assert cols[0].path[0u64] == 1u64 && cols[0].path[1u64] == 0u64
+        assert cols[0].type_spec.contains("RED".clone())
+        let s2 = lealone.aose.AOStorage.open(cfg)?
+        let m2 = lealone.aose.AOStorage.open_map(mut s2, "nested".clone())
+        match lealone.aose.AOStorage.get(s2, m2, lealone.common.Value.Int(1i64))? {
+            Option.Some(v) => match v {
+                lealone.common.Value.Array(xs) => match xs[0u64].clone() {
+                    lealone.common.Value.Enum { ordinal, label } => assert ordinal == 3i64 && label == "RED",
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            Option.None => assert false,
+        }
+
+        let ldir = "/tmp/opencode/blood-aose-legacy-${std.sys.Clock.now()}"
+        let lcfg = lealone.common.default_config().with_persistence(true).with_base_dir(ldir.clone())
+        let adir = std.path.join(ldir.clone(), "aose".clone())
+        std.sys.Fs.make_dir_all(adir.clone())?
+        let junk = std.bytes.of_str("legacy-catalog".clone())
+        std.sys.Fs.write_atomic(std.path.join(adir.clone(), "catalog.dat".clone()), junk.view_of())?
+        std.sys.Fs.write_atomic(std.path.join(adir, "maps.dat".clone()), junk.view_of())?
+        let ls = lealone.aose.AOStorage.open(lcfg)?
+        assert lealone.aose.AOStorage.map_count(ls) == 0u64
+    }
+}

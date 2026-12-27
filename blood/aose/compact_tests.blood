@@ -1,0 +1,48 @@
+namespace lealone.aose.tests;
+
+priv fn cpt_put_row_data(mut s: lealone.aose.AOStorage, map_id: u64, row_start: u64, row_end: u64) fails { lealone.common.DbError } {
+    for i in row_start..=row_end {
+        lealone.aose.AOStorage.put(
+            mut s, map_id, lealone.common.Value.Int(i.to_i64()),
+            lealone.common.Value.Text("value${i}".clone()))?
+    }
+}
+
+priv fn cpt_put_col_data(
+    mut s: lealone.aose.AOStorage,
+    map_id: u64,
+    column_count: u64,
+    row_start: u64,
+    row_end: u64,
+) fails { lealone.common.DbError } {
+    for row in row_start..=row_end {
+        let cols: Vec<lealone.common.Value> = Vec.new()
+        for col in 1..=column_count {
+            cols.push(lealone.common.Value.Text("value-row${row}-col${col}".clone()))
+        }
+        lealone.aose.AOStorage.put(
+            mut s, map_id, lealone.common.Value.Int(row.to_i64()), lealone.common.Value.Array(cols))?
+    }
+}
+
+test "CompactTest row and column storage repeated range overwrite" {
+    let s = lealone.aose.AOStorage.new(lealone.common.default_config())
+    let row_map = lealone.aose.AOStorage.open_map(mut s, "row_compact".clone())
+    cpt_put_row_data(mut s, row_map, 1u64, 200u64)?
+    cpt_put_row_data(mut s, row_map, 1u64, 50u64)?
+    cpt_put_row_data(mut s, row_map, 100u64, 150u64)?
+    assert lealone.aose.AOStorage.entries(s, row_map)?.len() == 200u64
+    cpt_put_row_data(mut s, row_map, 50u64, 150u64)?
+    assert lealone.aose.AOStorage.entries(s, row_map)?.len() == 200u64
+    assert lealone.aose.AOStorage.map_len(s, row_map)? == 200u64
+
+    let col_map = lealone.aose.AOStorage.open_map_mode(
+        mut s, "ColumnStorageCompact".clone(), "COLUMN_STORAGE".clone(), 256u64 * 1024u64)?
+    let column_count = 10u64
+    cpt_put_col_data(mut s, col_map, column_count, 1u64, 2000u64)?
+    cpt_put_col_data(mut s, col_map, column_count, 1u64, 500u64)?
+    cpt_put_col_data(mut s, col_map, column_count, 1000u64, 1500u64)?
+    cpt_put_col_data(mut s, col_map, column_count, 500u64, 1500u64)?
+    assert lealone.aose.AOStorage.entries(s, col_map)?.len() == 2000u64
+    assert lealone.aose.AOStorage.map_len(s, col_map)? == 2000u64
+}

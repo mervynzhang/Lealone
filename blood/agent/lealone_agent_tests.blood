@@ -1,0 +1,97 @@
+namespace lealone.agent.tests;
+
+test "LealoneAgent main defaults prompts URL building and option parsing" {
+    let empty: Vec<str> = Vec.new()
+    let o = lealone.agent.LealoneAgent.parse_args(empty.clone())
+    assert o.name == "Lealone Agent"
+    assert o.prompt == "agent> " && o.prompt_continue == "    -> "
+    assert o.host == "localhost" && o.port == "9210" && o.database == "lealone" && o.user == "root"
+    assert o.password == "" && o.url == ""
+    assert lealone.agent.LealoneAgent.effective_url(o.clone()) == "jdbc:lealone:tcp://localhost:9210/lealone"
+    assert o.supported && !o.help && !o.embed && !o.agent_mode
+    let plan = lealone.agent.LealoneAgent.main_plan(empty.clone())
+    assert plan.logger_disabled
+    assert plan.welcome == "Welcome to Lealone Agent"
+    assert plan.connect_message == "Connect to jdbc:lealone:tcp://localhost:9210/lealone"
+    assert plan.options.prompt == "agent> "
+
+    let args: Vec<str> = Vec.new()
+    args.push("-host".clone())
+    args.push("127.0.0.1".clone())
+    args.push("-port".clone())
+    args.push("9000".clone())
+    args.push("-user".clone())
+    args.push("sa".clone())
+    args.push("-password".clone())
+    args.push("pw".clone())
+    args.push("-database".clone())
+    args.push("testdb".clone())
+    args.push("-sql".clone())
+    args.push("SELECT 1".clone())
+    args.push("-list".clone())
+    args.push("-safeMode".clone())
+    args.push("-client".clone())
+    args.push("-debug".clone())
+    let o2 = lealone.agent.LealoneAgent.parse_args(args)
+    assert o2.supported && o2.host == "127.0.0.1" && o2.port == "9000"
+    assert o2.user == "sa" && o2.password == "pw" && o2.database == "testdb"
+    assert o2.sql == "SELECT 1" && o2.list_mode && o2.safe_mode
+    assert lealone.agent.LealoneAgent.effective_url(o2) == "jdbc:lealone:tcp://127.0.0.1:9000/testdb"
+
+    let eargs: Vec<str> = Vec.new()
+    eargs.push("-embed".clone())
+    eargs.push("-database".clone())
+    eargs.push("memdb".clone())
+    let oe = lealone.agent.LealoneAgent.parse_args(eargs)
+    assert oe.embed && lealone.agent.LealoneAgent.effective_url(oe) == "jdbc:lealone:embed:memdb"
+
+    let uargs: Vec<str> = Vec.new()
+    uargs.push("-url".clone())
+    uargs.push("jdbc:lealone:embed:custom".clone())
+    let ou = lealone.agent.LealoneAgent.parse_args(uargs)
+    assert lealone.agent.LealoneAgent.effective_url(ou) == "jdbc:lealone:embed:custom"
+
+    let aargs: Vec<str> = Vec.new()
+    aargs.push("-agent".clone())
+    aargs.push("agentdb".clone())
+    let oa = lealone.agent.LealoneAgent.parse_args(aargs)
+    assert oa.agent_mode && oa.database == "agentdb"
+
+    let hargs: Vec<str> = Vec.new()
+    hargs.push("-help".clone())
+    let oh = lealone.agent.LealoneAgent.parse_args(hargs)
+    assert oh.help
+    let usage = lealone.agent.LealoneAgent.usage()
+    assert usage.contains("[-help] or [-?]") && usage.contains("[-url") && usage.contains("-sql")
+
+    let bargs: Vec<str> = Vec.new()
+    bargs.push("-bogus".clone())
+    let ob = lealone.agent.LealoneAgent.parse_args(bargs)
+    assert !ob.supported && ob.unsupported == "-bogus"
+}
+
+test "LealoneAgent embedded SQL plan opens connection and executes parsed sql" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let eargs: Vec<str> = Vec.new()
+        eargs.push("-embed".clone())
+        eargs.push("-database".clone())
+        eargs.push("blood_agent_la".clone())
+        eargs.push("-sql".clone())
+        eargs.push("SELECT 42".clone())
+        let plan = lealone.agent.LealoneAgent.main_plan(eargs)
+        assert plan.options.sql == "SELECT 42"
+        let url = lealone.agent.LealoneAgent.effective_url(plan.options.clone())
+        assert url == "jdbc:lealone:embed:blood_agent_la"
+        let conn = lealone.client.JdbcDriver.open("${url};user=root;password=".clone())?
+        assert conn.db_name == "blood_agent_la" && !conn.closed
+        let db = lealone.db.Database.open("blood_agent_la", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, plan.options.sql.clone())?
+        assert r.rows.len() == 1u64 && r.rows[0].values.len() == 1u64
+        assert lealone.common.Value.to_text(r.rows[0].values[0].clone()) == "42"
+        db.close_session(mut s)
+        db.close()
+        let mut_conn = conn.clone()
+        lealone.client.JdbcConnection.close(mut mut_conn)
+    }
+}

@@ -1,0 +1,56 @@
+namespace lealone.client.tests;
+
+priv fn jc_count(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let r = lealone.sql.execute(mut db, mut s, sql.clone()) ?? lealone.sql.empty_result()
+    lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone())
+}
+
+test "JdbcConnectionTest isolation network timeout schema and async commit rollback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let conn = lealone.client.JdbcDriver.open("jdbc:lealone:embed:JdbcConnectionTest;user=root;password=")?
+        // transaction isolation level
+        assert lealone.client.JdbcConnection.get_transaction_isolation(conn.clone()) == 2i64
+        assert lealone.client.JdbcConnection.set_transaction_isolation(mut conn, 8i64)
+        assert lealone.client.JdbcConnection.get_transaction_isolation(conn.clone()) == 8i64
+        assert lealone.client.JdbcConnection.set_transaction_isolation(mut conn, 2i64)
+        assert !lealone.client.JdbcConnection.set_transaction_isolation(mut conn, -1i64)
+
+        // network timeout
+        assert lealone.client.JdbcConnection.get_network_timeout(conn.clone()) == 2147483647i64
+        assert lealone.client.JdbcConnection.set_network_timeout(mut conn, 3000i64)
+        assert lealone.client.JdbcConnection.get_network_timeout(conn.clone()) == 3000i64
+        assert lealone.client.JdbcConnection.set_network_timeout(mut conn, 2147483647i64)
+        assert !lealone.client.JdbcConnection.set_network_timeout(mut conn, -1i64)
+
+        // schema get/set
+        let db = lealone.db.Database.open("JdbcConnectionTest", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP SCHEMA IF EXISTS testSetAndGetSchema")?
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS testSetAndGetSchema AUTHORIZATION admin")?
+        assert lealone.client.JdbcConnection.get_schema(conn.clone()) == "PUBLIC"
+        lealone.client.JdbcConnection.set_schema(mut conn, "testSetAndGetSchema".clone())
+        assert lealone.client.JdbcConnection.get_schema(conn.clone()) == "testSetAndGetSchema"
+        lealone.client.JdbcConnection.set_schema(mut conn, "PUBLIC".clone())
+        assert lealone.client.JdbcConnection.get_schema(conn.clone()) == "PUBLIC"
+
+        // async commit/rollback behavior
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testAsyncCommitAndRollback")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS testAsyncCommitAndRollback (f1 int)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testAsyncCommitAndRollback(f1) VALUES(1)")?
+        assert lealone.common.AsyncResult.is_ok(lealone.client.JdbcConnection.commit_async(conn.clone()))
+        db.commit_session(mut s)?
+        assert jc_count(mut db, mut s, "SELECT count(*) FROM testAsyncCommitAndRollback WHERE f1 = 1") == "1"
+
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testAsyncCommitAndRollback(f1) VALUES(2)")?
+        assert lealone.common.AsyncResult.is_ok(lealone.client.JdbcConnection.rollback_async(conn.clone()))
+        db.rollback_session(mut s)
+        assert jc_count(mut db, mut s, "SELECT count(*) FROM testAsyncCommitAndRollback WHERE f1 = 2") == "0"
+
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testAsyncCommitAndRollback(f1) VALUES(3)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        assert jc_count(mut db, mut s, "SELECT count(*) FROM testAsyncCommitAndRollback WHERE f1 = 3") == "1"
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,44 @@
+namespace lealone.aose.tests;
+
+priv fn psm_create_test_table(mut db: lealone.db.Database, mut s: lealone.db.Session, table_name: str, mode: str) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ${table_name}")?
+    let sql = "CREATE TABLE IF NOT EXISTS ${table_name}(pk int primary key"
+    for col in 1..=10u64 {
+        std.text.push(mut sql, ", f${col} varchar")
+    }
+    std.text.push(mut sql, ") Engine AOSE PARAMETERS(page_storage_mode='${mode}', page_size='512k')")
+    let _ = lealone.sql.execute(mut db, mut s, sql)?
+}
+
+priv fn psm_put_data(mut db: lealone.db.Database, mut s: lealone.db.Session, table_name: str, rows: u64) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    for row in 1..=rows {
+        let sql = "INSERT INTO ${table_name} VALUES(${row}"
+        for col in 1..=10u64 {
+            std.text.push(mut sql, ", 'value-row${row}-col${col}'")
+        }
+        std.text.push(mut sql, ")")
+        lealone.sql.execute(mut db, mut s, sql)?
+    }
+    let _ = lealone.sql.execute(mut db, mut s, "CHECKPOINT")?
+}
+
+priv fn psm_test_crud(mut db: lealone.db.Database, mut s: lealone.db.Session, table_name: str, mode: str) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = lealone.sql.execute(mut db, mut s, "SET OPTIMIZE_REUSE_RESULTS 0")?
+    psm_create_test_table(mut db, mut s, table_name.clone(), mode.clone())?
+    psm_put_data(mut db, mut s, table_name.clone(), 1000u64)?
+    let r = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM ${table_name} WHERE pk > 500")?
+    assert lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone()) == "500"
+}
+
+test "PageStorageModeSqlTest row and column storage CRUD" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("PageStorageModeSqlTest", lealone.common.default_config())
+        let s = db.create_session()
+        psm_test_crud(mut db, mut s, "testRowStorage".clone(), "ROW_STORAGE".clone())?
+        psm_test_crud(mut db, mut s, "testColumnStorage".clone(), "COLUMN_STORAGE".clone())?
+        let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testRowStorage")?
+        let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testColumnStorage")?
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,128 @@
+/// MVCC value and version chain. Mirrors AOTransactionMap + TransactionalValue.
+namespace lealone.aote;
+
+/// Isolation levels in the same order as Lealone's Transaction constants.
+@derive(std.Copy, std.Eq, std.Ord, std.Show)
+pub enum IsolationLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum TxStatus {
+    Open,
+    Committing,
+    Committed,
+    RolledBack,
+    Closed,
+}
+
+@derive(std.Eq, std.Show)
+pub enum TxOp {
+    Put {
+        map_id: u64,
+        key: lealone.common.Value,
+        value: lealone.common.Value,
+    },
+    Delete {
+        map_id: u64,
+        key: lealone.common.Value,
+    },
+}
+
+/// One committed or in-flight version of a row. `commit_id == 0` means not yet committed.
+@derive(std.Eq, std.Show)
+pub struct TxVersion {
+    pub tx_id: u64,
+    pub commit_id: u64,
+    pub value: Option<lealone.common.Value>,
+}
+
+/// Chain of versions for one row, newest last.
+@derive(std.Eq, std.Show)
+pub struct TransactionalValue {
+    pub versions: Vec<TxVersion>,
+}
+
+pub fn TransactionalValue.new() -> TransactionalValue {
+    TransactionalValue { versions: Vec.new() }
+}
+
+pub fn TransactionalValue.push(mut v: TransactionalValue, move version: TxVersion) {
+    v.versions.push(move version)
+}
+
+pub fn TransactionalValue.is_committed(v: TransactionalValue) -> bool {
+    match TransactionalValue.latest(v) {
+        .Some(ver) => ver.commit_id > 0u64,
+        .None => false,
+    }
+}
+
+pub fn TransactionalValue.latest(v: TransactionalValue) -> Option<TxVersion> {
+    if v.versions.is_empty() { return .None }
+    .Some(v.versions[v.versions.len() - 1u64].clone())
+}
+
+/// Newest value visible to reader `reader_tx` at snapshot `read_ts` under `level`.
+pub fn TransactionalValue.visible_index(
+    v: TransactionalValue,
+    reader_tx: u64,
+    read_ts: u64,
+    level: IsolationLevel,
+) -> Option<u64> {
+    let n = v.versions.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let ver_tx = v.versions[i].tx_id
+        let ver_commit = v.versions[i].commit_id
+        if ver_tx == reader_tx {
+            return Option.Some(i)
+        }
+        if ver_commit == 0u64 {
+            if level is IsolationLevel.ReadUncommitted {
+                return Option.Some(i)
+            }
+            continue
+        }
+        if level is IsolationLevel.RepeatableRead || level is IsolationLevel.Serializable {
+            if ver_commit <= read_ts {
+                return Option.Some(i)
+            }
+            continue
+        }
+        // ReadCommitted and ReadUncommitted see the newest committed version.
+        return Option.Some(i)
+    }
+    Option.None
+}
+
+pub fn TransactionalValue.visible(
+    v: TransactionalValue,
+    reader_tx: u64,
+    read_ts: u64,
+    level: IsolationLevel,
+) -> Option<lealone.common.Value> {
+    match v.visible_index(reader_tx, read_ts, level) {
+        Option.Some(i) => v.versions[i].value.clone(),
+        Option.None => Option.None,
+    }
+}
+
+/// A handle opened on one AOSE map through a transaction engine.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct AOTransactionMap {
+    pub map_id: u64,
+}
+
+impl lealone.aose.BTreePageValue for TransactionalValue {
+    fn bt_native(x: TransactionalValue) -> lealone.aose.NativeValue {
+        lealone.aose.NativeValue.Text(std.text.show(x))
+    }
+    fn bt_value_memory(x: TransactionalValue) -> u64 {
+        24u64 + 2u64 * std.text.show(x).len()
+    }
+}

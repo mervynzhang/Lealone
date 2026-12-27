@@ -1,0 +1,133 @@
+namespace lealone.sql.tests;
+
+priv fn set_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "SetTest session settings and database settings validation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("SetTestDB", lealone.common.default_config())
+        let s = db.create_session()
+
+        // session SET settings
+        let bad_lock = try {
+            lealone.sql.execute(mut db, mut s, "SET LOCK_TIMEOUT = -1")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("LOCK_TIMEOUT"),
+            _ => ?,
+        }
+        assert bad_lock
+        lealone.sql.execute(mut db, mut s, "SET LOCK_TIMEOUT = 3000")?
+        lealone.sql.execute(mut db, mut s, "SET QUERY_TIMEOUT 4000")?
+        lealone.sql.execute(mut db, mut s, "SET SCHEMA public")?
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS SetTestSchema AUTHORIZATION admin")?
+        lealone.sql.execute(mut db, mut s, "SET SCHEMA_SEARCH_PATH public,SetTestSchema")?
+        lealone.sql.execute(mut db, mut s, "SET THROTTLE 10")?
+        lealone.sql.execute(mut db, mut s, "SET TRANSACTION_ISOLATION_LEVEL 8")?
+        lealone.sql.execute(mut db, mut s, "SET @v1 1")?
+        lealone.sql.execute(mut db, mut s, "SET @v2 TO 2")?
+        lealone.sql.execute(mut db, mut s, "SET @v3 = 3")?
+        let vars = lealone.sql.execute(mut db, mut s, "select @v1, @v2, @v3")?
+        assert set_text(vars.clone(), 0u64, 0u64) == "1"
+        assert set_text(vars.clone(), 0u64, 1u64) == "2"
+        assert set_text(vars, 0u64, 2u64) == "3"
+
+        // database SET settings
+        lealone.sql.execute(mut db, mut s, "SET ALLOW_LITERALS NONE")?
+        lealone.sql.execute(mut db, mut s, "SET ALLOW_LITERALS ALL")?
+        lealone.sql.execute(mut db, mut s, "SET ALLOW_LITERALS NUMBERS")?
+        lealone.sql.execute(mut db, mut s, "SET ALLOW_LITERALS 2")?
+        let bad_allow = try {
+            lealone.sql.execute(mut db, mut s, "SET ALLOW_LITERALS 10")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("ALLOW_LITERALS"),
+            _ => ?,
+        }
+        assert bad_allow
+        lealone.sql.execute(mut db, mut s, "SET CACHE_SIZE 1000")?
+        lealone.sql.execute(mut db, mut s, "SET COLLATION off")?
+        lealone.sql.execute(mut db, mut s, "SET COLLATION DEFAULT_cn STRENGTH PRIMARY")?
+        lealone.sql.execute(mut db, mut s, "SET BINARY_COLLATION UNSIGNED")?
+        lealone.sql.execute(mut db, mut s, "SET BINARY_COLLATION SIGNED")?
+        let bad_bin = try {
+            lealone.sql.execute(mut db, mut s, "SET BINARY_COLLATION invalidName")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("BINARY_COLLATION"),
+            _ => ?,
+        }
+        assert bad_bin
+        lealone.sql.execute(mut db, mut s, "SET LOB_COMPRESSION_ALGORITHM NO")?
+        lealone.sql.execute(mut db, mut s, "SET LOB_COMPRESSION_ALGORITHM LZF")?
+        lealone.sql.execute(mut db, mut s, "SET LOB_COMPRESSION_ALGORITHM DEFLATE")?
+        let bad_lob = try {
+            lealone.sql.execute(mut db, mut s, "SET LOB_COMPRESSION_ALGORITHM UNSUPPORTED")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("LOB_COMPRESSION_ALGORITHM"),
+            _ => ?,
+        }
+        assert bad_lob
+        let bad_listener = try {
+            lealone.sql.execute(mut db, mut s, "SET DATABASE_EVENT_LISTENER 'classNameNotFound'")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("DATABASE_EVENT_LISTENER"),
+            _ => ?,
+        }
+        assert bad_listener
+        lealone.sql.execute(mut db, mut s, "SET DB_CLOSE_DELAY 1000")?
+        lealone.sql.execute(mut db, mut s, "SET DEFAULT_LOCK_TIMEOUT 1000")?
+        lealone.sql.execute(mut db, mut s, "SET DEFAULT_TABLE_TYPE MEMORY")?
+        lealone.sql.execute(mut db, mut s, "SET DEFAULT_TABLE_TYPE CACHED")?
+        lealone.sql.execute(mut db, mut s, "SET DEFAULT_TABLE_TYPE 0")?
+        let bad_table_type = try {
+            lealone.sql.execute(mut db, mut s, "SET DEFAULT_TABLE_TYPE 5")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("DEFAULT_TABLE_TYPE"),
+            _ => ?,
+        }
+        assert bad_table_type
+        lealone.sql.execute(mut db, mut s, "SET EXCLUSIVE 0")?
+        lealone.sql.execute(mut db, mut s, "SET IGNORECASE true")?
+        lealone.sql.execute(mut db, mut s, "SET MAX_LENGTH_INPLACE_LOB 100")?
+        lealone.sql.execute(mut db, mut s, "SET MAX_MEMORY_ROWS 100")?
+        lealone.sql.execute(mut db, mut s, "SET MAX_MEMORY_UNDO 100")?
+        lealone.sql.execute(mut db, mut s, "SET MAX_OPERATION_MEMORY 100")?
+        lealone.sql.execute(mut db, mut s, "SET MODE MySQL")?
+        lealone.sql.execute(mut db, mut s, "SET MODE 'MySQL'")?
+        let bad_mode = try {
+            lealone.sql.execute(mut db, mut s, "SET MODE UNKNOWN_MODE")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("MODE"),
+            _ => ?,
+        }
+        assert bad_mode
+        lealone.sql.execute(mut db, mut s, "SET OPTIMIZE_REUSE_RESULTS 0")?
+        lealone.sql.execute(mut db, mut s, "SET REFERENTIAL_INTEGRITY 0")?
+        lealone.sql.execute(mut db, mut s, "SET QUERY_STATISTICS 0")?
+        lealone.sql.execute(mut db, mut s, "SET QUERY_STATISTICS_MAX_ENTRIES 100")?
+        lealone.sql.execute(mut db, mut s, "SET TRACE_LEVEL_SYSTEM_OUT 0")?
+        lealone.sql.execute(mut db, mut s, "SET TRACE_LEVEL_FILE 0")?
+        lealone.sql.execute(mut db, mut s, "SET TRACE_MAX_FILE_SIZE 1000")?
+        assert lealone.db.Database.get_setting(db, "MODE".clone()) == Option.Some("MySQL")
+        assert lealone.db.Database.get_setting(db, "IGNORECASE".clone()) == Option.Some("true")
+        assert lealone.db.Database.get_setting(db, "ALLOW_LITERALS".clone()) == Option.Some("2")
+
+        // unknown setting is a syntax error
+        let unknown = try {
+            lealone.sql.execute(mut db, mut s, "SET unknownType = 3")?
+            false
+        } catch {
+            lealone.common.DbError.Syntax { msg } => msg.contains("Syntax error"),
+            _ => ?,
+        }
+        assert unknown
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,136 @@
+/// TCP server loop and GlobalScheduler/ServerSession vocabulary.
+namespace lealone.server;
+
+pub struct GlobalScheduler {
+    pub id: u64,
+    pub scheduler_count: u64,
+    pub connections: u64,
+}
+
+pub fn GlobalScheduler.new(id: u64, scheduler_count: u64) -> GlobalScheduler {
+    GlobalScheduler { id, scheduler_count, connections: 0u64 }
+}
+
+pub fn serve_connection(
+    mut db: lealone.db.Database,
+    move conn: lealone.net.NetClient,
+    max_requests: u64,
+) -> u64 needs { std.sys.Clock,  std.sys.Net, std.sys.Fs } fails { std.sys.IoError, lealone.common.DbError } {
+    defer conn.close()
+    let s = db.create_session()
+    let served = 0u64
+    while served < max_requests {
+        let payload = match conn.recv()? {
+            .Some(p) => p,
+            .None => break,
+        }
+        let req = lealone.net.decode_request(payload)?
+        let closing = req is lealone.net.Request.Close
+        let resp = handle_request(mut db, mut s, req)
+        let raw = lealone.net.encode_response(resp)
+        conn.send(raw)?
+        served += 1u64
+        if closing { break }
+    }
+    db.close_session(mut s)
+    served
+}
+
+pub fn serve_once(
+    mut db: lealone.db.Database,
+    move srv: lealone.net.NetServer,
+) -> u64 needs { std.sys.Clock,  std.sys.Net, std.sys.Fs } fails { std.sys.IoError, lealone.common.DbError } {
+    defer srv.close()
+    let conn = srv.accept()?
+    serve_connection(mut db, move conn, 1_000_000u64)?
+}
+
+fn empty_response() -> lealone.net.Response {
+    lealone.net.Response.Ok { columns: Vec.new(), rows: Vec.new(), changes: 0u64 }
+}
+
+fn close_session_quiet(inbox: std.sync.Channel<ServerJob>, session_id: u64) needs { std.sys.Fs } {
+    let _closed = try {
+        close_session(inbox, session_id)?
+    } catch {
+        err => {
+            let _ = lealone.common.DbError.message(err)
+            0u64
+        },
+    }
+}
+
+/// Serve one TCP connection, routing SQL requests to the affine session owned by `inbox`.
+pub fn serve_connection_scheduled(
+    move conn: lealone.net.NetClient,
+    inbox: std.sync.Channel<ServerJob>,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, lealone.common.DbError } {
+    defer conn.close()
+    let session_id = open_session(inbox)?
+    errdefer close_session_quiet(inbox, session_id)
+    let served = 0u64
+    let closing = false
+    while served < max_requests && !closing {
+        let req = match conn.recv_request()? {
+            .Some(r) => r,
+            .None => break,
+        }
+        match req {
+            lealone.net.Request.Handshake { client: _ } => {
+                conn.send_response(empty_response())?
+            },
+            lealone.net.Request.Close => {
+                conn.send_response(empty_response())?
+                closing = true
+            },
+            lealone.net.Request.Execute { sql } => {
+                let reply = execute_session_async(inbox, session_id, sql)?
+                let resp = recv_response(move reply)?
+                conn.send_response(resp)?
+            },
+            lealone.net.Request.Batch { sql, params } => {
+                let reply = execute_session_batch_async(inbox, session_id, sql, params)?
+                let resp = recv_response(move reply)?
+                conn.send_response(resp)?
+            },
+        }
+        served += 1u64
+    }
+    let _ = close_session(inbox, session_id)?
+    served
+}
+
+/// Accept exactly `max_connections` loopback/TCP connections, each served on a scheduler
+/// selected round-robin from `inboxes`. Connections are served one at a time; multiple
+/// concurrent client tasks may connect and queue in the OS listen backlog.
+pub fn serve_scheduled(
+    move srv: lealone.net.NetServer,
+    inboxes: [std.sync.Channel<ServerJob>],
+    max_connections: u64,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net, std.sys.Fs }
+    fails { std.sys.IoError, lealone.common.DbError } {
+    defer srv.close()
+    if max_connections == 0u64 || inboxes.len() == 0u64 { return 0u64 }
+    let total = 0u64
+    let accepted = 0u64
+    while accepted < max_connections {
+        let conn = srv.accept()?
+        let idx = round_robin_index(accepted, inboxes.len())
+        total += serve_connection_scheduled(move conn, inboxes[idx], max_requests)?
+        accepted += 1u64
+    }
+    total
+}
+
+/// Serve one scheduled connection and close the listener afterwards.
+pub fn serve_once_scheduled(
+    move srv: lealone.net.NetServer,
+    inbox: std.sync.Channel<ServerJob>,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, lealone.common.DbError } {
+    defer srv.close()
+    let conn = srv.accept()?
+    serve_connection_scheduled(move conn, inbox, max_requests)?
+}

@@ -1,0 +1,290 @@
+/// Java Model transaction-session tracking: currentSessions keyed by tid,
+/// thread-local session stacks keyed by current thread id, and an explicit
+/// transaction id usable from another OS thread against the same runtime.
+namespace lealone.orm;
+
+pub struct OrmSessionContext {
+    priv sessions: Vec<(i64, lealone.db.Session)>,
+    priv threads: Vec<(u64, Vec<i64>)>,
+}
+
+pub fn OrmSessionContext.new() -> OrmSessionContext {
+    OrmSessionContext { sessions: Vec.new(), threads: Vec.new() }
+}
+
+fn osc_thread_find(ctx: OrmSessionContext, tid: u64) -> Option<u64> {
+    for i in 0..ctx.threads.len() {
+        if ctx.threads[i].0 == tid { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn osc_session_find(ctx: OrmSessionContext, txid: i64) -> Option<u64> {
+    for i in 0..ctx.sessions.len() {
+        if ctx.sessions[i].0 == txid { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn OrmSessionContext.current_tid(ctx: OrmSessionContext) -> Option<i64> {
+    let tid = std.perf.thread_id()
+    match osc_thread_find(ctx, tid) {
+        Option.Some(i) => {
+            let stack = ctx.threads[i].1
+            if stack.len() == 0u64 { Option.None } else { Option.Some(stack[stack.len() - 1u64]) }
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn OrmSessionContext.session_count(ctx: OrmSessionContext) -> u64 {
+    ctx.sessions.len()
+}
+
+pub fn OrmSessionContext.thread_stack_len(ctx: OrmSessionContext, thread_id: u64) -> u64 {
+    match osc_thread_find(ctx, thread_id) {
+        Option.Some(i) => ctx.threads[i].1.len(),
+        Option.None => 0u64,
+    }
+}
+
+pub fn OrmSessionContext.begin_with_session(mut ctx: OrmSessionContext, move s: lealone.db.Session) -> i64 {
+    let cur = s
+    cur.auto_commit = false
+    let txid = cur.tx.id.to_i64()
+    ctx.sessions.push((txid, cur))
+    let thread_id = std.perf.thread_id()
+    match osc_thread_find(ctx, thread_id) {
+        Option.Some(i) => ctx.threads[i].1.push(txid),
+        Option.None => {
+            let stack: Vec<i64> = Vec.new()
+            stack.push(txid)
+            ctx.threads.push((thread_id, move stack))
+        },
+    }
+    txid
+}
+
+fn osc_remove_thread_tid(mut ctx: OrmSessionContext, txid: i64) -> () {
+    let i = 0u64
+    while i < ctx.threads.len() {
+        let j = 0u64
+        while j < ctx.threads[i].1.len() {
+            if ctx.threads[i].1[j] == txid {
+                let _ = ctx.threads[i].1.try_remove(j)
+            } else {
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn osc_take_session(mut ctx: OrmSessionContext, txid: i64) -> Option<lealone.db.Session> {
+    match osc_session_find(ctx, txid) {
+        Option.Some(i) => {
+            let pair = ctx.sessions.try_remove(i)
+            match pair {
+                Option.Some(p) => Option.Some(p.1),
+                Option.None => Option.None,
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn osc_restore_session(mut ctx: OrmSessionContext, txid: i64, move s: lealone.db.Session) -> () {
+    ctx.sessions.push((txid, s))
+}
+
+pub struct OrmRuntime {
+    pub db: lealone.db.Database,
+    pub ctx: OrmSessionContext,
+}
+
+pub fn OrmRuntime.new(move db: lealone.db.Database) -> OrmRuntime {
+    OrmRuntime { db, ctx: OrmSessionContext.new() }
+}
+
+pub fn OrmRuntime.begin(mut rt: OrmRuntime) -> i64 {
+    let s = rt.db.create_session()
+    rt.ctx.begin_with_session(move s)
+}
+
+pub fn OrmRuntime.current_tid(rt: OrmRuntime) -> Option<i64> {
+    rt.ctx.current_tid()
+}
+
+pub fn OrmRuntime.session_count(rt: OrmRuntime) -> u64 {
+    rt.ctx.session_count()
+}
+
+pub fn OrmRuntime.thread_stack_len(rt: OrmRuntime, thread_id: u64) -> u64 {
+    rt.ctx.thread_stack_len(thread_id)
+}
+
+fn ort_resolve_tid(rt: OrmRuntime, explicit: Option<i64>) -> Option<i64> {
+    match explicit {
+        Option.Some(t) => Option.Some(t),
+        Option.None => rt.current_tid(),
+    }
+}
+
+pub fn OrmRuntime.insert_opt_tid(
+    mut rt: OrmRuntime,
+    tid: Option<i64>,
+    m: OrmModel,
+) -> lealone.sql.QueryResult needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let use_tid = match ort_resolve_tid(rt, tid) {
+        Option.Some(t) => t,
+        Option.None => fail lealone.common.constraint("no active ORM transaction"),
+    }
+    let s0 = match osc_take_session(mut rt.ctx, use_tid) {
+        Option.Some(x) => x,
+        Option.None => fail lealone.common.constraint("transaction not found"),
+    }
+    let s = s0
+    let out = try {
+        let res = OrmModel.insert(m, mut rt.db, mut s)?
+        (res, s)
+    } catch {
+        e => {
+            osc_restore_session(mut rt.ctx, use_tid, move s)
+            fail e
+        },
+    }
+    let res = out.0
+    osc_restore_session(mut rt.ctx, use_tid, move out.1)
+    res
+}
+
+pub fn OrmRuntime.insert_current(
+    mut rt: OrmRuntime,
+    m: OrmModel,
+) -> lealone.sql.QueryResult needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    OrmRuntime.insert_opt_tid(mut rt, Option.None, m)?
+}
+
+pub fn OrmRuntime.insert_with_tid(
+    mut rt: OrmRuntime,
+    tid: i64,
+    m: OrmModel,
+) -> lealone.sql.QueryResult needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    OrmRuntime.insert_opt_tid(mut rt, Option.Some(tid), m)?
+}
+
+pub fn OrmRuntime.count_opt_tid(
+    mut rt: OrmRuntime,
+    tid: Option<i64>,
+    t: ModelTable,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let use_tid = match ort_resolve_tid(rt, tid) {
+        Option.Some(t) => t,
+        Option.None => fail lealone.common.constraint("no active ORM transaction"),
+    }
+    let s0 = match osc_take_session(mut rt.ctx, use_tid) {
+        Option.Some(x) => x,
+        Option.None => fail lealone.common.constraint("transaction not found"),
+    }
+    let s = s0
+    let out = try {
+        let n = OrmModel.count(OrmModel.new(t), mut rt.db, mut s)?
+        (n, s)
+    } catch {
+        e => {
+            osc_restore_session(mut rt.ctx, use_tid, move s)
+            fail e
+        },
+    }
+    let n = out.0
+    osc_restore_session(mut rt.ctx, use_tid, move out.1)
+    n
+}
+
+pub fn OrmRuntime.count_current(
+    mut rt: OrmRuntime,
+    t: ModelTable,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    OrmRuntime.count_opt_tid(mut rt, Option.None, t)?
+}
+
+pub fn OrmRuntime.count_with_tid(
+    mut rt: OrmRuntime,
+    tid: i64,
+    t: ModelTable,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    OrmRuntime.count_opt_tid(mut rt, Option.Some(tid), t)?
+}
+
+pub fn OrmRuntime.delete_all_current(
+    mut rt: OrmRuntime,
+    t: ModelTable,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let use_tid = match rt.current_tid() {
+        Option.Some(t) => t,
+        Option.None => return 0u64,
+    }
+    let s0 = match osc_take_session(mut rt.ctx, use_tid) {
+        Option.Some(x) => x,
+        Option.None => fail lealone.common.constraint("transaction not found"),
+    }
+    let s = s0
+    let out = try {
+        let n = ModelTable.delete_all_rows(t, mut rt.db, mut s)?
+        (n, s)
+    } catch {
+        e => {
+            osc_restore_session(mut rt.ctx, use_tid, move s)
+            fail e
+        },
+    }
+    let n = out.0
+    osc_restore_session(mut rt.ctx, use_tid, move out.1)
+    n
+}
+
+pub fn OrmRuntime.commit_tid(
+    mut rt: OrmRuntime,
+    tid: i64,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let s0 = match osc_take_session(mut rt.ctx, tid) {
+        Option.Some(x) => x,
+        Option.None => return false,
+    }
+    osc_remove_thread_tid(mut rt.ctx, tid)
+    let s = s0
+    rt.db.commit_session(mut s)?
+    rt.db.close_session(mut s)
+    true
+}
+
+pub fn OrmRuntime.commit_current(
+    mut rt: OrmRuntime,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match rt.current_tid() {
+        Option.Some(tid) => OrmRuntime.commit_tid(mut rt, tid)?,
+        Option.None => false,
+    }
+}
+
+pub fn OrmRuntime.rollback_tid(
+    mut rt: OrmRuntime,
+    tid: i64,
+) -> bool needs { std.sys.Fs } {
+    let s0 = match osc_take_session(mut rt.ctx, tid) {
+        Option.Some(x) => x,
+        Option.None => return false,
+    }
+    osc_remove_thread_tid(mut rt.ctx, tid)
+    let s = s0
+    rt.db.rollback_session(mut s)
+    rt.db.close_session(mut s)
+    true
+}
+
+pub fn OrmRuntime.rollback_current(mut rt: OrmRuntime) -> bool needs { std.sys.Fs } {
+    match rt.current_tid() {
+        Option.Some(tid) => OrmRuntime.rollback_tid(mut rt, tid),
+        Option.None => false,
+    }
+}

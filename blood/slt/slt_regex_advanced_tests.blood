@@ -1,0 +1,60 @@
+namespace lealone.slt.tests;
+
+priv fn rxa_rule(regex: str) -> lealone.slt.Rule {
+    lealone.slt.Rule { id: "RX".clone(), regex: regex.clone(), reason: "test".clone() }
+}
+
+test "SLT regex case sensitivity flags word boundaries noncapturing lazy and quoted literals" {
+    // Java Pattern is case-sensitive by default; (?i) enables case-insensitive matching.
+    assert lealone.slt.Rule.matches(rxa_rule("^ABC$".clone()), "ABC".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("^ABC$".clone()), "abc".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("(?i)^abc$".clone()), "ABC".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("(?i)^[a-c]+$".clone()), "AbC".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("(?i)^[a-c]+$".clone()), "Abd".clone())
+
+    // Word boundaries \b and \B.
+    assert lealone.slt.Rule.matches(rxa_rule("\\bcat\\b".clone()), "a cat!".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("\\bcat\\b".clone()), "concatenate".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("\\Bcat\\B".clone()), "scatx".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("\\Bcat\\B".clone()), "cat".clone())
+
+    // Non-capturing groups and lazy quantifiers preserve match existence.
+    assert lealone.slt.Rule.matches(rxa_rule("(?:foo|bar)".clone()), "xxbarxx".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("^(?:foo|bar)$".clone()), "baz".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("^a.*?b$".clone()), "axxb".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("^a+?b$".clone()), "aaab".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("^a{2,3}?$".clone()), "aa".clone())
+
+    // \Q...\E literal quoting.
+    assert lealone.slt.Rule.matches(rxa_rule("\\Qa.b\\E".clone()), "a.b".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("\\Qa.b\\E".clone()), "axb".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("\\Qa+b\\E".clone()), "a+b".clone())
+}
+
+test "SLT regex anchors multiline dotall possessive lookahead and unicode properties" {
+    assert lealone.slt.Rule.matches(rxa_rule("\\Aabc\\z".clone()), "abc".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("\\Aabc\\z".clone()), "abcd".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("abc\\Z".clone()), "abc\n".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("abc\\z".clone()), "abc\n".clone())
+    // multiline anchors match lines
+    assert lealone.slt.Rule.matches(rxa_rule("(?m)^two$".clone()), "one\ntwo\nthree".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("^two$".clone()), "one\ntwo\nthree".clone())
+    // dotall makes '.' cross newlines
+    assert lealone.slt.Rule.matches(rxa_rule("(?s)^a.b$".clone()), "a\nb".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("^a.b$".clone()), "a\nb".clone())
+    // possessive quantifiers behave like greedy for boolean matching
+    assert lealone.slt.Rule.matches(rxa_rule("^a++b$".clone()), "aaab".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("^a*+b$".clone()), "aaab".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("^a{1,3}+b$".clone()), "aaab".clone())
+    // positive and negative lookahead
+    assert lealone.slt.Rule.matches(rxa_rule("foo(?=bar)".clone()), "foobar".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("foo(?=bar)".clone()), "foobaz".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("foo(?!bar)".clone()), "foobaz".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("foo(?!bar)".clone()), "foobar".clone())
+    // Unicode property escapes (ASCII subset)
+    assert lealone.slt.Rule.matches(rxa_rule("^\\p{L}+$".clone()), "Abc".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("^\\p{L}+$".clone()), "A1".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("\\p{Digit}\\p{Digit}".clone()), "x12y".clone())
+    assert lealone.slt.Rule.matches(rxa_rule("^\\P{Digit}+$".clone()), "abc".clone())
+    assert !lealone.slt.Rule.matches(rxa_rule("^\\P{Digit}+$".clone()), "ab1".clone())
+}

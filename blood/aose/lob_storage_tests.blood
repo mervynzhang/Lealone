@@ -1,0 +1,51 @@
+namespace lealone.aose.tests;
+
+test "LobStorageTest blob clob blocks lobId stream and table removal" {
+    let cfg = lealone.common.default_config()
+    let ls = lealone.aose.LobStreamStorage.new(cfg)
+    lealone.aose.LobStreamStorage.set_max_block_size(mut ls, 512u64)
+
+    // exercise multiple blocks (> max_block_size) similar to a class file payload
+    let data: Vec<u8> = Vec.with_capacity(20000u64)
+    for i in 0..20000u64 {
+        data.push((i % 251u64).to_u8())
+    }
+    let blob = lealone.aose.LobStreamStorage.create_blob(mut ls, data.clone(), -1i64)?
+    assert blob.lob_id == 1i64
+    let back = lealone.aose.LobStreamStorage.get_input_stream(ls, blob.clone())?
+    assert back.len() == data.len()
+    let same = true
+    for i in 0..data.len() {
+        if back[i] != data[i] { same = false }
+    }
+    assert same
+
+    // clob with 10000 repetitions of "clob-test"
+    let clob_str = "clob-test"
+    let big = ""
+    for _ in 0..10000u64 { std.text.push(mut big, clob_str.clone()) }
+    let clob = lealone.aose.LobStreamStorage.create_clob(mut ls, big.clone(), -1i64)?
+    assert clob.lob_id == 2i64
+    assert lealone.aose.LobStreamStorage.block_count(ls, 2i64) == Option.Some((big.len() + 511u64) / 512u64)
+    let cin = lealone.aose.LobStreamStorage.get_input_stream(ls, clob.clone())?
+    assert cin.len() == big.len()
+
+    lealone.aose.LobStreamStorage.set_table(mut ls, clob.clone(), 20i64)?
+    lealone.aose.LobStreamStorage.remove_all_for_table(mut ls, 20i64)?
+    let missing = try {
+        let _ = lealone.aose.LobStreamStorage.get_input_stream(ls, clob.clone())?
+        false
+    } catch { _ => true }
+    assert missing
+    // blob still linked to temp table and readable
+    let back2 = lealone.aose.LobStreamStorage.get_input_stream(ls, blob.clone())?
+    assert back2.len() == data.len()
+    lealone.aose.LobStreamStorage.remove_lob(mut ls, clob)?
+    lealone.aose.LobStreamStorage.remove_lob(mut ls, blob)?
+    let blob_gone = try {
+        let _ = lealone.aose.LobStreamStorage.get_input_stream(ls, lealone.db.value.ValueLob.create(
+            lealone.db.value.LobKind.Blob, true, -2i64, 1i64, Option.None, 0i64))?
+        false
+    } catch { _ => true }
+    assert blob_gone
+}

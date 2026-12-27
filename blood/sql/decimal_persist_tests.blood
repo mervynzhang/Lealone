@@ -1,0 +1,37 @@
+namespace lealone.sql.tests;
+
+priv fn dp_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "DECIMAL values persist and reload exactly through native AOSE encoding" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-dec-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("decpersist", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dp(id int primary key, amount decimal(30,10), big decimal(20,0))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dp VALUES(1, CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)), 12345678901234567890)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dp VALUES(2, CAST('-0.0000000001' AS DECIMAL(30,10)), CAST('-12345678901234567890' AS DECIMAL(20,0)))")?
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("decpersist", cfg)?
+        let s2 = db2.create_session()
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT amount, big FROM dp ORDER BY id")?
+        assert r.rows.len() == 2u64
+        assert dp_text(r.clone(), 0u64, 0u64) == "12345678901234567890.1234567890"
+        assert dp_text(r.clone(), 0u64, 1u64) == "12345678901234567890"
+        assert dp_text(r.clone(), 1u64, 0u64) == "-0.0000000001"
+        assert dp_text(r.clone(), 1u64, 1u64) == "-12345678901234567890"
+        match r.rows[0u64].values[0u64].clone() {
+            lealone.common.Value.Decimal { digits, scale } => {
+                assert digits == "123456789012345678901234567890" && scale == 10i64
+            },
+            _ => assert false,
+        }
+        let r2 = lealone.sql.execute(mut db2, mut s2, "SELECT amount + CAST('0.0000000001' AS DECIMAL(30,10)) FROM dp WHERE id = 1")?
+        assert dp_text(r2, 0u64, 0u64) == "12345678901234567890.1234567891"
+        db2.close_session(mut s2)
+        db2.close()
+    }
+}

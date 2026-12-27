@@ -1,0 +1,54 @@
+namespace lealone.sql.tests;
+
+test "GroupByAliasShadowTest input column wins over output alias" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("gbas_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS gbas_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE gbas_t(col0 int, col1 int, col2 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO gbas_t VALUES(83, 0, 38)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO gbas_t VALUES(26, 0, 79)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO gbas_t VALUES(43, 81, 24)")?
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT col1 AS col0, -col0 AS col1 FROM gbas_t GROUP BY col1, col0")?
+        assert r1.rows.len() == 3u64
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT col1 AS a, col0 AS b FROM gbas_t GROUP BY col1, col0")?
+        assert r2.rows.len() == 3u64
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT col0 AS x FROM gbas_t GROUP BY x")?
+        assert r3.rows.len() == 3u64
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT col0 AS x FROM gbas_t GROUP BY col0")?
+        assert r4.rows.len() == 3u64
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "CorrelatedSubqueryTest nested correlation reevaluated per outer row" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("corr_java_nested", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE cs_o(a int primary key)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE cs_m(k int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE cs_n(d int, e int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO cs_o VALUES(1), (2), (3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO cs_m VALUES(1), (2), (2), (3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO cs_n VALUES(1,1), (2,2), (3,3)")?
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT a, (SELECT COUNT(*) FROM cs_m WHERE cs_m.k IN (SELECT d FROM cs_n WHERE cs_n.e = cs_o.a)) FROM cs_o ORDER BY a")?
+        assert r1.rows.len() == 3u64
+        assert lealone.common.Value.to_text(r1.rows[0u64].values[1u64].clone()) == "1"
+        assert lealone.common.Value.to_text(r1.rows[1u64].values[1u64].clone()) == "2"
+        assert lealone.common.Value.to_text(r1.rows[2u64].values[1u64].clone()) == "1"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT a, (SELECT COUNT(*) FROM cs_m WHERE EXISTS (SELECT 1 FROM cs_n WHERE cs_n.d = cs_m.k AND cs_n.e = cs_o.a)) FROM cs_o ORDER BY a")?
+        assert r2.rows.len() == 3u64
+        assert lealone.common.Value.to_text(r2.rows[0u64].values[1u64].clone()) == "1"
+        assert lealone.common.Value.to_text(r2.rows[1u64].values[1u64].clone()) == "2"
+        assert lealone.common.Value.to_text(r2.rows[2u64].values[1u64].clone()) == "1"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT a, (SELECT COUNT(*) FROM cs_m WHERE cs_m.k = cs_o.a) FROM cs_o ORDER BY a")?
+        assert lealone.common.Value.to_text(r3.rows[1u64].values[1u64].clone()) == "2"
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT a, (SELECT COUNT(*) FROM cs_m) FROM cs_o ORDER BY a")?
+        assert lealone.common.Value.to_text(r4.rows[0u64].values[1u64].clone()) == "4"
+        assert lealone.common.Value.to_text(r4.rows[1u64].values[1u64].clone()) == "4"
+        assert lealone.common.Value.to_text(r4.rows[2u64].values[1u64].clone()) == "4"
+        db.close_session(mut s)
+        db.close()
+    }
+}

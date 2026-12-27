@@ -1,0 +1,133 @@
+namespace lealone.aote.tests;
+
+priv fn tv_row_set(v: lealone.common.Value, col: u64, x: i64) -> lealone.common.Value {
+    match v {
+        lealone.common.Value.Array(items) => {
+            let out: Vec<lealone.common.Value> = Vec.new()
+            for i in 0..items.len() {
+                if i == col { out.push(lealone.common.Value.Int(x)) }
+                else { out.push(items[i].clone()) }
+            }
+            lealone.common.Value.Array(out)
+        },
+        _ => v,
+    }
+}
+
+priv fn tv_latest_value(e: lealone.aote.AOTransactionEngine, map: lealone.aote.TransactionMap, key: str) -> Option<lealone.common.Value> {
+    let tv = lealone.aote.AOTransactionEngine.get_lockable_value(e, map.map, lealone.common.text(key.clone()))
+    match lealone.aote.TransactionalValue.latest(tv) {
+        Option.Some(ver) => ver.value,
+        Option.None => Option.None,
+    }
+}
+
+test "TransactionalValueTest exclusive commit and rollback latest value" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let map = lealone.aote.TransactionMap.open(mut e, "TransactionalValueTest-testExclusiveCommit".clone())
+        lealone.aote.TransactionMap.clear(mut e, map.clone())
+
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t, lealone.common.text("2".clone()), lealone.common.text("b1".clone()))?
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t, lealone.common.text("2".clone()), lealone.common.text("b2".clone()))?
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t, lealone.common.text("2".clone()), lealone.common.text("b3".clone()))?
+        e.commit(mut t)?
+
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t2, lealone.common.text("2".clone()), lealone.common.text("b4".clone()))?
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t2, lealone.common.text("2".clone()), lealone.common.text("b5".clone()))?
+        e.commit(mut t2)?
+        match tv_latest_value(e, map, "2".clone()) {
+            Option.Some(v) => assert lealone.common.Value.to_text(v) == "b5",
+            Option.None => assert false,
+        }
+
+        // exclusive rollback without committed data leaves no lockable value
+        let rmap = lealone.aote.TransactionMap.open(mut e, "TransactionalValueTest-testExclusiveRollback".clone())
+        lealone.aote.TransactionMap.clear(mut e, rmap.clone())
+        let tr = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut tr, lealone.common.text("2".clone()), lealone.common.text("b1".clone()))?
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut tr, lealone.common.text("2".clone()), lealone.common.text("b2".clone()))?
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut tr, lealone.common.text("2".clone()), lealone.common.text("b3".clone()))?
+        e.rollback(mut tr)
+        assert tv_latest_value(e, rmap.clone(), "2".clone()) is .None
+
+        // rollback to savepoint keeps b2
+        let tr2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        lealone.aote.TransactionMap.clear(mut e, rmap.clone())
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut tr2, lealone.common.text("2".clone()), lealone.common.text("b1".clone()))?
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut tr2, lealone.common.text("2".clone()), lealone.common.text("b2".clone()))?
+        let sp = lealone.aote.AOTransaction.op_count(tr2)
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut tr2, lealone.common.text("2".clone()), lealone.common.text("b3".clone()))?
+        lealone.aote.AOTransactionEngine.rollback_to_savepoint(mut e, mut tr2, sp)?
+        e.commit(mut tr2)?
+        match tv_latest_value(e, rmap.clone(), "2".clone()) {
+            Option.Some(v) => assert lealone.common.Value.to_text(v) == "b2",
+            Option.None => assert false,
+        }
+    }
+}
+
+test "TransactionalValueTest uncommitted tryUpdate conflicts and remove repeatable read visibility" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let map = lealone.aote.TransactionMap.open(mut e, "TransactionalValueTest-testUncommittedCommit".clone())
+        lealone.aote.TransactionMap.clear(mut e, map.clone())
+        let init = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let row0: Vec<lealone.common.Value> = Vec.new()
+        for _ in 0..4u64 { row0.push(lealone.common.Value.Int(0i64)) }
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut init,
+            lealone.common.text("1".clone()), lealone.common.Value.Array(row0))?
+        e.commit(mut init)?
+
+        let t1 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let t3 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let m1 = lealone.aote.TransactionMap.get_instance(map.clone(), t1)
+        let m2 = lealone.aote.TransactionMap.get_instance(map.clone(), t2)
+        let m3 = lealone.aote.TransactionMap.get_instance(map.clone(), t3)
+
+        let r = match lealone.aote.TransactionMap.get(mut e, t1, m1.clone(), lealone.common.text("1".clone()))? {
+            Option.Some(v) => tv_row_set(v, 0u64, 10i64),
+            Option.None => lealone.common.Value.Null,
+        }
+        assert lealone.aote.TransactionMap.try_update(mut e, m1.clone(), mut t1, lealone.common.text("1".clone()), r)? == 1i64
+        let r = match lealone.aote.TransactionMap.get(mut e, t1, m1.clone(), lealone.common.text("1".clone()))? {
+            Option.Some(v) => tv_row_set(v, 0u64, 11i64),
+            Option.None => lealone.common.Value.Null,
+        }
+        assert lealone.aote.TransactionMap.try_update(mut e, m1.clone(), mut t1, lealone.common.text("1".clone()), r.clone())? == 1i64
+        assert lealone.aote.TransactionMap.try_update(mut e, m2.clone(), mut t2, lealone.common.text("1".clone()), r.clone())? == 3i64
+        assert lealone.aote.TransactionMap.try_update(mut e, m3.clone(), mut t3, lealone.common.text("1".clone()), r)? == 3i64
+        assert tv_latest_value(e, map, "1".clone()) is .Some(_)
+        e.commit(mut t2)?
+        e.commit(mut t3)?
+        e.commit(mut t1)?
+        match tv_latest_value(e, map, "1".clone()) {
+            Option.Some(v) => match v {
+                lealone.common.Value.Array(items) => assert lealone.common.Value.to_text(items[0u64].clone()) == "11",
+                _ => assert false,
+            },
+            Option.None => assert false,
+        }
+
+        // remove visibility for repeatable read reader
+        let rmap = lealone.aote.TransactionMap.open(mut e, "TransactionalValueTest-testRemove".clone())
+        lealone.aote.TransactionMap.clear(mut e, rmap.clone())
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        lealone.aote.TransactionMap.put(mut e, rmap.clone(), mut t, lealone.common.text("2".clone()), lealone.common.text("b1".clone()))?
+        e.commit(mut t)?
+        let rr = e.begin(lealone.aote.IsolationLevel.RepeatableRead)
+        let rmap1 = lealone.aote.TransactionMap.get_instance(rmap.clone(), rr)
+        let w = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let rmap2 = lealone.aote.TransactionMap.get_instance(rmap.clone(), w)
+        lealone.aote.TransactionMap.remove(mut e, rmap2.clone(), mut w, lealone.common.text("2".clone()))?
+        e.commit(mut w)?
+        match lealone.aote.TransactionMap.get(mut e, rr, rmap1, lealone.common.text("2".clone()))? {
+            Option.Some(v) => assert lealone.common.Value.to_text(v) == "b1",
+            Option.None => assert false,
+        }
+        e.commit(mut rr)?
+    }
+}

@@ -1,0 +1,15 @@
+/// Lealone ORM core (model/table mapping, fluid queries, JSON encode/decode) on top of Blood SQL.
+Package {
+    name: "orm"
+    caps: [.Fs, .Clock]
+    test_caps: [.Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+        Dep { name: "sql", caps: [.Fs, .Clock] }
+    ]
+    batches: [
+        Batch { name: "orm", include: ["orm/*.blood"], exclude: ["orm/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["orm/*_tests.blood"] }
+    ]
+}

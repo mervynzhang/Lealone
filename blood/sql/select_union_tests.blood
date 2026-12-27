@@ -1,0 +1,64 @@
+namespace lealone.sql.tests;
+
+priv fn su_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "SelectUnion UNION DISTINCT ALL INTERSECT EXCEPT MINUS and errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("selectunion1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS SelectUnionTest1")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE SelectUnionTest1(id int, name varchar(500), b boolean, id1 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX SelectUnionTestIndex1 ON SelectUnionTest1(name)")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS SelectUnionTest2")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE SelectUnionTest2(id int, name varchar(500), b boolean, id2 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX SelectUnionTestIndex2 ON SelectUnionTest2(name)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest1(id, name, b) values(1, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest1(id, name, b) values(1, 'b1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest1(id, name, b) values(2, 'a2', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest1(id, name, b) values(2, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest1(id, name, b) values(3, 'a3', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest1(id, name, b) values(3, 'b3', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(4, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(4, 'b1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(5, 'a2', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(5, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(6, 'a3', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(6, 'b3', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(3, 'a3', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into SelectUnionTest2(id, name, b) values(3, 'b3', true)")?
+
+        let bad_cols = try {
+            lealone.sql.execute(mut db, mut s, "select id from SelectUnionTest1 UNION select name, b from SelectUnionTest2")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad_cols
+        let bad_type = try {
+            lealone.sql.execute(mut db, mut s, "select id from SelectUnionTest1 UNION select name from SelectUnionTest2")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad_type
+
+        let u1 = lealone.sql.execute(mut db, mut s, "select count(*) from (select id from SelectUnionTest1 UNION select id from SelectUnionTest2)")?
+        assert su_text(u1, 0u64, 0u64) == "6"
+        let u2 = lealone.sql.execute(mut db, mut s, "select count(*) from (select * from SelectUnionTest1 UNION select * from SelectUnionTest2)")?
+        assert su_text(u2, 0u64, 0u64) == "12"
+        let u3 = lealone.sql.execute(mut db, mut s, "select count(*) from (select * from SelectUnionTest1 UNION DISTINCT select * from SelectUnionTest2)")?
+        assert su_text(u3, 0u64, 0u64) == "12"
+        let u4 = lealone.sql.execute(mut db, mut s, "select count(*) from (select * from SelectUnionTest1 UNION ALL select * from SelectUnionTest2)")?
+        assert su_text(u4, 0u64, 0u64) == "14"
+        let i1 = lealone.sql.execute(mut db, mut s, "select count(*) from (select * from SelectUnionTest1 INTERSECT select * from SelectUnionTest2)")?
+        assert su_text(i1, 0u64, 0u64) == "2"
+        let e1 = lealone.sql.execute(mut db, mut s, "select count(*) from (select * from SelectUnionTest1 EXCEPT select * from SelectUnionTest2)")?
+        assert su_text(e1, 0u64, 0u64) == "4"
+        let m1 = lealone.sql.execute(mut db, mut s, "select count(*) from (select * from SelectUnionTest1 MINUS select * from SelectUnionTest2)")?
+        assert su_text(m1, 0u64, 0u64) == "4"
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,109 @@
+namespace lealone.sql.tests;
+
+priv fn sl_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "sequence NEXTVAL CURRVAL pseudocolumns" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("seqlock1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE seq_locked")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (f1 INT PRIMARY KEY, f2 INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, seq_locked.NEXTVAL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, seq_locked.NEXTVAL)")?
+        let c = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t WHERE f1 >= 1")?
+        assert sl_text(c, 0u64, 0u64) == "2"
+        let n1 = lealone.sql.execute(mut db, mut s, "SELECT seq_locked.NEXTVAL")?
+        assert sl_text(n1, 0u64, 0u64) == "3"
+        let n2 = lealone.sql.execute(mut db, mut s, "SELECT seq_locked.NEXTVAL")?
+        assert sl_text(n2, 0u64, 0u64) == "4"
+        let cu = lealone.sql.execute(mut db, mut s, "SELECT seq_locked.CURRVAL")?
+        assert sl_text(cu, 0u64, 0u64) == "4"
+        lealone.sql.execute(mut db, mut s, "UPDATE t SET f2 = seq_locked.NEXTVAL WHERE f1 = 1")?
+        lealone.sql.execute(mut db, mut s, "UPDATE t SET f2 = seq_locked.NEXTVAL WHERE f1 = 2")?
+        let cu2 = lealone.sql.execute(mut db, mut s, "SELECT seq_locked.CURRVAL")?
+        assert sl_text(cu2, 0u64, 0u64) == "6"
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t WHERE f2 >= 5")?
+        assert sl_text(cnt, 0u64, 0u64) == "2"
+        let miss = try {
+            lealone.sql.execute(mut db, mut s, "SELECT no_seq.NEXTVAL")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert miss
+        db.close()
+    }
+}
+
+priv fn sl_resp_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+priv fn sl_resp_first(resp: lealone.net.Response) -> str {
+    match resp {
+        .Ok { rows, .. } => {
+            if rows.len() == 0u64 || rows[0].len() == 0u64 { "".clone() }
+            else { lealone.common.Value.to_text(rows[0][0].clone()) }
+        },
+        .Error { msg } => "ERR:${msg}",
+    }
+}
+
+test "concurrent sequence NEXTVAL CURRVAL no lock failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("seqlock2", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let _ = mt_try_submit(in0, "CREATE SEQUENCE seq_locked")
+            let _ = mt_try_submit(in0, "CREATE TABLE SequenceLockedExceptionTest (f1 INT PRIMARY KEY, f2 INT)")
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            // two concurrent inserts consume sequence values 1 and 2
+            let i0 = fork { sl_resp_ok(mt_try_exec(in0, sid0, "INSERT INTO SequenceLockedExceptionTest VALUES (1, seq_locked.NEXTVAL)")) }
+            let i1 = fork { sl_resp_ok(mt_try_exec(in1, sid1, "INSERT INTO SequenceLockedExceptionTest VALUES (2, seq_locked.NEXTVAL)")) }
+            let b0 = i0.join_ok()
+            let b1 = i1.join_ok()
+            let c1 = sl_resp_first(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM SequenceLockedExceptionTest WHERE f1 >= 1"))
+            // two concurrent SELECT NEXTVAL consume 3 and 4
+            let n0 = fork { sl_resp_ok(mt_try_exec(in0, sid0, "SELECT seq_locked.NEXTVAL")) }
+            let n1 = fork { sl_resp_ok(mt_try_exec(in1, sid1, "SELECT seq_locked.NEXTVAL")) }
+            let bn0 = n0.join_ok()
+            let bn1 = n1.join_ok()
+            let n2 = sl_resp_first(mt_try_exec(in0, sid0, "SELECT seq_locked.NEXTVAL"))
+            // concurrent updates consume 6 and 7
+            let u0 = fork { sl_resp_ok(mt_try_exec(in0, sid0, "UPDATE SequenceLockedExceptionTest SET f2 = seq_locked.NEXTVAL WHERE f1 = 1")) }
+            let u1 = fork { sl_resp_ok(mt_try_exec(in1, sid1, "UPDATE SequenceLockedExceptionTest SET f2 = seq_locked.NEXTVAL WHERE f1 = 2")) }
+            let bu0 = u0.join_ok()
+            let bu1 = u1.join_ok()
+            let cur = sl_resp_first(mt_try_exec(in1, sid1, "SELECT seq_locked.CURRVAL"))
+            let c2 = sl_resp_first(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM SequenceLockedExceptionTest WHERE f2 >= 5"))
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            b0 && b1 && bn0 && bn1 && bu0 && bu1 && c1 == "2" && n2 == "5" && cur == "7" && c2 == "2" && h0 >= 1u64 && h1 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

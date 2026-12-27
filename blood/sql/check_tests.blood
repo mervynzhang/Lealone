@@ -1,0 +1,140 @@
+namespace lealone.sql.tests;
+
+priv fn ck_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "column and table CHECK constraints on insert and update" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("chk1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE orders (id INT PRIMARY KEY, qty INT CHECK (qty >= 0), price INT CHECK (price <= 1000), name TEXT CHECK (length(name) > 0), CHECK (qty * price < 10000))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO orders VALUES (1, 2, 500, 'a'), (2, 0, 1000, 'b')")?
+        let bad_qty = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO orders VALUES (3, -1, 10, 'c')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_qty
+        let bad_name = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO orders VALUES (4, 1, 10, '')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_name
+        let bad_table = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO orders VALUES (5, 100, 500, 'd')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_table
+        let bad_upd = try {
+            lealone.sql.execute(mut db, mut s, "UPDATE orders SET qty = -5 WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_upd
+        let after = lealone.sql.execute(mut db, mut s, "SELECT qty FROM orders WHERE id = 1")?
+        assert ck_text(after, 0u64, 0u64) == "2"
+        let ok_upd = lealone.sql.execute(mut db, mut s, "UPDATE orders SET price = 900 WHERE id = 1")?
+        assert ok_upd.changes == 1u64
+        let after2 = lealone.sql.execute(mut db, mut s, "SELECT price FROM orders WHERE id = 1")?
+        assert ck_text(after2, 0u64, 0u64) == "900"
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM orders")?
+        assert ck_text(cnt, 0u64, 0u64) == "2"
+        db.close()
+    }
+}
+
+test "CHECK constraint survives persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-check-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("chkdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age BETWEEN 0 AND 150), CHECK (id > 0))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 30)")?
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("chkdb", cfg)?
+        let s2 = db2.create_session()
+        let bad = try {
+            lealone.sql.execute(mut db2, mut s2, "INSERT INTO t VALUES (2, 200)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        let bad2 = try {
+            lealone.sql.execute(mut db2, mut s2, "INSERT INTO t VALUES (-1, 20)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad2
+        lealone.sql.execute(mut db2, mut s2, "INSERT INTO t VALUES (2, 40)")?
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM t")?
+        assert ck_text(r, 0u64, 0u64) == "2"
+        db2.close()
+    }
+}
+
+test "ConstraintCheckTest ALTER TABLE ADD DROP named CHECK constraint" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cons_check_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS mytable")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS mytable (f1 int, f2 int not null)")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD CONSTRAINT IF NOT EXISTS c_check CHECK f1>0 and f2<10 CHECK")?
+        let c1 = match db.find_constraint("c_check") {
+            .Some(c) => c,
+            .None => fail lealone.common.not_found("missing c_check"),
+        }
+        assert c1.table == "mytable" && c1.constraint_type == "CHECK"
+        assert c1.check_expr.contains("f1") && c1.check_expr.contains("f2")
+        assert db.table_constraints("mytable").len() == 1u64
+
+        lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(1, 9)")?
+        let bad1 = try {
+            lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(-1, 9)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad1
+        let bad2 = try {
+            lealone.sql.execute(mut db, mut s, "insert into mytable(f1,f2) values(2, 10)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad2
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP CONSTRAINT IF EXISTS c_check")?
+        assert db.find_constraint("c_check") is .None
+        assert db.table_constraints("mytable").len() == 0u64
+
+        let existing_bad = try {
+            lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD CONSTRAINT IF NOT EXISTS c_check2 CHECK f2<8 CHECK")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert existing_bad
+        assert db.find_constraint("c_check2") is .None
+        db.close_session(mut s)
+        db.close()
+    }
+}

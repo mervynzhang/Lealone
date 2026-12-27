@@ -1,0 +1,518 @@
+/// Configuration mirroring Lealone's config map (scheduler_count, base_dir, log_sync_type, ...).
+namespace lealone.common;
+
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub scheduler_count: u64,
+    pub base_dir: str,
+    pub log_sync_type: str,
+    pub loop_interval_ms: u64,
+    pub redo_log_dir: str,
+    pub async_log_sync: bool,
+    pub embedded: bool,
+    pub max_conns: u64,
+    pub page_size: u64,
+    pub chunk_size: u64,
+    pub persist: bool,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        scheduler_count: 1u64,
+        base_dir: ".",
+        log_sync_type: "periodic",
+        loop_interval_ms: 100u64,
+        redo_log_dir: "".clone(),
+        async_log_sync: false,
+        embedded: false,
+        max_conns: 10_000u64,
+        page_size: 16_384u64,
+        chunk_size: 1_048_576u64,
+        persist: false,
+    }
+}
+
+pub fn Config.with_scheduler_count(c: Config, n: u64) -> Config {
+    Config {
+        scheduler_count: if n == 0u64 { 1u64 } else { n },
+        base_dir: c.base_dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+pub fn Config.with_log_sync_type(c: Config, kind: str) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: c.base_dir.clone(),
+        log_sync_type: kind.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+pub fn Config.with_base_dir(c: Config, dir: str) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+pub fn Config.with_loop_interval_ms(c: Config, ms: u64) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: c.base_dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+pub fn Config.with_redo_log_dir(c: Config, dir: str) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: c.base_dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+pub fn Config.with_async_log_sync(c: Config, on: bool) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: c.base_dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: on,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+pub fn Config.with_embedded(c: Config, on: bool) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: c.base_dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: on,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: c.persist,
+    }
+}
+
+fn cfg_parse_u64(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { n = n * 10u64 + (b.to_i64() - 48i64).to_u64() }
+    }
+    n
+}
+
+pub fn Config.from_map(entries: Vec<(str, str)>) -> Config {
+    let c = default_config()
+    for i in 0..entries.len() {
+        let k = entries[i].0.clone()
+        let v = entries[i].1.clone()
+        if k == "base_dir" { c = Config.with_base_dir(c, v) }
+        else if k == "redo_log_dir" { c = Config.with_redo_log_dir(c, v) }
+        else if k == "log_sync_type" { c = Config.with_log_sync_type(c, v) }
+        else if k == "scheduler_count" { c = Config.with_scheduler_count(c, cfg_parse_u64(v)) }
+        else if k == "embedded" { c = Config.with_embedded(c, v == "true" || v == "TRUE") }
+        else if k == "persist" { c = Config.with_persistence(c, v == "true" || v == "TRUE") }
+        else if k == "log_sync_service_loop_interval" {
+            c = Config.with_loop_interval_ms(c, cfg_parse_u64(v)).with_async_log_sync(true)
+        }
+    }
+    c
+}
+
+pub fn Config.base_dir_or(c: Config, default_dir: str) -> str {
+    if c.base_dir.len() > 0u64 && c.base_dir != "." { c.base_dir.clone() } else { default_dir.clone() }
+}
+
+pub fn Config.with_persistence(c: Config, on: bool) -> Config {
+    Config {
+        scheduler_count: c.scheduler_count,
+        base_dir: c.base_dir.clone(),
+        log_sync_type: c.log_sync_type.clone(),
+        loop_interval_ms: c.loop_interval_ms,
+        redo_log_dir: c.redo_log_dir.clone(),
+        async_log_sync: c.async_log_sync,
+        embedded: c.embedded,
+        max_conns: c.max_conns,
+        page_size: c.page_size,
+        chunk_size: c.chunk_size,
+        persist: on,
+    }
+}
+
+
+pub struct MapUtils {
+    pub ready: bool,
+}
+
+fn mu_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn mu_parse_u64(s: str) -> u64 {
+    let t = mu_trim(s)
+    let v = 0u64
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if ch >= '0' && ch <= '9' { v = v * 10u64 + (ch.to_i64() - 48i64).to_u64() }
+    }
+    v
+}
+
+fn mu_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        Option.Some(text)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn mu_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+fn mu_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+fn mu_first_token(s: str) -> str {
+    let t = mu_trim(s)
+    let end = t.len()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end { out.push_byte(t.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn mu_parse_quota_token(token: str) -> u64 {
+    let t = mu_trim(token)
+    if t.len() == 0u64 || t.starts_with("-") || t.starts_with("max") { return 0u64 }
+    mu_parse_u64(t)
+}
+
+fn mu_cpu_quota_count(quota: u64, period: u64) -> u64 {
+    if quota == 0u64 || period == 0u64 { return 0u64 }
+    let n = (quota + period - 1u64) / period
+    if n == 0u64 { 1u64 } else { n }
+}
+
+fn mu_parse_cpu_max_limit(text: str) -> u64 {
+    let t = mu_trim(text)
+    if t.len() == 0u64 { return 0u64 }
+    let first = mu_first_token(t.clone())
+    let quota = mu_parse_quota_token(first)
+    if quota == 0u64 { return 0u64 }
+    let rest_start = first.len()
+    let r = mu_trim(t[rest_start..t.len()].clone())
+    let period = mu_parse_u64(mu_first_token(r))
+    mu_cpu_quota_count(quota, period)
+}
+
+fn mu_parse_cpu_list_count(text: str) -> u64 {
+    let t = mu_trim(text)
+    if t.len() == 0u64 { return 0u64 }
+    let count = 0u64
+    for seg in t.split(",") {
+        let p = mu_trim(seg)
+        if p.len() == 0u64 { continue }
+        let dash = mu_find_opt(p.clone(), "-".clone())
+        match dash {
+            Option.Some(d) => {
+                let lo = mu_parse_u64(p[0u64..d].clone())
+                let hi = mu_parse_u64(p[d + 1u64..p.len()].clone())
+                if hi >= lo { count += hi - lo + 1u64 }
+            },
+            Option.None => {
+                let v = mu_parse_u64(p)
+                if p.len() > 0u64 { count += 1u64 }
+                let _ = v
+            },
+        }
+    }
+    count
+}
+
+fn mu_cgroup_limit_in_dir(dir: str) -> u64 needs { std.sys.Fs } {
+    let limit = 0u64
+    match mu_read_opt(std.path.join(dir.clone(), "cpu.max".clone())) {
+        Option.Some(t) => {
+            let q = mu_parse_cpu_max_limit(t)
+            if q > 0u64 { limit = q }
+        },
+        Option.None => {},
+    }
+    match mu_read_opt(std.path.join(dir.clone(), "cpu.cfs_quota_us".clone())) {
+        Option.Some(qtext) => {
+            let quota = mu_parse_quota_token(mu_first_token(qtext))
+            if quota > 0u64 {
+                match mu_read_opt(std.path.join(dir.clone(), "cpu.cfs_period_us".clone())) {
+                    Option.Some(ptext) => {
+                        let period = mu_parse_u64(mu_first_token(ptext))
+                        let q = mu_cpu_quota_count(quota, period)
+                        if q > 0u64 && (limit == 0u64 || q < limit) { limit = q }
+                    },
+                    Option.None => {},
+                }
+            }
+        },
+        Option.None => {},
+    }
+    let cpuset = 0u64
+    match mu_read_opt(std.path.join(dir.clone(), "cpuset.cpus.effective".clone())) {
+        Option.Some(t) => cpuset = mu_parse_cpu_list_count(t),
+        Option.None => {},
+    }
+    if cpuset == 0u64 {
+        match mu_read_opt(std.path.join(dir.clone(), "cpuset.cpus".clone())) {
+            Option.Some(t) => cpuset = mu_parse_cpu_list_count(t),
+            Option.None => {},
+        }
+    }
+    if cpuset > 0u64 && (limit == 0u64 || cpuset < limit) { limit = cpuset }
+    limit
+}
+
+fn mu_proc_cgroup_path(proc_text: str, v2: bool) -> Option<str> {
+    for line in proc_text.lines() {
+        let pos1 = mu_find_opt(line.clone(), ":".clone())
+        if pos1 is Option.None { continue }
+        let i1 = match pos1 { Option.Some(i) => i, Option.None => continue }
+        let pos2 = mu_find_opt(line[i1 + 1u64..line.len()].clone(), ":".clone())
+        if pos2 is Option.None { continue }
+        let i2rel = match pos2 { Option.Some(i) => i, Option.None => continue }
+        let i2 = i1 + 1u64 + i2rel
+        let ctrls = line[i1 + 1u64..i2].clone()
+        let path = line[i2 + 1u64..line.len()].clone()
+        if v2 {
+            if ctrls.len() == 0u64 { return Option.Some(path) }
+        } else {
+            let parts = ctrls.split(",")
+            for p in parts {
+                if mu_trim(p) == "cpu" { return Option.Some(path) }
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn MapUtils.available_processors_from(
+    cgroup_root: str,
+    proc_cgroup: str,
+    cpu_count: u64,
+) -> u64 needs { std.sys.Fs } {
+    let base = if cpu_count == 0u64 { 1u64 } else { cpu_count }
+    let proc_text = match mu_read_opt(proc_cgroup) {
+        Option.Some(t) => t,
+        Option.None => "".clone(),
+    }
+    let limit = 0u64
+    // cgroup v2 (unified hierarchy line "0::/path").
+    let v2path = match mu_proc_cgroup_path(proc_text.clone(), true) {
+        Option.Some(p) => p,
+        Option.None => "".clone(),
+    }
+    if v2path.len() > 0u64 {
+        let sub = if v2path.starts_with("/") { v2path[1u64..v2path.len()].clone() } else { v2path.clone() }
+        let dir = std.path.join(cgroup_root.clone(), sub)
+        let q = mu_cgroup_limit_in_dir(dir)
+        if q > 0u64 { limit = q }
+    }
+    if limit == 0u64 {
+        let q = mu_cgroup_limit_in_dir(cgroup_root.clone())
+        if q > 0u64 { limit = q }
+    }
+    // cgroup v1 cpu controller path.
+    if limit == 0u64 {
+        let v1path = match mu_proc_cgroup_path(proc_text.clone(), false) {
+            Option.Some(p) => p,
+            Option.None => "".clone(),
+        }
+        if v1path.len() > 0u64 {
+            let sub = if v1path.starts_with("/") { v1path[1u64..v1path.len()].clone() } else { v1path.clone() }
+            let candidates: Vec<str> = Vec.new()
+            candidates.push(std.path.join(std.path.join(cgroup_root.clone(), "cpu".clone()), sub.clone()))
+            candidates.push(std.path.join(std.path.join(cgroup_root.clone(), "cpu,cpuacct".clone()), sub.clone()))
+            candidates.push(std.path.join(cgroup_root.clone(), sub.clone()))
+            for ci in 0..candidates.len() {
+                let q = mu_cgroup_limit_in_dir(candidates[ci].clone())
+                if q > 0u64 { limit = q; break }
+            }
+            if limit == 0u64 {
+                let cs_candidates: Vec<str> = Vec.new()
+                cs_candidates.push(std.path.join(std.path.join(cgroup_root.clone(), "cpuset".clone()), sub.clone()))
+                cs_candidates.push(std.path.join(std.path.join(cgroup_root.clone(), "cpuset,cpuacct".clone()), sub.clone()))
+                for ci in 0..cs_candidates.len() {
+                    let q = mu_cgroup_limit_in_dir(cs_candidates[ci].clone())
+                    if q > 0u64 { limit = q; break }
+                }
+            }
+        }
+    }
+    if limit > 0u64 && limit < base { limit } else { base }
+}
+
+pub fn MapUtils.available_processors() -> u64 needs { std.os.Libc, std.sys.Fs } {
+    let n = std.os.cpu_count()
+    MapUtils.available_processors_from("/sys/fs/cgroup".clone(), "/proc/self/cgroup".clone(), n)
+}
+
+pub fn MapUtils.get_scheduler_count(config: Vec<(str, str)>) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    for i in 0..config.len() {
+        if config[i].0 == "scheduler_count" {
+            let n = mu_parse_u64(config[i].1.clone())
+            if n == 0u64 { return 1u64 }
+            return n
+        }
+    }
+    MapUtils.available_processors()
+}
+
+/// Equivalent of the Java test regex scheduler_count\s*:\s*(\d+) over a resource text.
+pub fn MapUtils.scheduler_count_in_config(text: str) -> Option<u64> {
+    let key = "scheduler_count"
+    let i = 0u64
+    while i + key.len() < text.len() {
+        let ok = true
+        for k in 0..key.len() {
+            if text.byte(i + k) != key.byte(k) { ok = false }
+        }
+        if ok {
+            let j = i + key.len()
+            let ws1 = true
+            while j < text.len() && ws1 {
+                let b = text.byte(j)
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' { j += 1u64 } else { ws1 = false }
+            }
+            if j < text.len() && text.byte(j) == ':' {
+                let p = j + 1u64
+                let ws2 = true
+                while p < text.len() && ws2 {
+                    let b = text.byte(p)
+                    if b == ' ' || b == '\t' || b == '\r' || b == '\n' { p += 1u64 } else { ws2 = false }
+                }
+                if p < text.len() && text.byte(p) >= '0' && text.byte(p) <= '9' {
+                    let e = p
+                    while e < text.len() && text.byte(e) >= '0' && text.byte(e) <= '9' { e += 1u64 }
+                    let v = 0u64
+                    for k in p..e {
+                        v = v * 10u64 + (text.byte(k).to_i64() - 48i64).to_u64()
+                    }
+                    return Option.Some(v)
+                }
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn MapUtils.config_scheduler_count(text: str, default_count: u64) -> u64 {
+    let lines: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            let out = std.bytes.Bytes.with_capacity(i - start)
+            for j in start..i { out.push_byte(text.byte(j)) }
+            lines.push(mu_trim(std.bytes.to_str(out.view_of()) ?? ""))
+            start = i + 1u64
+        }
+    }
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("#") || line.len() == 0u64 { continue }
+        let key = "scheduler_count"
+        let mut_rest = line
+        // match scheduler_count: <n> or scheduler_count=<n>
+        if line.len() > key.len() {
+            let prefix_out = std.bytes.Bytes.with_capacity(key.len())
+            for j in 0..key.len() { prefix_out.push_byte(line.byte(j)) }
+            if (std.bytes.to_str(prefix_out.view_of()) ?? "") == key {
+                let after = mu_trim(mu_slice(line.clone(), key.len(), line.len()))
+                if after.starts_with(":") || after.starts_with("=") {
+                    let n = mu_parse_u64(mu_slice(after.clone(), 1u64, after.len()))
+                    if n == 0u64 { return 1u64 }
+                    return n
+                }
+            }
+        }
+    }
+    default_count
+}
+
+fn mu_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}

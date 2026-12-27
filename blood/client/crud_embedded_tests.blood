@@ -1,0 +1,93 @@
+namespace lealone.client.tests;
+
+priv fn ce_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+priv fn ce_rows(resp: lealone.net.Response) -> u64 {
+    match resp {
+        .Ok { rows, .. } => rows.len(),
+        .Error { .. } => 99u64,
+    }
+}
+
+fn ce_workflow(port: u16) -> bool needs { std.sys.Net } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let a = ce_ok(c.execute("DROP TABLE IF EXISTS test".clone())?)
+        let b = ce_ok(c.execute("CREATE TABLE IF NOT EXISTS test (f1 int primary key, f2 long)".clone())?)
+        let d = ce_ok(c.execute("INSERT INTO test(f1, f2) VALUES(1, 1)".clone())?)
+        let e = ce_ok(c.execute("UPDATE test SET f2 = 2 WHERE f1 = 1".clone())?)
+        let r1 = c.execute("SELECT * FROM test".clone())?
+        let q1 = match r1 {
+            .Ok { rows, .. } => rows.len() == 1u64 && rows[0][0].as_i64() == Option.Some(1i64) && rows[0][1].as_i64() == Option.Some(2i64),
+            .Error { .. } => false,
+        }
+        let g = ce_ok(c.execute("DELETE FROM test WHERE f1 = 1".clone())?)
+        let r2 = c.execute("SELECT * FROM test".clone())?
+        let q2 = ce_rows(r2) == 0u64
+        a && b && d && e && q1 && g && q2
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+test "CRUDExample create insert update select delete over client loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("crud_client1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { ce_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served == 7u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+priv fn ce_embedded_crud(mut c: lealone.client.EmbeddedConnection) -> () needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = c.execute_update("DROP TABLE IF EXISTS test")?
+    let _ = c.execute_update("CREATE TABLE IF NOT EXISTS test (f1 int primary key, f2 long)")?
+    let _ = c.execute_update("INSERT INTO test(f1, f2) VALUES(1, 1)")?
+    let _ = c.execute_update("UPDATE test SET f2 = 2 WHERE f1 = 1")?
+    let r = c.execute_query("SELECT * FROM test")?
+    assert r.rows.len() == 1u64 && r.rows[0].values[0].as_i64() == Option.Some(1i64) && r.rows[0].values[1].as_i64() == Option.Some(2i64)
+    let _ = c.execute_update("DELETE FROM test WHERE f1 = 1")?
+    let r2 = c.execute_query("SELECT * FROM test")?
+    assert r2.rows.len() == 0u64
+    c.close()
+}
+
+test "EmbeddedExample embedded url variants parse options and CRUD" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-embedded-example-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let base_cfg = lealone.common.default_config().with_base_dir(dir.clone())
+        let c1 = lealone.client.JdbcDriver.connect_with_config("jdbc:lealone:embed:embedded_db?TRACE_LEVEL_FILE=3".clone(), base_cfg.clone())?
+        let i1 = lealone.client.EmbeddedConnection.jdbc_connection(c1)
+        assert i1.db_name == "embedded_db" && i1.trace_level == 3u64 && i1.persistent
+        ce_embedded_crud(mut c1)?
+
+        let c2 = lealone.client.JdbcDriver.connect_with_config("jdbc:lealone:embed:my/embedded_db".clone(), base_cfg.clone())?
+        let i2 = lealone.client.EmbeddedConnection.jdbc_connection(c2)
+        assert i2.db_name == "embedded_db" && i2.persistent
+        ce_embedded_crud(mut c2)?
+
+        let c3 = lealone.client.JdbcDriver.connect_with_config("jdbc:lealone:embed:embedded_memory_db?PERSISTENT=false".clone(), base_cfg)?
+        let i3 = lealone.client.EmbeddedConnection.jdbc_connection(c3)
+        assert i3.db_name == "embedded_memory_db" && !i3.persistent
+        ce_embedded_crud(mut c3)?
+    }
+}

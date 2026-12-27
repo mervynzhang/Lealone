@@ -1,0 +1,56 @@
+namespace lealone.demo.tests;
+
+test "Lealone and Shell CLI option parsing and usage" {
+    let args: Vec<str> = Vec.new()
+    args.push("-host".clone())
+    args.push("127.0.0.1".clone())
+    args.push("-port".clone())
+    args.push("9000".clone())
+    args.push("-config".clone())
+    args.push("lealone-test.sql".clone())
+    args.push("-baseDir".clone())
+    args.push("/tmp/lealone-data".clone())
+    args.push("-database".clone())
+    args.push("test".clone())
+    args.push("-sqlScripts".clone())
+    args.push("init.sql".clone())
+    args.push("-initSql".clone())
+    args.push("SELECT 1".clone())
+    let o = lealone.main.Lealone.parse_args(args)
+    assert o.host == "127.0.0.1" && o.port == "9000" && o.config_file == "lealone-test.sql"
+    assert o.base_dir == "/tmp/lealone-data" && o.database == "test"
+    assert o.sql_scripts.len() == 1u64 && o.sql_scripts[0] == "init.sql" && o.init_sql == "SELECT 1"
+    let help_args: Vec<str> = Vec.new()
+    help_args.push("-help".clone())
+    assert lealone.main.Lealone.parse_args(help_args).help
+    let usage = lealone.main.Lealone.usage()
+    assert usage.contains("-baseDir") && usage.contains("-embed") && usage.contains("-client")
+    let embed_args: Vec<str> = Vec.new()
+    embed_args.push("-embed".clone())
+    assert lealone.main.Lealone.parse_args(embed_args).embed
+    let client_args: Vec<str> = Vec.new()
+    client_args.push("-client".clone())
+    assert lealone.main.Lealone.parse_args(client_args).client
+    let default_o = lealone.main.LealoneStart.run()
+    assert !default_o.help && default_o.base_dir == "."
+
+    let sargs: Vec<str> = Vec.new()
+    sargs.push("-url".clone())
+    sargs.push("jdbc:lealone:embed:lealone".clone())
+    sargs.push("-user".clone())
+    sargs.push("root".clone())
+    sargs.push("-password".clone())
+    sargs.push("pw".clone())
+    sargs.push("-database".clone())
+    sargs.push("test".clone())
+    sargs.push("-embed".clone())
+    let so = lealone.main.Shell.parse_args(sargs)
+    assert so.url == "jdbc:lealone:embed:lealone" && so.user == "root" && so.password == "pw"
+    assert so.database == "test" && so.embed && !so.help
+    let sempty = lealone.main.Shell.parse_args(Vec.new())
+    assert sempty.url == "jdbc:lealone:embed:lealone" && sempty.user == "root" && !sempty.help
+    let shelp: Vec<str> = Vec.new()
+    shelp.push("-help".clone())
+    assert lealone.main.Shell.parse_args(shelp).help
+    assert lealone.main.Shell.usage().contains("-url")
+}

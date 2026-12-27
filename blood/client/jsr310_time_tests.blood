@@ -1,0 +1,107 @@
+namespace lealone.client.tests;
+
+fn jt_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+fn jt_workflow(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let a = jt_ok(c.execute("DROP TABLE IF EXISTS JSR310JavaTimeTest".clone())?)
+        let b = jt_ok(c.execute("CREATE TABLE IF NOT EXISTS JSR310JavaTimeTest (f1 date, f2 time, f3 timestamp)".clone())?)
+        let date = lealone.client.LocalDate.of(2024i64, 1i64, 2i64)?
+        let time = lealone.client.LocalTime.of(3i64, 4i64, 5i64, 678000000i64)?
+        let dt = lealone.client.LocalDateTime.of(date.clone(), time.clone())
+        let ps = lealone.client.JdbcPreparedStatement.new("insert into JSR310JavaTimeTest(f1,f2,f3) values(?,?,?)".clone())
+        let pc = lealone.client.JdbcPreparedStatement.param_count(ps.clone()) == 3u64
+        let s1 = lealone.client.JdbcPreparedStatement.set_local_date(mut ps, 1u64, date.clone())
+        let s2 = lealone.client.JdbcPreparedStatement.set_local_time(mut ps, 2u64, time.clone())
+        let s3 = lealone.client.JdbcPreparedStatement.set_local_date_time(mut ps, 3u64, dt.clone())
+        let resp = lealone.client.JdbcPreparedStatement.execute(mut ps, c)?
+        let inserted = match resp { .Ok { changes, .. } => changes == 1u64, .Error { .. } => false }
+        let r = c.execute("SELECT f1,f2,f3 FROM JSR310JavaTimeTest".clone())?
+        let selected = match r {
+            .Ok { rows, .. } => {
+                if rows.len() != 1u64 || rows[0].len() != 3u64 { false } else {
+                    let d2 = lealone.client.LocalDate.parse(rows[0][0].as_str() ?? "".clone())?
+                    let t2 = lealone.client.LocalTime.parse(rows[0][1].as_str() ?? "".clone())?
+                    let dt2 = lealone.client.LocalDateTime.parse(rows[0][2].as_str() ?? "".clone())?
+                    d2 == date && t2 == time && dt2 == dt
+                }
+            },
+            .Error { .. } => false,
+        }
+        // SQL date/time literals and clock functions round-trip to the same Java-time shapes.
+        let lit = c.execute("SELECT DATE '2024-01-02', TIME '03:04:05.678', TIMESTAMP '2024-01-02 03:04:05.678'".clone())?
+        let lit_ok = match lit {
+            .Ok { rows, .. } => {
+                if rows.len() != 1u64 { false } else {
+                    let ld = lealone.client.LocalDate.parse(rows[0][0].as_str() ?? "".clone())?
+                    let lt = lealone.client.LocalTime.parse(rows[0][1].as_str() ?? "".clone())?
+                    let ldt = lealone.client.LocalDateTime.parse(rows[0][2].as_str() ?? "".clone())?
+                    ld == date && lt == time && ldt == dt
+                }
+            },
+            .Error { .. } => false,
+        }
+        let cur = c.execute("SELECT CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP".clone())?
+        let cur_ok = match cur {
+            .Ok { rows, .. } => {
+                if rows.len() != 1u64 { false } else {
+                    let cd = lealone.client.LocalDate.parse(rows[0][0].as_str() ?? "".clone())?
+                    let ct = lealone.client.LocalTime.parse(rows[0][1].as_str() ?? "".clone())?
+                    let cdt = lealone.client.LocalDateTime.parse(rows[0][2].as_str() ?? "".clone())?
+                    cd == lealone.client.LocalDate.now() && ct.hour == 3i64 && ct.minute == 4i64 && ct.second == 5i64 && cdt == lealone.client.LocalDateTime.now()
+                }
+            },
+            .Error { .. } => false,
+        }
+        a && b && pc && s1 && s2 && s3 && inserted && selected && lit_ok && cur_ok
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+test "JSR310JavaTime date time timestamp prepared roundtrip over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("jsr310_client1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { jt_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served == 6u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+test "LocalDate LocalTime LocalDateTime parse format validation" {
+    provide { std.sys.Clock.Live } {
+    let d = lealone.client.LocalDate.parse("2024-01-02".clone())?
+    assert lealone.client.LocalDate.to_text(d.clone()) == "2024-01-02"
+    assert d.year == 2024i64 && d.month == 1i64 && d.day == 2i64
+    let t = lealone.client.LocalTime.parse("03:04:05.678".clone())?
+    assert lealone.client.LocalTime.to_text(t.clone()).starts_with("03:04:05.678")
+    assert t.nano == 678000000i64
+    let dt = lealone.client.LocalDateTime.parse("2024-01-02T03:04:05.678".clone())?
+    assert dt.date == d && dt.time == t
+    assert lealone.client.LocalDate.to_text(lealone.client.LocalDate.now()) == "2024-01-02"
+    assert lealone.client.LocalDateTime.to_text(lealone.client.LocalDateTime.now()).starts_with("2024-01-02 03:04:05.678")
+    let bad_d = try { lealone.client.LocalDate.of(2024i64, 2i64, 30i64)?; false } catch { _ => true }
+    let bad_t = try { lealone.client.LocalTime.of(24i64, 0i64, 0i64, 0i64)?; false } catch { _ => true }
+    let bad_parse = try { lealone.client.LocalDate.parse("nope".clone())?; false } catch { _ => true }
+    assert bad_d && bad_t && bad_parse
+    }
+}

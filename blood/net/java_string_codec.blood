@@ -1,0 +1,59 @@
+/// Java-compatible UTF-16BE string protocol codec (StringCodecTest parity).
+namespace lealone.net;
+
+pub fn java_string_units(s: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(s)
+}
+
+pub fn java_packet_declared_length(packet: Vec<u8>) -> u32 {
+    std.bytes.load_u32_be(packet.view_of(), 0u64)
+}
+
+pub fn java_packet_payload(packet: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(if packet.len() > 13u64 { packet.len() - 13u64 } else { 0u64 })
+    if packet.len() > 13u64 {
+        for i in 13u64..packet.len() { out.push(packet[i]) }
+    }
+    out
+}
+
+/// Full response packet: 4-byte big-endian packet length + 9-byte response header + payload.
+pub fn encode_java_string_packet(strings: Vec<Option<Vec<u16>>>) -> Vec<u8> {
+    let o = TransferOutputStream.new()
+    o.put_byte(0u8)
+    o.put_u32_be(1u32)
+    o.put_u32_be(0u32)
+    for i in 0..strings.len() {
+        o.put_java_string(strings[i].clone())
+    }
+    let payload = TransferOutputStream.into_vec(move o)
+    let full = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    full.push_u32_be(payload.len().to_u32())
+    full.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move full)
+}
+
+pub fn decode_java_string_payload(move payload: Vec<u8>, count: u64) -> Vec<Option<Vec<u16>>> fails { lealone.common.DbError } {
+    let r = TransferInputStream.new(move payload)
+    let out: Vec<Option<Vec<u16>>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(r.read_java_string()?)
+    }
+    out
+}
+
+pub fn java_units_equal(a: Vec<u16>, b: Vec<u16>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn java_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}

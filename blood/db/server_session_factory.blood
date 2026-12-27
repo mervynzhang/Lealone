@@ -1,0 +1,50 @@
+/// ServerSessionFactory: resolve a JDBC URL to a database session or DATABASE_NOT_FOUND.
+namespace lealone.db;
+
+pub struct ServerSessionFactory {
+    pub known_databases: Vec<str>,
+    pub config: lealone.common.Config,
+}
+
+pub fn ServerSessionFactory.new(known_databases: Vec<str>) -> ServerSessionFactory {
+    ServerSessionFactory {
+        known_databases: known_databases.clone(),
+        config: lealone.common.default_config(),
+    }
+}
+
+pub fn ServerSessionFactory.with_config(
+    known_databases: Vec<str>,
+    config: lealone.common.Config,
+) -> ServerSessionFactory {
+    ServerSessionFactory { known_databases: known_databases.clone(), config: config.clone() }
+}
+
+fn ssf_ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn ServerSessionFactory.create_session(
+    f: ServerSessionFactory,
+    url: str,
+) -> lealone.db.Session fails { lealone.common.DbError } {
+    let ci = lealone.client.ConnectionInfo.parse(url)?
+    let db_name = lealone.client.ConnectionInfo.get_database_name(ci)
+    let found = false
+    for i in 0..f.known_databases.len() {
+        if ssf_ci_eq(f.known_databases[i].clone(), db_name.clone()) { found = true }
+    }
+    if !found {
+        fail lealone.common.database_not_found("Database not found: ${db_name}")
+    }
+    let db = lealone.db.Database.open(db_name.clone(), f.config.clone())
+    lealone.db.Database.create_session(mut db)
+}

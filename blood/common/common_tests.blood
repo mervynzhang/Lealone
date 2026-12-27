@@ -1,0 +1,40 @@
+namespace lealone.common.tests;
+
+test "value constructors and accessors" {
+    assert lealone.common.null().is_null()
+    assert lealone.common.int(7i64).as_i64() is .Some(7i64)
+    assert lealone.common.text("abc").as_str() is .Some("abc")
+    assert lealone.common.bool(true).as_bool() is .Some(true)
+    assert lealone.common.Value.to_text(lealone.common.int(42i64)) == "42"
+}
+
+test "ordered values and derived equality" {
+    assert std.Ord.cmp(lealone.common.int(1i64), lealone.common.int(2i64)) is .Less
+    assert std.Ord.cmp(lealone.common.text("a"), lealone.common.text("b")) is .Less
+    assert lealone.common.int(1i64) != lealone.common.int(2i64)
+}
+
+test "config builders" {
+    let c = lealone.common.default_config().with_scheduler_count(4u64).with_log_sync_type("instant")
+    assert c.scheduler_count == 4u64
+    assert c.log_sync_type == "instant"
+}
+
+test "data buffer roundtrip layout" {
+    let b = lealone.common.DataBuffer.new()
+    lealone.common.DataBuffer.put_byte(mut b, 1u8)
+    lealone.common.DataBuffer.put_u32(mut b, 0x11223344u32)
+    lealone.common.DataBuffer.put_u64(mut b, 99u64)
+    assert lealone.common.DataBuffer.len(b) == 13u64
+    let raw = lealone.common.DataBuffer.view_of(b)
+    assert raw[0] == 1u8
+    assert raw[1] == 0x44u8 && raw[4] == 0x11u8
+    assert raw[5] == 99u8
+}
+
+test "async result shell" {
+    let ok = lealone.common.AsyncResult.ok<u64, lealone.common.DbError>(5u64)
+    assert ok.is_done() && ok.is_ok()
+    let bad = lealone.common.AsyncResult.fail<u64, lealone.common.DbError>(lealone.common.general("x"))
+    assert bad.is_done() && bad.is_error() && !bad.is_ok()
+}

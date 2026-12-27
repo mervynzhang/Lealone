@@ -1,0 +1,55 @@
+namespace lealone.aose.tests;
+
+priv fn psmm_put_data(mut s: lealone.aose.AOStorage, map_id: u64, rows: u64, cols: u64) fails { lealone.common.DbError } {
+    for row in 1..=rows {
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        for col in 1..=cols {
+            vals.push(lealone.common.Value.Text("value-row${row}-col${col}".clone()))
+        }
+        lealone.aose.AOStorage.put(
+            mut s, map_id, lealone.common.Value.Int(row.to_i64()), lealone.common.Value.Array(vals))?
+    }
+}
+
+priv fn psmm_col2(row: lealone.common.Value) -> str {
+    match row {
+        lealone.common.Value.Array(items) => {
+            if items.len() <= 2u64 { return "".clone() }
+            lealone.common.Value.to_text(items[2u64].clone())
+        },
+        _ => "".clone(),
+    }
+}
+
+priv fn psmm_test_storage(mode: str, map_name: str) fails { lealone.common.DbError } {
+    let s = lealone.aose.AOStorage.new(lealone.common.default_config())
+    let map_id = lealone.aose.AOStorage.open_map_mode(
+        mut s, map_name.clone(), mode.clone(), 1024u64 * 1024u64)?
+    psmm_put_data(mut s, map_id, 6000u64, 10u64)?
+    let entries = lealone.aose.AOStorage.entries(s, map_id)?
+    assert entries.len() == 6000u64
+    assert lealone.common.Value.to_text(entries[0u64].0.clone()) == "1"
+
+    let row4000 = lealone.aose.AOStorage.get(s, map_id, lealone.common.Value.Int(4000i64))?.unwrap_or(lealone.common.Value.Null)
+    assert psmm_col2(row4000) == "value-row4000-col3"
+    let row2 = lealone.aose.AOStorage.get(s, map_id, lealone.common.Value.Int(2i64))?.unwrap_or(lealone.common.Value.Null)
+    assert psmm_col2(row2) == "value-row2-col3"
+    let row2999 = lealone.aose.AOStorage.get(s, map_id, lealone.common.Value.Int(2999i64))?.unwrap_or(lealone.common.Value.Null)
+    assert psmm_col2(row2999) == "value-row2999-col3"
+
+    let from = 2000i64
+    let count = 0u64
+    for i in 0..entries.len() {
+        match entries[i].0.clone() {
+            lealone.common.Value.Int(k) => if k >= from { count += 1u64 },
+            _ => {},
+        }
+    }
+    assert count == 4001u64
+    lealone.aose.AOStorage.close(mut s)
+}
+
+test "PageStorageModeTest row and column storage map rows cursor and first key" {
+    psmm_test_storage("ROW_STORAGE".clone(), "testRowStorage".clone())?
+    psmm_test_storage("COLUMN_STORAGE".clone(), "testColumnStorage".clone())?
+}

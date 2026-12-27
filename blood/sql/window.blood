@@ -1,0 +1,818 @@
+/// Window function execution: ROW_NUMBER / RANK / DENSE_RANK and aggregate OVER
+/// (PARTITION BY ... ORDER BY ...).
+namespace lealone.sql;
+
+fn window_ref_idx(rt: lealone.db.RowType, name: str) -> u64 fails { lealone.common.DbError } {
+    match rt.column_index(name.clone()) {
+        .Some(i) => return i,
+        .None => {},
+    }
+    match join_split_qualified(name.clone()) {
+        .Some((_, n)) => column_index_or_fail(rt, n)?,
+        .None => column_index_or_fail(rt, name)?,
+    }
+}
+
+fn window_compare_value(av: lealone.common.Value, bv: lealone.common.Value, descending: bool, nulls_first: bool) -> i64 {
+    if av.is_null() && bv.is_null() { return 0i64 }
+    if av.is_null() { if nulls_first { return -1i64 } else { return 1i64 } }
+    if bv.is_null() { if nulls_first { return 1i64 } else { return -1i64 } }
+    let c = compare_nonnull(av, bv)
+    if descending { -c } else { c }
+}
+
+fn window_order_same(
+    rt: lealone.db.RowType,
+    a: lealone.db.Row,
+    b: lealone.db.Row,
+    specs: Vec<(u64, bool, bool)>,
+) -> bool {
+    for i in 0..specs.len() {
+        let idx = specs[i].0
+        let av = if idx < a.values.len() { a.values[idx].clone() } else { lealone.common.Value.Null }
+        let bv = if idx < b.values.len() { b.values[idx].clone() } else { lealone.common.Value.Null }
+        if window_compare_value(av, bv, specs[i].1, specs[i].2) != 0i64 { return false }
+    }
+    true
+}
+
+fn window_sort_indices(
+    rt: lealone.db.RowType,
+    rows: Vec<lealone.db.Row>,
+    specs: Vec<(u64, bool, bool)>,
+    idxs: Vec<u64>,
+) -> Vec<u64> {
+    let out = idxs.clone()
+    let n = out.len()
+    for i in 1..n {
+        let key = out[i]
+        let j = i
+        while j > 0u64 {
+            let a = out[j - 1u64]
+            let b = key
+            let ra = rows[a].clone()
+            let rb = rows[b].clone()
+            let mut_sign = 0i64
+            for k in 0..specs.len() {
+                let idx = specs[k].0
+                let av = if idx < ra.values.len() { ra.values[idx].clone() } else { lealone.common.Value.Null }
+                let bv = if idx < rb.values.len() { rb.values[idx].clone() } else { lealone.common.Value.Null }
+                let c = window_compare_value(av, bv, specs[k].1, specs[k].2)
+                if c != 0i64 {
+                    mut_sign = c
+                    break
+                }
+            }
+            if mut_sign <= 0i64 { break }
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
+fn window_compute_values(
+    kind: WindowKind,
+    arg: str,
+    offset: u64,
+    partition_by: Vec<str>,
+    order_by: Vec<OrderSpec>,
+    rt: lealone.db.RowType,
+    rows: Vec<lealone.db.Row>,
+) -> Vec<lealone.common.Value> fails { lealone.common.DbError } {
+    let n = rows.len()
+    let result: Vec<lealone.common.Value> = Vec.new()
+    for _ in 0..n { result.push(lealone.common.Value.Null) }
+    let part_idx: Vec<u64> = Vec.new()
+    for i in 0..partition_by.len() { part_idx.push(window_ref_idx(rt.clone(), partition_by[i].clone())?) }
+    let ord_specs: Vec<(u64, bool, bool)> = Vec.new()
+    for i in 0..order_by.len() {
+        let o = order_by[i].clone()
+        ord_specs.push((window_ref_idx(rt.clone(), o.column.clone())?, o.descending, o.nulls_first))
+    }
+    // Build partitions.
+    let group_keys: Vec<Vec<lealone.common.Value>> = Vec.new()
+    let groups: Vec<Vec<u64>> = Vec.new()
+    if part_idx.len() == 0u64 {
+        let g: Vec<u64> = Vec.new()
+        for i in 0..n { g.push(i) }
+        group_keys.push(Vec.new())
+        groups.push(g)
+    } else {
+        for i in 0..n {
+            let row = rows[i].clone()
+            let key: Vec<lealone.common.Value> = Vec.new()
+            for j in 0..part_idx.len() {
+                let idx = part_idx[j]
+                key.push(if idx < row.values.len() { row.values[idx].clone() } else { lealone.common.Value.Null })
+            }
+            let found = false
+            let gi = 0u64
+            for k in 0..group_keys.len() {
+                if group_keys[k].len() != key.len() { continue }
+                let mut_same = true
+                for j in 0..key.len() {
+                    if group_keys[k][j] != key[j] { mut_same = false }
+                }
+                if mut_same { found = true; gi = k }
+            }
+            if found {
+                groups[gi].push(i)
+            } else {
+                group_keys.push(key)
+                let g: Vec<u64> = Vec.new()
+                g.push(i)
+                groups.push(g)
+            }
+        }
+    }
+    let arg_is_expr = arg.starts_with("__agg_expr__")
+    let arg_idx = if arg == "*" || arg.len() == 0u64 || arg_is_expr { 0u64 } else { window_ref_idx(rt.clone(), arg.clone())? }
+    let arg_expr_vals: Vec<lealone.common.Value> = if arg_is_expr {
+        agg_expr_values(rt.clone(), rows.clone(), arg.clone())?
+    } else {
+        Vec.new()
+    }
+    for gi in 0..groups.len() {
+        let sorted = if ord_specs.len() > 0u64 {
+            window_sort_indices(rt.clone(), rows.clone(), ord_specs.clone(), groups[gi].clone())
+        } else {
+            groups[gi].clone()
+        }
+        let m = sorted.len()
+        if m == 0u64 { continue }
+        match kind {
+            WindowKind.RowNumber => {
+                for pos in 0..m { result[sorted[pos]] = lealone.common.Value.Int((pos + 1u64).to_i64()) }
+            },
+            WindowKind.Rank => {
+                let rank = 1u64
+                for pos in 0..m {
+                    if pos > 0u64 {
+                        if !window_order_same(rt.clone(), rows[sorted[pos - 1u64]].clone(), rows[sorted[pos]].clone(), ord_specs.clone()) {
+                            rank = pos + 1u64
+                        }
+                    }
+                    result[sorted[pos]] = lealone.common.Value.Int(rank.to_i64())
+                }
+            },
+            WindowKind.DenseRank => {
+                let rank = 1u64
+                for pos in 0..m {
+                    if pos > 0u64 {
+                        if !window_order_same(rt.clone(), rows[sorted[pos - 1u64]].clone(), rows[sorted[pos]].clone(), ord_specs.clone()) {
+                            rank += 1u64
+                        }
+                    }
+                    result[sorted[pos]] = lealone.common.Value.Int(rank.to_i64())
+                }
+            },
+            WindowKind.FirstValue | WindowKind.LastValue => {
+                let target = if kind is WindowKind.FirstValue { sorted[0] } else { sorted[m - 1u64] }
+                let row = rows[target].clone()
+                let val = if arg_idx < row.values.len() { row.values[arg_idx].clone() } else { lealone.common.Value.Null }
+                for pos in 0..m { result[sorted[pos]] = val.clone() }
+            },
+            WindowKind.Ntile => {
+                let buckets = if offset < 1u64 { 1u64 } else { offset }
+                for pos in 0..m {
+                    let bucket = (pos * buckets / m) + 1u64
+                    result[sorted[pos]] = lealone.common.Value.Int(bucket.to_i64())
+                }
+            },
+            WindowKind.NthValue => {
+                let target_val = if offset >= 1u64 && offset <= m {
+                    let row = rows[sorted[offset - 1u64]].clone()
+                    if arg_idx < row.values.len() { row.values[arg_idx].clone() } else { lealone.common.Value.Null }
+                } else {
+                    lealone.common.Value.Null
+                }
+                for pos in 0..m { result[sorted[pos]] = target_val.clone() }
+            },
+            WindowKind.PercentRank => {
+                let rank = 1u64
+                for pos in 0..m {
+                    if pos > 0u64 {
+                        if !window_order_same(rt.clone(), rows[sorted[pos - 1u64]].clone(), rows[sorted[pos]].clone(), ord_specs.clone()) {
+                            rank = pos + 1u64
+                        }
+                    }
+                    let pr = if m <= 1u64 { 0.0f64 } else { ((rank - 1u64).to_f64()) / ((m - 1u64).to_f64()) }
+                    result[sorted[pos]] = lealone.common.Value.Real(pr)
+                }
+            },
+            WindowKind.CumeDist => {
+                let pos = 0u64
+                while pos < m {
+                    let end = if ord_specs.len() == 0u64 {
+                        m
+                    } else {
+                        let mut_pos = pos + 1u64
+                        while mut_pos < m && window_order_same(rt.clone(), rows[sorted[pos]].clone(), rows[sorted[mut_pos]].clone(), ord_specs.clone()) {
+                            mut_pos += 1u64
+                        }
+                        mut_pos
+                    }
+                    let cd = end.to_f64() / m.to_f64()
+                    for k in pos..end { result[sorted[k]] = lealone.common.Value.Real(cd) }
+                    pos = end
+                }
+            },
+            WindowKind.Lag | WindowKind.Lead => {
+                for pos in 0..m {
+                    let in_range = if kind is WindowKind.Lag { pos >= offset } else { pos + offset < m }
+                    if in_range {
+                        let target_pos = if kind is WindowKind.Lag { pos - offset } else { pos + offset }
+                        let row = rows[sorted[target_pos]].clone()
+                        result[sorted[pos]] = if arg_idx < row.values.len() { row.values[arg_idx].clone() } else { lealone.common.Value.Null }
+                    } else {
+                        result[sorted[pos]] = lealone.common.Value.Null
+                    }
+                }
+            },
+            _ => {
+                let any = false
+                let is_real = false
+                let sum_i = 0i64
+                let sum_f = 0.0f64
+                let cnt = 0u64
+                let found_best = false
+                let best = lealone.common.Value.Null
+                let pos = 0u64
+                while pos < m {
+                    let end = if ord_specs.len() == 0u64 {
+                        m
+                    } else {
+                        let mut_pos = pos + 1u64
+                        while mut_pos < m && window_order_same(rt.clone(), rows[sorted[pos]].clone(), rows[sorted[mut_pos]].clone(), ord_specs.clone()) {
+                            mut_pos += 1u64
+                        }
+                        mut_pos
+                    }
+                    for k in pos..end {
+                        let orig = sorted[k]
+                        let row = rows[orig].clone()
+                        let v = if arg_is_expr {
+                            if orig < arg_expr_vals.len() { arg_expr_vals[orig].clone() } else { lealone.common.Value.Null }
+                        } else if arg_idx < row.values.len() {
+                            row.values[arg_idx].clone()
+                        } else {
+                            lealone.common.Value.Null
+                        }
+                        let take = if kind is WindowKind.Count && arg == "*" {
+                            true
+                        } else {
+                            !v.is_null()
+                        }
+                        if kind is WindowKind.Count {
+                            if take { cnt += 1u64 }
+                        } else if take {
+                            match kind {
+                                WindowKind.Sum | WindowKind.Avg => {
+                                    match v {
+                                        lealone.common.Value.Int(x) => {
+                                            any = true
+                                            sum_i += x
+                                            sum_f += x.to_f64()
+                                            cnt += 1u64
+                                        },
+                                        lealone.common.Value.Real(x) => {
+                                            any = true
+                                            is_real = true
+                                            sum_f += x
+                                            cnt += 1u64
+                                        },
+                                        lealone.common.Value.Bool(b) => {
+                                            any = true
+                                            let iv = if b { 1i64 } else { 0i64 }
+                                            sum_i += iv
+                                            sum_f += iv.to_f64()
+                                            cnt += 1u64
+                                        },
+                                        _ => fail lealone.common.constraint("window aggregate requires numeric values"),
+                                    }
+                                },
+                                WindowKind.Min | WindowKind.Max => {
+                                    if !found_best {
+                                        best = v.clone()
+                                        found_best = true
+                                    } else if kind is WindowKind.Min {
+                                        if compare_nonnull(v.clone(), best.clone()) < 0i64 { best = v.clone() }
+                                    } else {
+                                        if compare_nonnull(v.clone(), best.clone()) > 0i64 { best = v.clone() }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    let seg_val = match kind {
+                        WindowKind.Count => lealone.common.Value.Int(cnt.to_i64()),
+                        WindowKind.Sum => if !any { lealone.common.Value.Null } else if is_real { lealone.common.Value.Real(sum_f) } else { lealone.common.Value.Int(sum_i) },
+                        WindowKind.Avg => if cnt == 0u64 { lealone.common.Value.Null } else { lealone.common.Value.Real(sum_f / cnt.to_f64()) },
+                        WindowKind.Min | WindowKind.Max => if found_best { best.clone() } else { lealone.common.Value.Null },
+                        _ => lealone.common.Value.Null,
+                    }
+                    for k in pos..end { result[sorted[k]] = seg_val.clone() }
+                    pos = end
+                    if ord_specs.len() == 0u64 { break }
+                }
+            },
+        }
+    }
+    result
+}
+
+fn window_item_display(item: SelectItem) -> str {
+    match item.clone() {
+        SelectItem.Window { kind, arg, alias, .. } => match alias {
+            .Some(a) => a.clone(),
+            .None => "${window_kind_name(kind)}(${arg})",
+        },
+        _ => "".clone(),
+    }
+}
+
+fn window_sort_output_rows(
+    out_rows: Vec<lealone.db.Row>,
+    rt: lealone.db.RowType,
+    source_rows: Vec<lealone.db.Row>,
+    cols: Vec<str>,
+    order_by: Vec<OrderSpec>,
+) -> Vec<lealone.db.Row> fails { lealone.common.DbError } {
+    if order_by.len() == 0u64 { return out_rows.clone() }
+    let specs: Vec<(bool, u64, bool)> = Vec.new()
+    for si in 0..order_by.len() {
+        let s = order_by[si].clone()
+        match ordinal_position(s.column.clone()) {
+            .Some(pos) => {
+                if pos == 0u64 || pos > cols.len() {
+                    fail lealone.common.not_found("ORDER BY position out of range: ${s.column}")
+                }
+                specs.push((true, pos - 1u64, s.descending))
+            },
+            .None => {
+                let found = false
+                let idx = 0u64
+                for j in 0..cols.len() {
+                    if cols[j] == s.column { idx = j; found = true }
+                }
+                if found {
+                    specs.push((true, idx, s.descending))
+                } else {
+                    let src_idx = window_ref_idx(rt.clone(), s.column.clone())?
+                    specs.push((false, src_idx, s.descending))
+                }
+            },
+        }
+    }
+    let keys: Vec<Vec<lealone.common.Value>> = Vec.new()
+    for i in 0..out_rows.len() {
+        let kv: Vec<lealone.common.Value> = Vec.new()
+        for k in 0..specs.len() {
+            let is_out = specs[k].0
+            let idx = specs[k].1
+            if is_out {
+                if idx < out_rows[i].values.len() { kv.push(out_rows[i].values[idx].clone()) } else { kv.push(lealone.common.Value.Null) }
+            } else {
+                if i < source_rows.len() && idx < source_rows[i].values.len() { kv.push(source_rows[i].values[idx].clone()) } else { kv.push(lealone.common.Value.Null) }
+            }
+        }
+        keys.push(kv)
+    }
+    let out = out_rows.clone()
+    let key_rows = keys.clone()
+    let n = out.len()
+    for i in 1..n {
+        let kr = out[i].clone()
+        let kk = key_rows[i].clone()
+        let j = i
+        while j > 0u64 {
+            let mut_cmp = 0i64
+            for si in 0..order_by.len() {
+                let c = order_compare(key_rows[j - 1u64][si].clone(), kk[si].clone())
+                if c != 0i64 {
+                    mut_cmp = if order_by[si].descending { -c } else { c }
+                    break
+                }
+            }
+            if mut_cmp <= 0i64 { break }
+            out[j] = out[j - 1u64].clone()
+            key_rows[j] = key_rows[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = kr
+        key_rows[j] = kk
+    }
+    out
+}
+
+fn exec_select_window(
+    rt: lealone.db.RowType,
+    rows: Vec<lealone.db.Row>,
+    items: Vec<SelectItem>,
+    distinct: bool,
+    order_by: Vec<OrderSpec>,
+    limit: Option<u64>,
+    offset: u64,
+    max_memory_rows: u64,
+) -> QueryResult fails { lealone.common.DbError } {
+    let n = rows.len()
+    if n > max_memory_rows {
+        fail lealone.common.general("MAX_MEMORY_ROWS exceeded while buffering window function rows: ${n} > ${max_memory_rows}")
+    }
+    let out_cols: Vec<str> = Vec.new()
+    let item_windows: Vec<Vec<lealone.common.Value>> = Vec.new()
+    for i in 0..items.len() {
+        match items[i].clone() {
+            SelectItem.Window { kind, arg, offset, partition_by, order_by: woby, alias } => {
+                out_cols.push(window_item_display(items[i].clone()))
+                item_windows.push(window_compute_values(kind, arg, offset, partition_by, woby, rt.clone(), rows.clone())?)
+            },
+            SelectItem.Column { name, alias } => {
+                out_cols.push(match alias { .Some(a) => a.clone(), .None => name.clone() })
+                item_windows.push(Vec.new())
+            },
+            SelectItem.QualifiedColumn { name, alias, .. } => {
+                out_cols.push(match alias { .Some(a) => a.clone(), .None => name.clone() })
+                item_windows.push(Vec.new())
+            },
+            SelectItem.Aggregate { kind, column, alias } => {
+                out_cols.push(match alias { .Some(a) => a.clone(), .None => agg_display(kind, column.clone()) })
+                item_windows.push(Vec.new())
+            },
+            SelectItem.Expr { expr, alias } => {
+                out_cols.push(match alias { .Some(a) => a.clone(), .None => operand_display(expr.clone()) })
+                item_windows.push(Vec.new())
+            },
+            SelectItem.Star => fail lealone.common.syntax("unexpected star"),
+        }
+    }
+    let out_rows: Vec<lealone.db.Row> = Vec.new()
+    for ri in 0..n {
+        let row = rows[ri].clone()
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        for j in 0..items.len() {
+            match items[j].clone() {
+                SelectItem.Window { .. } => vals.push(item_windows[j][ri].clone()),
+                SelectItem.Column { name, .. } => {
+                    match rt.column_index(name.clone()) {
+                        .Some(idx) => vals.push(if idx < row.values.len() { row.values[idx].clone() } else { lealone.common.Value.Null }),
+                        .None => {
+                            if name == "_rowid_" { vals.push(rowid_value(rt.clone(), row.clone())) }
+                            else { fail lealone.common.not_found("column not found: ${name}") }
+                        },
+                    }
+                },
+                SelectItem.QualifiedColumn { name, .. } => {
+                    match rt.column_index(name.clone()) {
+                        .Some(idx) => vals.push(if idx < row.values.len() { row.values[idx].clone() } else { lealone.common.Value.Null }),
+                        .None => {
+                            if name == "_rowid_" { vals.push(rowid_value(rt.clone(), row.clone())) }
+                            else { fail lealone.common.not_found("column not found: ${name}") }
+                        },
+                    }
+                },
+                SelectItem.Aggregate { kind, column, .. } => {
+                    vals.push(compute_aggregate(rt.clone(), rows.clone(), kind, column)?)
+                },
+                SelectItem.Expr { expr, .. } => {
+                    vals.push(operand_value_row(rt, row, expr)?)
+                },
+                SelectItem.Star => fail lealone.common.syntax("unexpected star"),
+            }
+        }
+        out_rows.push(lealone.db.Row.new(vals))
+    }
+    if distinct {
+        let deduped = distinct_rows(out_rows)
+        let sorted = sort_rows_by_output(deduped, out_cols.clone(), order_by)?
+        let final_rows = apply_limit(sorted, offset, limit)
+        return QueryResult { columns: out_cols, rows: final_rows, column_types: Vec.new(), changes: 0u64 }
+    }
+    let sorted = window_sort_output_rows(out_rows, rt, rows, out_cols.clone(), order_by)?
+    let final_rows = apply_limit(sorted, offset, limit)
+    QueryResult { columns: out_cols, rows: final_rows, column_types: Vec.new(), changes: 0u64 }
+}
+
+@derive(std.Eq, std.Show)
+pub struct WindowPlanInfo {
+    pub visible_columns: i64,
+    pub expression_count: i64,
+    pub hidden_columns: Vec<str>,
+    pub plan_sql: str,
+}
+
+fn window_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn window_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn wp_has_name(names: Vec<str>, name: str) -> bool {
+    let n = window_lower(name)
+    for i in 0..names.len() {
+        if window_lower(names[i].clone()) == n { return true }
+    }
+    false
+}
+
+fn wp_add_hidden(mut hidden: Vec<str>, visible: Vec<str>, name: str) {
+    if name.len() == 0u64 || name == "*" { return }
+    let key = if name.starts_with("__agg_expr__") {
+        var_slice(name.clone(), "__agg_expr__".len(), name.len())
+    } else {
+        name.clone()
+    }
+    if wp_has_name(visible.clone(), key.clone()) || wp_has_name(hidden.clone(), key.clone()) { return }
+    hidden.push(window_upper(key))
+}
+
+pub fn window_items_has_window(items: Vec<SelectItem>) -> bool {
+    for i in 0..items.len() {
+        if items[i] is SelectItem.Window { return true }
+    }
+    false
+}
+
+/// Equivalent of WindowFunction.prepareColumns hidden-column dedup plus getPlanSQL(true)
+/// for the select list: visible columns stay in the plan, hidden window keys do not.
+pub fn window_plan_info(items: Vec<SelectItem>) -> WindowPlanInfo fails { lealone.common.DbError } {
+    let visible: Vec<str> = Vec.new()
+    let hidden: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        match items[i].clone() {
+            SelectItem.Column { name, alias } => {
+                let n = match alias { .Some(a) => a, .None => name }
+                visible.push(n)
+            },
+            SelectItem.QualifiedColumn { table, name, alias } => {
+                let n = match alias { .Some(a) => a, .None => "${table}.${name}" }
+                visible.push(n)
+            },
+            SelectItem.Aggregate { kind, column, alias } => {
+                let n = match alias { .Some(a) => a, .None => agg_display(kind, column) }
+                visible.push(n)
+            },
+            SelectItem.Expr { expr, alias } => {
+                let n = match alias { .Some(a) => a, .None => operand_display(expr) }
+                visible.push(n)
+            },
+            SelectItem.Window { kind, arg, partition_by, order_by, alias, .. } => {
+                let n = match alias { .Some(a) => a, .None => window_kind_name(kind) }
+                visible.push(n)
+                wp_add_hidden(mut hidden, visible.clone(), arg.clone())
+                for j in 0..partition_by.len() { wp_add_hidden(mut hidden, visible.clone(), partition_by[j].clone()) }
+                for j in 0..order_by.len() { wp_add_hidden(mut hidden, visible.clone(), order_by[j].column.clone()) }
+            },
+            SelectItem.Star => { visible.push("*".clone()) },
+        }
+    }
+    let mut_plan = "SELECT\n"
+    for i in 0..items.len() {
+        if i > 0u64 { std.text.push(mut mut_plan, ",\n") }
+        std.text.push(mut mut_plan, "    ")
+        std.text.push(mut mut_plan, window_upper(render_select_item_sql(items[i].clone())?))
+    }
+    std.text.push(mut mut_plan, "\nFROM SOURCE")
+    let vcount = items.len().to_i64()
+    WindowPlanInfo {
+        visible_columns: vcount,
+        expression_count: vcount + hidden.len().to_i64(),
+        hidden_columns: hidden,
+        plan_sql: mut_plan,
+    }
+}
+
+pub struct WindowResumable {
+    pub rt: lealone.db.RowType,
+    pub rows: Vec<lealone.db.Row>,
+    pub funcs: Vec<SelectItem>,
+    pub fni: u64,
+    pub order: Vec<u64>,
+    pub sort_specs: Vec<(u64, bool, bool)>,
+    pub sorting: bool,
+    pub sort_i: u64,
+    pub sort_j: u64,
+    pub sort_key: u64,
+    pub writing: bool,
+    pub write_pos: u64,
+    pub current_vals: Vec<lealone.common.Value>,
+    pub cur_out: Vec<lealone.common.Value>,
+    pub results: Vec<Vec<lealone.common.Value>>,
+    pub done: bool,
+    pub steps: u64,
+    pub checks: u64,
+    pub yields: u64,
+    pub yield_mod: u64,
+    pub cancel_at: u64,
+}
+
+fn wr_specs(item: SelectItem, rt: lealone.db.RowType) -> Vec<(u64, bool, bool)> fails { lealone.common.DbError } {
+    let specs: Vec<(u64, bool, bool)> = Vec.new()
+    match item {
+        SelectItem.Window { partition_by, order_by, .. } => {
+            for i in 0..partition_by.len() {
+                specs.push((window_ref_idx(rt.clone(), partition_by[i].clone())?, false, false))
+            }
+            for i in 0..order_by.len() {
+                let o = order_by[i].clone()
+                specs.push((window_ref_idx(rt.clone(), o.column.clone())?, o.descending, o.nulls_first))
+            }
+        },
+        _ => {},
+    }
+    specs
+}
+
+fn wr_begin_write(mut c: WindowResumable) -> () fails { lealone.common.DbError } {
+    match c.funcs[c.fni].clone() {
+        SelectItem.Window { kind, arg, offset, partition_by, order_by, .. } => {
+            c.current_vals = window_compute_values(kind, arg, offset, partition_by, order_by, c.rt.clone(), c.rows.clone())?
+            c.cur_out = Vec.new()
+            c.write_pos = 0u64
+            c.writing = true
+        },
+        _ => {},
+    }
+}
+
+fn wr_prepare(mut c: WindowResumable) -> () fails { lealone.common.DbError } {
+    if c.fni >= c.funcs.len() {
+        c.done = true
+        return ()
+    }
+    let n = c.rows.len()
+    c.order = Vec.new()
+    for i in 0..n { c.order.push(i) }
+    c.sort_specs = wr_specs(c.funcs[c.fni].clone(), c.rt.clone())?
+    c.writing = false
+    c.sorting = false
+    c.current_vals = Vec.new()
+    c.cur_out = Vec.new()
+    c.write_pos = 0u64
+    if c.sort_specs.len() > 0u64 && n > 1u64 {
+        c.sorting = true
+        c.sort_i = 1u64
+        c.sort_j = 1u64
+        c.sort_key = c.order[1u64]
+    } else {
+        wr_begin_write(mut c)?
+    }
+}
+
+fn wr_yield_check(mut c: WindowResumable) -> bool fails { lealone.common.DbError } {
+    c.checks += 1u64
+    if c.cancel_at > 0u64 && c.checks == c.cancel_at {
+        fail lealone.common.timeout("STATEMENT_WAS_CANCELED: query cancelled")
+    }
+    if c.yield_mod > 0u64 && c.checks % c.yield_mod == 0u64 {
+        c.yields += 1u64
+        return true
+    }
+    false
+}
+
+fn wr_compare_rows(c: WindowResumable, a_idx: u64, b_idx: u64) -> i64 {
+    let ra = c.rows[a_idx].clone()
+    let rb = c.rows[b_idx].clone()
+    for k in 0..c.sort_specs.len() {
+        let idx = c.sort_specs[k].0
+        let av = if idx < ra.values.len() { ra.values[idx].clone() } else { lealone.common.Value.Null }
+        let bv = if idx < rb.values.len() { rb.values[idx].clone() } else { lealone.common.Value.Null }
+        let cmp = window_compare_value(av, bv, c.sort_specs[k].1, c.sort_specs[k].2)
+        if cmp != 0i64 { return cmp }
+    }
+    0i64
+}
+
+fn wr_work(mut c: WindowResumable) -> bool fails { lealone.common.DbError } {
+    if c.sorting {
+        let n = c.order.len()
+        if c.sort_j > 0u64 {
+            let prev = c.order[c.sort_j - 1u64]
+            let cmp = wr_compare_rows(c.clone(), prev, c.sort_key)
+            if cmp > 0i64 {
+                c.order[c.sort_j] = prev
+                c.sort_j -= 1u64
+            } else {
+                c.order[c.sort_j] = c.sort_key
+                c.sort_i += 1u64
+                if c.sort_i >= n {
+                    c.sorting = false
+                    wr_begin_write(mut c)?
+                    if wr_yield_check(mut c)? { return true }
+                } else {
+                    c.sort_j = c.sort_i
+                    c.sort_key = c.order[c.sort_i]
+                }
+            }
+        } else {
+            c.order[0] = c.sort_key
+            c.sort_i += 1u64
+            if c.sort_i >= n {
+                c.sorting = false
+                wr_begin_write(mut c)?
+                if wr_yield_check(mut c)? { return true }
+            } else {
+                c.sort_j = c.sort_i
+                c.sort_key = c.order[c.sort_i]
+            }
+        }
+        return wr_yield_check(mut c)?
+    }
+    if c.writing {
+        let v = if c.write_pos < c.current_vals.len() { c.current_vals[c.write_pos].clone() } else { lealone.common.Value.Null }
+        c.cur_out.push(v)
+        c.write_pos += 1u64
+        if c.write_pos >= c.rows.len() {
+            c.results.push(c.cur_out.clone())
+            c.fni += 1u64
+            if c.fni >= c.funcs.len() {
+                c.done = true
+            } else {
+                wr_prepare(mut c)?
+            }
+        }
+        return wr_yield_check(mut c)?
+    }
+    c.done = true
+    false
+}
+
+pub fn WindowResumable.new(
+    rt: lealone.db.RowType,
+    rows: Vec<lealone.db.Row>,
+    items: Vec<SelectItem>,
+    yield_mod: u64,
+    cancel_at: u64,
+) -> WindowResumable fails { lealone.common.DbError } {
+    let funcs: Vec<SelectItem> = Vec.new()
+    for i in 0..items.len() {
+        if items[i] is SelectItem.Window { funcs.push(items[i].clone()) }
+    }
+    let c = WindowResumable {
+        rt: rt.clone(),
+        rows: rows.clone(),
+        funcs: funcs,
+        fni: 0u64,
+        order: Vec.new(),
+        sort_specs: Vec.new(),
+        sorting: false,
+        sort_i: 0u64,
+        sort_j: 0u64,
+        sort_key: 0u64,
+        writing: false,
+        write_pos: 0u64,
+        current_vals: Vec.new(),
+        cur_out: Vec.new(),
+        results: Vec.new(),
+        done: false,
+        steps: 0u64,
+        checks: 0u64,
+        yields: 0u64,
+        yield_mod: yield_mod,
+        cancel_at: cancel_at,
+    }
+    if rows.len() == 0u64 || c.funcs.len() == 0u64 {
+        c.done = true
+        return c
+    }
+    wr_prepare(mut c)?
+    c
+}
+
+pub fn WindowResumable.step(mut c: WindowResumable) -> bool fails { lealone.common.DbError } {
+    if c.done { return true }
+    c.steps += 1u64
+    let budget = 4u64
+    let i = 0u64
+    while i < budget && !c.done {
+        let yielded = wr_work(mut c)?
+        if c.done { return true }
+        if yielded { return false }
+        i += 1u64
+    }
+    c.done
+}
+
+pub fn WindowResumable.is_done(c: WindowResumable) -> bool {
+    c.done
+}
+
+pub fn WindowResumable.values(c: WindowResumable, fi: u64) -> Vec<lealone.common.Value> {
+    if fi < c.results.len() { c.results[fi].clone() } else { Vec.new() }
+}

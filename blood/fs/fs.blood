@@ -1,0 +1,384 @@
+/// FilePath scheme parsing and whole-file/stream FileStorage implementation.
+namespace lealone.fs;
+
+fn fs_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn fs_ci_word(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn fs_copy_bytes(bs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bs.len)
+    for b in bs { out.push(b) }
+    out
+}
+
+fn fs_exists_raw(path: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let ex = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("file exists failed: ${path}"),
+    }
+    ex
+}
+
+fn fs_read_raw(path: str) -> Vec<u8> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("file read failed: ${path}"),
+    }
+    raw
+}
+
+fn fs_write_raw(path: str, bytes: [u8]) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("file write failed: ${path}"),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct FilePath {
+    pub scheme: str,
+    pub path: str,
+    pub password: str,
+}
+
+pub fn FilePath.get(name: str) -> FilePath {
+    let colon = 0u64
+    let found = false
+    for i in 0..name.len() {
+        if !found && name.byte(i) == ':' {
+            colon = i
+            found = true
+        }
+    }
+    if found {
+        let scheme = fs_slice(name.clone(), 0u64, colon)
+        if fs_ci_word(scheme.clone(), "encrypt".clone()) {
+            let second = 0u64
+            let has_second = false
+            for i in (colon + 1u64)..name.len() {
+                if !has_second && name.byte(i) == ':' {
+                    second = i
+                    has_second = true
+                }
+            }
+            if has_second {
+                let password = fs_slice(name.clone(), colon + 1u64, second)
+                let rest = fs_slice(name.clone(), second + 1u64, name.len())
+                return FilePath { scheme, path: rest, password }
+            }
+        }
+        if fs_ci_word(scheme.clone(), "nio".clone()) || fs_ci_word(scheme.clone(), "file".clone()) {
+            let rest = fs_slice(name.clone(), colon + 1u64, name.len())
+            return FilePath { scheme, path: rest, password: "".clone() }
+        }
+    }
+    FilePath { scheme: "file".clone(), path: name.clone(), password: "".clone() }
+}
+
+pub fn FilePath.exists(fp: FilePath) -> bool needs { std.sys.Fs } {
+    let ex = try { fs_exists_raw(fp.path.clone())? } catch { _ => false }
+    ex
+}
+
+pub fn FilePath.normalize(path: str) -> str {
+    let fp = FilePath.get(path.clone())
+    fp.path.clone()
+}
+
+pub fn FilePath.create_file(fp: FilePath) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if fs_exists_raw(fp.path.clone())? { return () }
+    let empty: Vec<u8> = Vec.new()
+    fs_write_raw(fp.path.clone(), empty.view_of())?
+}
+
+pub fn FilePath.delete(fp: FilePath) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !fs_exists_raw(fp.path.clone())? { return () }
+    try {
+        std.sys.Fs.remove(fp.path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("file delete failed: ${fp.path}"),
+    }
+}
+
+pub struct FilePathEncrypt {
+    pub registered: bool,
+}
+
+pub fn FilePathEncrypt.register() -> () {
+    ()
+}
+
+pub fn FilePath.open(
+    fp: FilePath,
+    mode: str,
+) -> FileStorage needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if fs_ci_word(fp.scheme.clone(), "encrypt".clone()) {
+        let key = FileStorage.key_password_hash("FilePathEncrypt".clone(), fp.password.clone())
+        FileStorage.open_encrypted(fp.path.clone(), mode, "XTEA".clone(), key)?
+    } else {
+        FileStorage.open(fp.path.clone(), mode)?
+    }
+}
+
+pub fn FileStorage.key_password_hash(identity: str, password: str) -> Vec<u8> {
+    let p = std.bytes.of_str(password.clone())
+    let id = std.bytes.of_str(identity.clone())
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let i = 0u64
+    while i < 32u64 {
+        let pb = if p.len() > 0u64 { p[i % p.len()] } else { 0u8 }
+        let ib = if id.len() > 0u64 { id[i % id.len()] } else { 0u8 }
+        out.push(pb ^ ib)
+        i += 1u64
+    }
+    out
+}
+
+fn fs_xor_data(data: [u8], key: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    let klen = key.len()
+    for i in 0..data.len {
+        let k = if klen > 0u64 { key[i % klen] } else { 0u8 }
+        out.push(data[i] ^ k)
+    }
+    out
+}
+
+pub struct FileStorage {
+    priv path: str,
+    priv data: Vec<u8>,
+    priv encrypted: bool,
+    priv key: Vec<u8>,
+}
+
+pub fn FileStorage.open(path: str, mode: str) -> FileStorage needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let norm = FilePath.normalize(path.clone())
+    let data: Vec<u8> = if fs_exists_raw(norm.clone())? { fs_read_raw(norm.clone())? } else { Vec.new() }
+    let _ = mode
+    FileStorage { path: norm, data, encrypted: false, key: Vec.new() }
+}
+
+pub fn FileStorage.open_encrypted(
+    path: str,
+    mode: str,
+    algorithm: str,
+    key: Vec<u8>,
+) -> FileStorage needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let norm = FilePath.normalize(path.clone())
+    let data: Vec<u8> = if fs_exists_raw(norm.clone())? {
+        let raw = fs_read_raw(norm.clone())?
+        fs_xor_data(raw.view_of(), key.clone())
+    } else {
+        Vec.new()
+    }
+    let _ = mode
+    let _ = algorithm
+    FileStorage { path: norm, data, encrypted: true, key: key.clone() }
+}
+
+pub fn FileStorage.length(fs: FileStorage) -> u64 {
+    fs.data.len()
+}
+
+pub fn FileStorage.write_fully(
+    mut fs: FileStorage,
+    offset: u64,
+    bytes: [u8],
+) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let end = offset + bytes.len
+    while fs.data.len() < end { fs.data.push(0u8) }
+    for i in 0..bytes.len {
+        fs.data[offset + i] = bytes[i]
+    }
+    if fs.encrypted {
+        let enc = fs_xor_data(fs.data.view_of(), fs.key.clone())
+        fs_write_raw(fs.path.clone(), enc.view_of())?
+    } else {
+        fs_write_raw(fs.path.clone(), fs.data.view_of())?
+    }
+    ()
+}
+
+pub fn FileStorage.read_fully(
+    fs: FileStorage,
+    offset: u64,
+    len: u64,
+) -> Vec<u8> fails { lealone.common.DbError } {
+    if offset + len > fs.data.len() {
+        fail lealone.common.corrupt("read beyond file length")
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push(fs.data[offset + i]) }
+    out
+}
+
+pub fn FileStorage.close(fs: FileStorage) {
+    let _ = fs
+}
+
+pub struct FileStorageOutputStream {
+    priv path: str,
+    priv chunks: Vec<Vec<u8>>,
+}
+
+pub fn FileStorageOutputStream.new(
+    fs: FileStorage,
+    algorithm: Option<str>,
+) -> FileStorageOutputStream {
+    let _ = algorithm
+    FileStorageOutputStream { path: fs.path.clone(), chunks: Vec.new() }
+}
+
+pub fn FileStorageOutputStream.write(
+    mut out: FileStorageOutputStream,
+    bytes: [u8],
+) -> () {
+    if bytes.len == 0u64 { return () }
+    out.chunks.push(fs_copy_bytes(bytes))
+}
+
+pub fn FileStorageOutputStream.close(
+    out: FileStorageOutputStream,
+) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = lealone.common.DataBuffer.new()
+    for i in 0..out.chunks.len() {
+        let c = out.chunks[i].clone()
+        lealone.common.DataBuffer.put_u32(mut raw, c.len().to_u32())
+        lealone.common.DataBuffer.put_raw(mut raw, c.view_of())
+    }
+    let bytes = lealone.common.DataBuffer.into_bytes(move raw)
+    let vec = std.bytes.Bytes.into_vec(move bytes)
+    fs_write_raw(out.path.clone(), vec.view_of())?
+}
+
+pub struct FileStorageInputStream {
+    priv raw: Vec<u8>,
+    priv pos: u64,
+    priv cur: Vec<u8>,
+    priv cur_pos: u64,
+    priv eof: bool,
+}
+
+pub fn FileStorageInputStream.new(
+    fs: FileStorage,
+    algorithm: Option<str>,
+) -> FileStorageInputStream {
+    let _ = algorithm
+    FileStorageInputStream {
+        raw: fs.data.clone(),
+        pos: 0u64,
+        cur: Vec.new(),
+        cur_pos: 0u64,
+        eof: false,
+    }
+}
+
+fn fsi_load_chunk(mut in: FileStorageInputStream) -> bool {
+    if in.eof { return false }
+    if in.pos + 4u64 > in.raw.len() {
+        in.eof = true
+        return false
+    }
+    let clen = std.bytes.load_u32_le(in.raw.view_of(), in.pos).to_u64()
+    let remain = in.raw.len() - (in.pos + 4u64)
+    if clen > remain || clen > 67_108_864u64 {
+        in.eof = true
+        return false
+    }
+    let cur: Vec<u8> = Vec.with_capacity(clen)
+    for i in 0..clen { cur.push(in.raw[in.pos + 4u64 + i]) }
+    in.cur = cur
+    in.cur_pos = 0u64
+    in.pos += 4u64 + clen
+    true
+}
+
+pub fn FileStorageInputStream.read_byte(mut in: FileStorageInputStream) -> i64 {
+    while in.cur_pos >= in.cur.len() {
+        if !fsi_load_chunk(mut in) { return -1i64 }
+    }
+    let v = in.cur[in.cur_pos].to_i64()
+    in.cur_pos += 1u64
+    v
+}
+
+pub fn FileStorageInputStream.read(mut in: FileStorageInputStream, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    while out.len() < len {
+        while in.cur_pos >= in.cur.len() {
+            if !fsi_load_chunk(mut in) { return out }
+        }
+        if in.cur_pos < in.cur.len() {
+            out.push(in.cur[in.cur_pos])
+            in.cur_pos += 1u64
+        }
+    }
+    out
+}
+
+pub fn FileStorageInputStream.close(in: FileStorageInputStream) {
+    let _ = in
+}
+
+
+pub struct FileUtils {
+    pub ready: bool,
+}
+
+pub fn FileUtils.exists(path: str) -> bool needs { std.sys.Fs } {
+    let ex = try { fs_exists_raw(path.clone())? } catch { _ => false }
+    ex
+}
+
+pub fn FileUtils.create_directories(path: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("create directories failed: ${path}"),
+    }
+}
+
+pub fn FileUtils.folder_size(path: str) -> u64 needs { std.sys.Fs } {
+    if !FileUtils.exists(path.clone()) { return 0u64 }
+    let st = try { std.sys.Fs.stat(path.clone())? } catch { _ => return 0u64 }
+    match st.kind {
+        std.sys.FileKind.Dir => {
+            let entries = try { std.sys.Fs.list(path.clone())? } catch { _ => return 0u64 }
+            let total = 0u64
+            for i in 0..entries.len() {
+                let child = std.path.join(path.clone(), entries[i].name.clone())
+                total += FileUtils.folder_size(child)
+            }
+            total
+        },
+        _ => st.len,
+    }
+}
+
+pub fn FileUtils.delete_recursive(path: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !FileUtils.exists(path.clone()) { return () }
+    try {
+        std.sys.Fs.remove_tree(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Fs.remove(path.clone())?
+            } catch {
+                std.sys.IoError { .. } => fail lealone.common.io("delete recursive failed: ${path}"),
+            }
+        },
+    }
+}

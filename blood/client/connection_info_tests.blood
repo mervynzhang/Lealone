@@ -1,0 +1,56 @@
+namespace lealone.client.tests;
+
+priv fn ci_test_url(embedded: bool, mysql_style: bool) -> str {
+    let base = if embedded {
+        "jdbc:lealone:embed:/tmp/lealone-test/testdb"
+    } else {
+        "jdbc:lealone:tcp://localhost:9210/testdb"
+    }
+    let first = if mysql_style { "?" } else { ";" }
+    let rest = if mysql_style { "&" } else { ";" }
+    "${base}${first}NET_FACTORY_NAME=async${rest}user=root${rest}password=${rest}NETWORK_TIMEOUT=2147483647"
+}
+
+test "ConnectionInfoTest embedded persistent remote and server url parsing" {
+    let ci = lealone.client.ConnectionInfo.parse(ci_test_url(true, false))?
+    assert lealone.client.ConnectionInfo.is_embedded(ci.clone())
+    assert lealone.client.ConnectionInfo.is_persistent(ci.clone())
+    assert !lealone.client.ConnectionInfo.is_remote(ci.clone())
+    assert lealone.client.ConnectionInfo.get_database_name(ci.clone()).ends_with("testdb")
+    assert lealone.client.ConnectionInfo.get_servers(ci.clone()) is .None
+
+    let ci2 = lealone.client.ConnectionInfo.parse(ci_test_url(false, false))?
+    assert !lealone.client.ConnectionInfo.is_embedded(ci2.clone())
+    assert !lealone.client.ConnectionInfo.is_persistent(ci2.clone())
+    assert lealone.client.ConnectionInfo.is_remote(ci2.clone())
+    assert lealone.client.ConnectionInfo.get_database_name(ci2.clone()) == "testdb"
+    assert lealone.client.ConnectionInfo.get_servers(ci2.clone()) == Option.Some("localhost:9210".clone())
+    assert ci2.host == "localhost" && ci2.port == 9210u16
+
+    let bad = try { let _ = lealone.client.ConnectionInfo.parse("invalid url".clone())?; false } catch { _ => true }
+    assert bad
+
+    let mysql_url = ci_test_url(false, true)
+    let bad_mysql = try { let _ = lealone.client.ConnectionInfo.parse("${mysql_url};a=b".clone())?; false } catch { _ => true }
+    assert bad_mysql
+
+    let default_url = ci_test_url(false, false)
+    let bad_default = try { let _ = lealone.client.ConnectionInfo.parse("${default_url}&a=b".clone())?; false } catch { _ => true }
+    assert bad_default
+
+    let bad_server = try { let _ = lealone.client.ConnectionInfo.parse_server(ci_test_url(true, false), "mydb".clone())?; false } catch { _ => true }
+    assert bad_server
+
+    let bad_param = try { let _ = lealone.client.ConnectionInfo.parse("${default_url};a=b".clone())?; false } catch { _ => true }
+    assert bad_param
+
+    let props: Vec<(str, str)> = Vec.new()
+    props.push(("IS_SHARED".clone(), "true".clone()))
+    let ok_same = lealone.client.ConnectionInfo.parse_with_props("${default_url};IS_SHARED=true".clone(), props.clone())?
+    assert lealone.client.ConnectionInfo.get_database_name(ok_same) == "testdb"
+    let bad_dup = try {
+        let _ = lealone.client.ConnectionInfo.parse_with_props("${default_url};IS_SHARED=false".clone(), props)?
+        false
+    } catch { _ => true }
+    assert bad_dup
+}

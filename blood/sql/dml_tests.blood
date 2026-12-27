@@ -1,0 +1,103 @@
+namespace lealone.sql.tests;
+
+priv fn dml_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "INSERT SELECT with expressions cast and concat" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("dml1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE src (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO src VALUES (1, 1), (2, 2), (3, 3)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dst (id INT PRIMARY KEY, amount INT, label TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dst (id, amount, label) SELECT id, v * 10, concat('v=', CAST(v AS TEXT)) FROM src WHERE v >= 2 ORDER BY id DESC LIMIT 1")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id, amount, label FROM dst")?
+        assert r.rows.len() == 1u64
+        assert dml_text(r, 0u64, 0u64) == "3"
+        assert dml_text(r, 0u64, 1u64) == "30"
+        assert dml_text(r, 0u64, 2u64) == "v=3"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dst SELECT id + 100, v, 'copy' FROM src WHERE id <= 2 ORDER BY id")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT id, amount, label FROM dst ORDER BY id")?
+        assert r2.rows.len() == 3u64
+        assert dml_text(r2, 0u64, 0u64) == "3"
+        assert dml_text(r2, 1u64, 0u64) == "101"
+        assert dml_text(r2, 2u64, 0u64) == "102"
+        assert dml_text(r2, 2u64, 2u64) == "copy"
+        db.close()
+    }
+}
+
+test "CAST and scalar concat edge cases" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("dml2", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT CAST('42' AS INT), CAST('3.5' AS REAL), CAST(12 AS TEXT), CAST(0 AS BOOL), CAST(NULL AS INT)")?
+        assert dml_text(r, 0u64, 0u64) == "42"
+        assert dml_text(r, 0u64, 1u64) == "3.5"
+        assert dml_text(r, 0u64, 2u64) == "12"
+        assert dml_text(r, 0u64, 3u64) == "false"
+        assert dml_text(r, 0u64, 4u64) == "NULL"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT concat('ab', 'cd'), concat('x', NULL), CAST(2.9 AS INT), CAST('1' AS BOOL), CAST(7 AS REAL)")?
+        assert dml_text(r2, 0u64, 0u64) == "abcd"
+        assert dml_text(r2, 0u64, 1u64) == "x"
+        assert dml_text(r2, 0u64, 2u64) == "3"
+        assert dml_text(r2, 0u64, 3u64) == "true"
+        assert dml_text(r2, 0u64, 4u64) == "7.0"
+        db.close()
+    }
+}
+
+test "UpdateTest Java update expressions primary key and secondary index rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("update_java_test", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS UpdateTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE UpdateTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('01', 'a1', 'b', 51)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('02', 'a1', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('03', 'a1', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('25', 'a2', 'b', 51)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('26', 'a2', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('27', 'a2', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('50', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('51', 'a2', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('52', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('75', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('76', 'a2', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO UpdateTest(pk, f1, f2, f3) VALUES('77', 'a1', 'b', 12)")?
+        let upd = lealone.sql.execute(mut db, mut s, "UPDATE UpdateTest SET f1 = 'a1', f3 = 61+LENGTH(f2) WHERE pk = '01'")?
+        assert upd.changes == 1u64
+        let r = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM UpdateTest WHERE pk = '01'")?
+        assert dml_text(r.clone(), 0u64, 0u64) == "a1"
+        assert dml_text(r.clone(), 0u64, 1u64) == "b"
+        assert dml_text(r, 0u64, 2u64) == "62"
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testUpdatePrimaryKey")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE testUpdatePrimaryKey (pk int PRIMARY KEY, f1 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testUpdatePrimaryKey(pk, f1) VALUES(1, 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testUpdatePrimaryKey(pk, f1) VALUES(2, 20)")?
+        let u1 = lealone.sql.execute(mut db, mut s, "UPDATE testUpdatePrimaryKey SET pk=3 WHERE pk = 1")?
+        assert u1.changes == 1u64
+        let u2 = lealone.sql.execute(mut db, mut s, "UPDATE testUpdatePrimaryKey SET pk=2 WHERE pk = 2")?
+        assert u2.changes == 1u64
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testUpdateIndex")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE testUpdateIndex (pk int PRIMARY KEY, f1 int, f2 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX i_f2 ON testUpdateIndex(f2)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testUpdateIndex(pk, f1, f2) VALUES(1, 10, 100)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO testUpdateIndex(pk, f1, f2) VALUES(2, 20, 200)")?
+        let u3 = lealone.sql.execute(mut db, mut s, "UPDATE testUpdateIndex SET f1=11 WHERE pk = 1")?
+        assert u3.changes == 1u64
+        let u4 = lealone.sql.execute(mut db, mut s, "UPDATE testUpdateIndex SET f2=201 WHERE pk = 2")?
+        assert u4.changes == 1u64
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT f2 FROM testUpdateIndex WHERE pk = 2")?
+        assert dml_text(r2, 0u64, 0u64) == "201"
+        for i in 100..300u64 {
+            let sql = "INSERT INTO testUpdateIndex(pk, f1, f2) VALUES(${i}, 10, 100)"
+            lealone.sql.execute(mut db, mut s, sql)?
+        }
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM testUpdateIndex WHERE pk >= 100")?
+        assert dml_text(cnt, 0u64, 0u64) == "200"
+    }
+}

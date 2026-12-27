@@ -1,0 +1,172 @@
+namespace lealone.sql.tests;
+
+priv fn epr_ids(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    let out = ""
+    for i in 0..r.rows.len() {
+        if i > 0u64 { out = "${out}," }
+        out = "${out}${lealone.common.Value.to_text(r.rows[i].values[0u64].clone())}"
+    }
+    out
+}
+
+priv fn epr_view_def(mut db: lealone.db.Database, mut s: lealone.db.Session, name: str) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, "SELECT view_definition FROM information_schema.views WHERE view_name = '${name}'")?
+    if r.rows.len() == 0u64 { return "".clone() }
+    lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone())
+}
+
+priv fn epr_stored_query(def: str) -> str {
+    let n = def.len()
+    let marker = " AS\n"
+    let m = marker.len()
+    if n >= m {
+        for i in 0..=(n - m) {
+            let same = true
+            for j in 0..m {
+                if def.byte(i + j) != marker.byte(j) { same = false }
+            }
+            if same {
+                let out = std.bytes.Bytes.with_capacity(n - (i + m))
+                for k in (i + m)..n { out.push_byte(def.byte(k)) }
+                return std.bytes.to_str(out.view_of()) ?? ""
+            }
+        }
+    }
+    "".clone()
+}
+
+priv fn epr_constraint_sql(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    name: str,
+) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, "SELECT constraint_name, sql FROM information_schema.constraints WHERE constraint_name = '${name}'")?
+    if r.rows.len() == 0u64 { return "".clone() }
+    lealone.common.Value.to_text(r.rows[0u64].values[1u64].clone())
+}
+
+test "ExpressionParenRoundTripTest views reparse stored parentheses cte group order check constraints" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("expr_paren_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS rt")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS bt")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE rt(id int primary key, name varchar(10), v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO rt VALUES(1, 'a', 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO rt VALUES(2, 'b', 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO rt VALUES(3, 'c', 30)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE bt(rid int primary key, nm varchar(10))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO bt VALUES(1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO bt VALUES(2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO bt VALUES(3, 'c')")?
+
+        let names: Vec<str> = Vec.new()
+        let queries: Vec<str> = Vec.new()
+        let expects: Vec<str> = Vec.new()
+        names.push("scalar_eq".clone()); queries.push("SELECT id FROM rt WHERE id = 1".clone()); expects.push("1".clone())
+        names.push("scalar_and".clone()); queries.push("SELECT id FROM rt WHERE name = 'a' AND id = 1".clone()); expects.push("1".clone())
+        names.push("row_eq".clone()); queries.push("SELECT id FROM rt WHERE (id, name) = (1, 'a')".clone()); expects.push("1".clone())
+        names.push("row_gt".clone()); queries.push("SELECT id FROM rt WHERE (id, v) > (1, 15)".clone()); expects.push("2,3".clone())
+        names.push("row_expr".clone()); queries.push("SELECT id FROM rt WHERE (id, id + 1) = (1, 2)".clone()); expects.push("1".clone())
+        names.push("row_in".clone()); queries.push("SELECT id FROM rt WHERE (id, name) IN ((1, 'a'), (3, 'c'))".clone()); expects.push("1,3".clone())
+        names.push("row_in_nonconst".clone()); queries.push("SELECT id FROM rt WHERE (id, name) IN ((id, 'a'), (2, 'b'))".clone()); expects.push("1,2".clone())
+        names.push("row_subquery".clone()); queries.push("SELECT id FROM rt WHERE id IN (SELECT rid FROM bt WHERE rid > 1)".clone()); expects.push("2,3".clone())
+        names.push("row_eq_subquery".clone()); queries.push("SELECT id FROM rt WHERE (id, name) = (SELECT rid, nm FROM bt WHERE rid = 1)".clone()); expects.push("1".clone())
+        names.push("scalar_eq_subquery".clone()); queries.push("SELECT id FROM rt WHERE id = (SELECT rid FROM bt WHERE rid = 1)".clone()); expects.push("1".clone())
+        names.push("and_row_in".clone()); queries.push("SELECT id FROM rt WHERE id < 3 AND (id, name) IN ((1, 'a'), (3, 'c'))".clone()); expects.push("1".clone())
+        names.push("or_row_in".clone()); queries.push("SELECT id FROM rt WHERE id = 1 OR (id, name) IN ((2, 'b'), (3, 'c'))".clone()); expects.push("1,2,3".clone())
+        names.push("and_or_row_in".clone()); queries.push("SELECT id FROM rt WHERE (id = 1 OR id = 2) AND (id, name) IN ((1, 'a'), (2, 'b'))".clone()); expects.push("1,2".clone())
+        names.push("not_row_eq".clone()); queries.push("SELECT id FROM rt WHERE NOT ((id, name) = (1, 'a'))".clone()); expects.push("2,3".clone())
+        names.push("not_row_in".clone()); queries.push("SELECT id FROM rt WHERE NOT ((id, name) IN ((1, 'a')))".clone()); expects.push("2,3".clone())
+        names.push("not_row_in_and".clone()); queries.push("SELECT id FROM rt WHERE NOT (name LIKE 'a%') AND (id, name) IN ((2, 'b'), (3, 'c'))".clone()); expects.push("2,3".clone())
+        names.push("row_eq_any".clone()); queries.push("SELECT id FROM rt WHERE (id, name) = ANY(((1, 'a'), (3, 'c')))".clone()); expects.push("1,3".clone())
+        names.push("arith_mul".clone()); queries.push("SELECT id FROM rt WHERE (id + 1) * 2 = 4".clone()); expects.push("1".clone())
+        names.push("arith_minus".clone()); queries.push("SELECT id FROM rt WHERE id - (v - 11) = 2".clone()); expects.push("1".clone())
+        names.push("arith_in".clone()); queries.push("SELECT id FROM rt WHERE (id + 1) * 2 IN (4, 6)".clone()); expects.push("1,2".clone())
+        names.push("derived_row_value".clone()); queries.push("SELECT x.id FROM (SELECT id, name FROM rt) x WHERE (x.id, x.name) = (1, 'a')".clone()); expects.push("1".clone())
+
+        for i in 0..names.len() {
+            let name = names[i].clone()
+            let query = queries[i].clone()
+            let expect = expects[i].clone()
+            let vname = "v_${name}"
+            lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS ${vname}")?
+            lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS ${vname}_re")?
+            lealone.sql.execute(mut db, mut s, "CREATE VIEW ${vname} AS ${query}")?
+            assert epr_ids(mut db, mut s, "SELECT id FROM ${vname} ORDER BY id")? == expect
+            let def = epr_view_def(mut db, mut s, vname.clone())?
+            assert def.len() > 0u64 && def.contains(" AS\n")
+            let stored = epr_stored_query(def)
+            assert stored.len() > 0u64
+            assert epr_ids(mut db, mut s, "${stored} ORDER BY 1")? == expect
+            lealone.sql.execute(mut db, mut s, "CREATE VIEW ${vname}_re AS ${stored}")?
+            assert epr_ids(mut db, mut s, "SELECT id FROM ${vname}_re ORDER BY id")? == expect
+            assert epr_ids(mut db, mut s, "WITH c AS (${query}) SELECT id FROM c ORDER BY id")? == expect
+        }
+
+        // combined expression in one view
+        let combined = "SELECT id FROM rt WHERE (id, name) IN ((1, 'a'), (2, 'b'), (3, 'c')) AND (id + 1) * 2 IN (4, 6, 8) AND NOT ((id, v) = (9, 90)) AND id IN (SELECT rid FROM bt WHERE rid >= 1)"
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS v_combined")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v_combined AS ${combined}")?
+        assert epr_ids(mut db, mut s, "SELECT id FROM v_combined ORDER BY id")? == "1,2,3"
+        let cdef = epr_view_def(mut db, mut s, "v_combined".clone())?
+        assert cdef.contains("(id,name) IN") && cdef.contains("(id + 1) * 2") && cdef.contains("(id,v)")
+        let cstored = epr_stored_query(cdef)
+        assert epr_ids(mut db, mut s, "${cstored} ORDER BY 1")? == "1,2,3"
+
+        // GROUP BY / ORDER BY row values
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS v_group_row")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v_group_row AS SELECT id, COUNT(*) AS c FROM rt GROUP BY (id, name) HAVING COUNT(*) >= 1")?
+        assert epr_ids(mut db, mut s, "SELECT id FROM v_group_row ORDER BY id")? == "1,2,3"
+        let gdef = epr_view_def(mut db, mut s, "v_group_row".clone())?
+        let gstored = epr_stored_query(gdef)
+        assert gstored.contains("GROUP BY id,name")
+        assert epr_ids(mut db, mut s, "${gstored} ORDER BY 1")? == "1,2,3"
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS v_order_row")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v_order_row AS SELECT id FROM rt ORDER BY (id, name) DESC")?
+        assert epr_ids(mut db, mut s, "SELECT id FROM v_order_row ORDER BY id")? == "1,2,3"
+        let odef = epr_view_def(mut db, mut s, "v_order_row".clone())?
+        let ostored = epr_stored_query(odef)
+        assert ostored.contains("id DESC,name DESC")
+        assert epr_ids(mut db, mut s, ostored)? == "3,2,1"
+
+        // CHECK constraints stored SQL roundtrip
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ck_paren")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ck_paren(id int, name varchar(10), v int, CONSTRAINT ck_paren_row CHECK((id, name) IN ((1, 'a'), (2, 'b'))), CONSTRAINT ck_paren_arith CHECK(v = (id + 1) * 10))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(1, 'a', 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(2, 'b', 30)")?
+        let bad1 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(3, 'c', 40)")?; false } catch { _ => true }
+        let bad2 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(1, 'a', 21)")?; false } catch { _ => true }
+        assert bad1 && bad2
+        lealone.sql.execute(mut db, mut s, "DELETE FROM ck_paren")?
+        let rowddl = epr_constraint_sql(mut db, mut s, "ck_paren_row".clone())?
+        let arithddl = epr_constraint_sql(mut db, mut s, "ck_paren_arith".clone())?
+        assert rowddl.len() > 0u64 && arithddl.len() > 0u64
+        assert rowddl.contains("(id,name)") && arithddl.contains("(id + 1) * 10")
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE ck_paren DROP CONSTRAINT ck_paren_row")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE ck_paren DROP CONSTRAINT ck_paren_arith")?
+        lealone.sql.execute(mut db, mut s, rowddl)?
+        lealone.sql.execute(mut db, mut s, arithddl)?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(1, 'a', 20)")?
+        let bad3 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(3, 'c', 40)")?; false } catch { _ => true }
+        let bad4 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO ck_paren VALUES(1, 'a', 21)")?; false } catch { _ => true }
+        assert bad3 && bad4
+
+        // no redundant parentheses
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS v_plain")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v_plain AS SELECT (id) FROM rt WHERE (id) = (1) AND (name) = 'a'")?
+        let pdef = epr_view_def(mut db, mut s, "v_plain".clone())?
+        let pstored = epr_stored_query(pdef)
+        assert !pstored.contains("(id)") && !pstored.contains("(id = 1)")
+        assert pstored.contains("id = 1") && pstored.contains("name = 'a'")
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS v_plain_having")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v_plain_having AS SELECT v, COUNT(*) FROM rt GROUP BY v HAVING COUNT(*) > 0")?
+        let hdef = epr_view_def(mut db, mut s, "v_plain_having".clone())?
+        let hstored = epr_stored_query(hdef)
+        assert !hstored.contains("(COUNT(*) > 0)") && hstored.contains("HAVING COUNT(*) > 0")
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

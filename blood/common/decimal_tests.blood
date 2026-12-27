@@ -1,0 +1,83 @@
+namespace lealone.common.tests;
+
+priv fn dtext(s: str) -> lealone.common.Value fails { lealone.common.DbError } {
+    match lealone.common.decimal_from_text(s.clone()) {
+        Option.Some(v) => v,
+        Option.None => fail lealone.common.data_conversion("bad decimal literal"),
+    }
+}
+
+test "Decimal exact arbitrary precision arithmetic rounding and comparison" {
+    let big = dtext("12345678901234567890.12345")?
+    assert lealone.common.decimal_to_text(big.clone()) == "12345678901234567890.12345"
+    assert lealone.common.decimal_precision(big.clone()) == 25i64
+    assert lealone.common.Value.decimal_scale(big.clone()) == 5i64
+
+    let add = lealone.common.decimal_add(dtext("1.00")?, dtext("2.00")?)
+    assert lealone.common.decimal_to_text(add) == "3.00"
+    let sub = lealone.common.decimal_sub(dtext("1.00")?, dtext("2.25")?)
+    assert lealone.common.decimal_to_text(sub) == "-1.25"
+    let mul = lealone.common.decimal_mul(dtext("1.00")?, dtext("1.00")?)
+    assert lealone.common.decimal_to_text(mul) == "1.0000"
+    let bigmul = lealone.common.decimal_mul(dtext("99999999999999999999")?, dtext("2")?)
+    assert lealone.common.decimal_to_text(bigmul) == "199999999999999999998"
+
+    let d1 = lealone.common.decimal_div(dtext("10.0000")?, dtext("4.0000")?, 20i64)
+    assert lealone.common.decimal_to_text(d1) == "2.5"
+    let d2 = lealone.common.decimal_div(dtext("1.0000")?, dtext("2.0000")?, 20i64)
+    assert lealone.common.decimal_to_text(d2) == "0.5"
+    let d3 = lealone.common.decimal_div(dtext("1.0000")?, dtext("3.0000")?, 20i64)
+    assert lealone.common.decimal_to_text(d3) == "0.33333333333333333333"
+    assert lealone.common.Value.decimal_scale(d3) == 20i64
+    let d4 = lealone.common.decimal_div(dtext("12345678901234567890")?, dtext("2")?, 20i64)
+    assert lealone.common.decimal_to_text(d4) == "6172839450617283945"
+
+    let r1 = lealone.common.decimal_round(dtext("1.005")?, 2i64, false)
+    assert lealone.common.decimal_to_text(r1) == "1.01"
+    let r2 = lealone.common.decimal_round(dtext("-2.5")?, 0i64, false)
+    assert lealone.common.decimal_to_text(r2) == "-3"
+    let r3 = lealone.common.decimal_round(dtext("123.456")?, -2i64, false)
+    assert lealone.common.decimal_to_text(r3) == "100"
+    let r4 = lealone.common.decimal_round(dtext("150")?, -2i64, false)
+    assert lealone.common.decimal_to_text(r4) == "200"
+
+    assert lealone.common.decimal_cmp(dtext("1.0")?, dtext("1.00")?) == 0i64
+    assert lealone.common.decimal_cmp(dtext("-1.5")?, dtext("-1.25")?) < 0i64
+    assert lealone.common.decimal_cmp(dtext("0.000")?, dtext("0")?) == 0i64
+    match lealone.common.decimal_from_text("1.5e3") {
+        Option.Some(ev) => assert lealone.common.decimal_to_text(ev) == "1500",
+        Option.None => assert false,
+    }
+}
+
+test "Decimal BigInteger two's-complement bytes roundtrip" {
+    let cases: Vec<(str, str)> = Vec.new()
+    cases.push(("0", "00"))
+    cases.push(("1", "01"))
+    cases.push(("127", "7f"))
+    cases.push(("128", "0080"))
+    cases.push(("255", "00ff"))
+    cases.push(("256", "0100"))
+    cases.push(("-1", "ff"))
+    cases.push(("-128", "80"))
+    cases.push(("-129", "ff7f"))
+    cases.push(("-256", "ff00"))
+    cases.push(("12345678901234567890", "00ab54a98ceb1f0ad2"))
+    cases.push(("-12345678901234567890", "ff54ab567314e0f52e"))
+    for i in 0..cases.len() {
+        let dec = dtext(cases[i].0.clone())?
+        let bytes = lealone.common.decimal_to_bigint_bytes(dec.clone())
+        let hex = ""
+        for j in 0..bytes.len() {
+            let b = bytes[j].to_u64()
+            let digits = "0123456789abcdef"
+            std.text.push_byte(mut hex, digits.byte((b >> 4u64) & 15u64))
+            std.text.push_byte(mut hex, digits.byte(b & 15u64))
+        }
+        assert hex == cases[i].1
+        let back = lealone.common.decimal_from_bigint_bytes(bytes, lealone.common.Value.decimal_scale(dec.clone()))
+        assert lealone.common.decimal_cmp(back, dec) == 0i64
+    }
+    let with_scale = lealone.common.decimal_from_bigint_bytes(lealone.common.decimal_to_bigint_bytes(dtext("1.23")?), 2i64)
+    assert lealone.common.decimal_to_text(with_scale) == "1.23"
+}

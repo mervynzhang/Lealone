@@ -1,0 +1,234 @@
+namespace lealone.aose.tests;
+
+priv fn ndb_t_vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "native AOSE full SQL database directory assembly and readback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood_full_db_work/lealone_data".clone()
+        std.sys.Fs.make_dir_all(base.clone())?
+
+        let lp = lealone.aose.NativeRowLeafPage.new()
+        lp.keys.push(1i64)
+        lp.keys.push(2i64)
+        let r1: Vec<lealone.aose.NativeValue> = Vec.new()
+        r1.push(lealone.aose.NativeValue.Int(1i32))
+        r1.push(lealone.aose.NativeValue.Text("a".clone()))
+        lp.rows.push(r1)
+        let r2: Vec<lealone.aose.NativeValue> = Vec.new()
+        r2.push(lealone.aose.NativeValue.Int(2i32))
+        r2.push(lealone.aose.NativeValue.Text("b".clone()))
+        lp.rows.push(r2)
+
+        lealone.aose.assemble_simple_sql_database(
+            base.clone(), "AOSEINTEROP".clone(), 8u32, "T".clone(), 8u32, 9u32, 10u32, lp,
+        )?
+
+        let db0_raw = std.sys.Fs.read("/tmp/opencode/blood_full_db_work/lealone_data/db_0/t_0_0/c_2_2.db".clone())?
+        let db0_chunk = match lealone.aose.NativeChunkFile.decode(db0_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let db0_pos = db0_chunk.header.root_page_pos.to_u64()
+        let db0_pb = match db0_chunk.clone().page_bytes(db0_pos) { .Some(b) => b, .None => Vec.new() }
+        let db0_leaf = lealone.aose.decode_primary_row_leaf_page(db0_pb, 2u32, 0u32, 2u32)?
+        assert db0_leaf.keys.len() == 8u64
+        match db0_leaf.rows[7][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "CREATE DATABASE IF NOT EXISTS AOSEINTEROP RUN MODE EMBEDDED",
+            _ => assert false,
+        }
+
+        let meta_raw = std.sys.Fs.read("/tmp/opencode/blood_full_db_work/lealone_data/db_8/t_8_0/c_2_2.db".clone())?
+        let meta_chunk = match lealone.aose.NativeChunkFile.decode(meta_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let meta_pos = meta_chunk.header.root_page_pos.to_u64()
+        let meta_pb = match meta_chunk.clone().page_bytes(meta_pos) { .Some(b) => b, .None => Vec.new() }
+        let meta_leaf = lealone.aose.decode_primary_row_leaf_page(meta_pb, 2u32, 0u32, 2u32)?
+        assert meta_leaf.keys.len() == 10u64
+        match meta_leaf.rows[7][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "CREATE CACHED TABLE PUBLIC.T(ID INT NOT NULL, NAME VARCHAR) PARAMETERS(RUN_MODE='EMBEDDED')",
+            _ => assert false,
+        }
+        match meta_leaf.rows[9][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "ALTER TABLE PUBLIC.T ADD CONSTRAINT PUBLIC.CONSTRAINT_10 PRIMARY KEY(ID) INDEX PUBLIC.PRIMARY_KEY_9",
+            _ => assert false,
+        }
+
+        let data_raw = std.sys.Fs.read("/tmp/opencode/blood_full_db_work/lealone_data/db_8/t_8_8/c_2_2.db".clone())?
+        let data_chunk = match lealone.aose.NativeChunkFile.decode(data_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let data_pos = data_chunk.header.root_page_pos.to_u64()
+        let data_pb = match data_chunk.clone().page_bytes(data_pos) { .Some(b) => b, .None => Vec.new() }
+        let data_leaf = lealone.aose.decode_primary_row_leaf_page(data_pb, 2u32, 0u32, 2u32)?
+        assert data_leaf.keys.len() == 2u64
+        match data_leaf.rows[0][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "a",
+            _ => assert false,
+        }
+        match data_leaf.rows[1][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "b",
+            _ => assert false,
+        }
+    }
+}
+
+test "native AOSE rich database assembly multi-table index view sequence user grant" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood_rich_db_work/lealone_data".clone()
+        std.sys.Fs.make_dir_all(base.clone())?
+
+        let t1 = lealone.aose.NativeRowLeafPage.new()
+        t1.keys.push(1i64)
+        t1.keys.push(2i64)
+        let r1: Vec<lealone.aose.NativeValue> = Vec.new()
+        r1.push(lealone.aose.NativeValue.Int(1i32))
+        r1.push(lealone.aose.NativeValue.Text("a".clone()))
+        t1.rows.push(r1)
+        let r2: Vec<lealone.aose.NativeValue> = Vec.new()
+        r2.push(lealone.aose.NativeValue.Int(2i32))
+        r2.push(lealone.aose.NativeValue.Text("b".clone()))
+        t1.rows.push(r2)
+
+        let t2 = lealone.aose.NativeRowLeafPage.new()
+        t2.keys.push(10i64)
+        let r3: Vec<lealone.aose.NativeValue> = Vec.new()
+        r3.push(lealone.aose.NativeValue.Int(10i32))
+        r3.push(lealone.aose.NativeValue.Text("x".clone()))
+        t2.rows.push(r3)
+
+        let idx = lealone.aose.NativeIndexLeafPage.new()
+        let e1 = lealone.aose.NativeIndexEntry.new()
+        e1.columns.push(lealone.aose.NativeValue.Text("a".clone()))
+        e1.row_key = 1i64
+        idx.entries.push(e1)
+        let e2 = lealone.aose.NativeIndexEntry.new()
+        e2.columns.push(lealone.aose.NativeValue.Text("b".clone()))
+        e2.row_key = 2i64
+        idx.entries.push(e2)
+
+        let tables: Vec<lealone.aose.NativeSqlTableSpec> = Vec.new()
+        let ts1 = lealone.aose.NativeSqlTableSpec.new("T".clone(), 8u32, 9u32, 10u32, t1)
+        ts1.index_name = "IDX_T_NAME".clone()
+        ts1.index_id = 14u32
+        ts1.index_leaf = idx
+        tables.push(ts1)
+        let ts2 = lealone.aose.NativeSqlTableSpec.new("T2".clone(), 11u32, 12u32, 13u32, t2)
+        tables.push(ts2)
+
+        let extras: Vec<lealone.aose.NativeSqlExtraRecord> = Vec.new()
+        extras.push(lealone.aose.NativeSqlExtraRecord.new(15i32, 8i32,
+            "CREATE FORCE VIEW PUBLIC.V(ID, NAME) AS SELECT ID, NAME FROM PUBLIC.T WHERE ID > 1".clone()))
+        extras.push(lealone.aose.NativeSqlExtraRecord.new(16i32, 10i32,
+            "CREATE SEQUENCE PUBLIC.SEQ1 START WITH 7 INCREMENT BY 2 NOT_TRANSACTIONAL".clone()))
+        extras.push(lealone.aose.NativeSqlExtraRecord.new(17i32, 1i32,
+            "CREATE USER IF NOT EXISTS U1 SALT '9970d9d80bbe5b3a' HASH 'd2939169174e60a26cec310773cd0a324ff90395a142e69499c89017d555aeb1' SALT_MONGO '185d4b0aa0837a428e861db8ebc0f7561c754c622c198898' HASH_MONGO 'f19be5cdef11b5ce22cf36239cb798513522f49f2fac5e95d6b58e942bce5d22' SALT_MYSQL '' HASH_MYSQL 'b78f576611ec06f96af3ca654c22172a5d746c40' SALT_POSTGRESQL '9970d9d80bbe5b3a' HASH_POSTGRESQL 'd2939169174e60a26cec310773cd0a324ff90395a142e69499c89017d555aeb1'".clone()))
+        extras.push(lealone.aose.NativeSqlExtraRecord.new(18i32, 3i32,
+            "GRANT SELECT ON PUBLIC.T TO U1".clone()))
+        lealone.aose.assemble_sql_database(
+            base.clone(), "AOSEINTEROP".clone(), 8u32, tables, extras,
+        )?
+
+        let meta_raw = std.sys.Fs.read("/tmp/opencode/blood_rich_db_work/lealone_data/db_8/t_8_0/c_2_2.db".clone())?
+        let meta_chunk = match lealone.aose.NativeChunkFile.decode(meta_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let mp = meta_chunk.header.root_page_pos.to_u64()
+        let mpb = match meta_chunk.clone().page_bytes(mp) { .Some(b) => b, .None => Vec.new() }
+        let meta = lealone.aose.decode_primary_row_leaf_page(mpb, 2u32, 0u32, 2u32)?
+        assert meta.keys.len() == 18u64
+        match meta.rows[13][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "CREATE INDEX PUBLIC.IDX_T_NAME ON PUBLIC.T(NAME)",
+            _ => assert false,
+        }
+        match meta.rows[14][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "CREATE FORCE VIEW PUBLIC.V(ID, NAME) AS SELECT ID, NAME FROM PUBLIC.T WHERE ID > 1",
+            _ => assert false,
+        }
+        match meta.rows[15][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "CREATE SEQUENCE PUBLIC.SEQ1 START WITH 7 INCREMENT BY 2 NOT_TRANSACTIONAL",
+            _ => assert false,
+        }
+        match meta.rows[17][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "GRANT SELECT ON PUBLIC.T TO U1",
+            _ => assert false,
+        }
+
+        let t2_raw = std.sys.Fs.read("/tmp/opencode/blood_rich_db_work/lealone_data/db_8/t_8_11/c_2_2.db".clone())?
+        let t2_chunk = match lealone.aose.NativeChunkFile.decode(t2_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let t2p = t2_chunk.header.root_page_pos.to_u64()
+        let t2pb = match t2_chunk.clone().page_bytes(t2p) { .Some(b) => b, .None => Vec.new() }
+        let t2leaf = lealone.aose.decode_primary_row_leaf_page(t2pb, 2u32, 0u32, 2u32)?
+        assert t2leaf.keys.len() == 1u64 && t2leaf.keys[0] == 10i64
+
+        let idx_raw = std.sys.Fs.read("/tmp/opencode/blood_rich_db_work/lealone_data/db_8/i_8_14/c_2_2.db".clone())?
+        let idx_chunk = match lealone.aose.NativeChunkFile.decode(idx_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let ipos = idx_chunk.header.root_page_pos.to_u64()
+        let ipb = match idx_chunk.clone().page_bytes(ipos) { .Some(b) => b, .None => Vec.new() }
+        let ileaf = lealone.aose.decode_index_leaf_page(ipb, 2u32, 0u32, 2u32)?
+        assert ileaf.entries.len() == 2u64 && ileaf.entries[1].row_key == 2i64
+    }
+}

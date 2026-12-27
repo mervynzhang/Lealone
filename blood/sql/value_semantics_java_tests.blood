@@ -1,0 +1,183 @@
+namespace lealone.sql.tests;
+
+priv fn vs_val(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    if r.rows.len() == 0u64 || r.rows[0].values.len() == 0u64 { return lealone.common.Value.Null }
+    r.rows[0].values[0].clone()
+}
+
+priv fn vs_eq(v: lealone.common.Value, expected: f64) -> bool {
+    let got = match v {
+        lealone.common.Value.Int(i) => i.to_f64(),
+        lealone.common.Value.Real(f) => f,
+        lealone.common.Value.Decimal { .. } => lealone.common.decimal_to_f64(v.clone()),
+        _ => return false,
+    }
+    std.f64.abs(got - expected) <= 0.000000001f64
+}
+
+priv fn vs_text(v: lealone.common.Value) -> str {
+    lealone.common.Value.to_text(v)
+}
+
+priv fn vs_code(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> i32 needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let _ = lealone.sql.execute(mut db, mut s, sql.clone())?
+        0i32
+    } catch {
+        err => lealone.common.DbError.error_code(err),
+    }
+}
+
+test "ValueSemanticsTest integer division avg floating point and decimal division" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("vs_java_1", lealone.common.default_config())
+        let s = db.create_session()
+        // integerDivisionTruncates
+        assert vs_text(vs_val(mut db, mut s, "SELECT 5 / 2")?) == "2"
+        assert vs_text(vs_val(mut db, mut s, "SELECT -5 / 2")?) == "-2"
+        assert vs_text(vs_val(mut db, mut s, "SELECT 1 / 3")?) == "0"
+        assert vs_text(vs_val(mut db, mut s, "SELECT 10 / 4")?) == "2"
+        assert vs_text(vs_val(mut db, mut s, "SELECT MOD(1, 3)")?) == "1"
+
+        // avgOfFloatingPointColumnIsFractional
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS vs_num")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE vs_num(id int primary key, i int, d decimal(10,4), r real, db double)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO vs_num VALUES(1, 1, 1.0000, 1.5, 1.5)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO vs_num VALUES(2, 2, 2.0000, 2.5, 2.5)")?
+        assert vs_eq(vs_val(mut db, mut s, "SELECT AVG(CAST(i AS DOUBLE)) FROM vs_num")?, 1.5f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT AVG(d) FROM vs_num")?, 1.5f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT AVG(db) FROM vs_num")?, 2.0f64)
+        assert vs_val(mut db, mut s, "SELECT AVG(d) FROM vs_num WHERE id > 100")?.is_null()
+
+        // decimalDivisionWithoutRemainder (numeric comparison: Blood Real carries the value)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT CAST(10 AS DECIMAL(10,4)) / CAST(4 AS DECIMAL(10,4))")?, 2.5f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT CAST(1 AS DECIMAL(5,2)) / CAST(2 AS DECIMAL(5,2))")?, 0.5f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT CAST(1 AS DECIMAL(5,2)) + CAST(2 AS DECIMAL(5,2))")?, 3.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT CAST(1 AS DECIMAL(5,2)) * CAST(1 AS DECIMAL(5,2))")?, 1.0f64)
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "ValueSemanticsTest trunc round cast double to int and negative scale" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("vs_java_2", lealone.common.default_config())
+        let s = db.create_session()
+
+        // truncWithScale
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(1.234, 2)")?, 1.23f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(1.999, 2)")?, 1.99f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(-1.999, 2)")?, -1.99f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(1.9, 0)")?, 1.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(-1.9, 0)")?, -1.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(123.456, -1)")?, 120.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(1.239, 2)")?, 1.23f64)
+
+        // roundBoundaries
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(1.4)")?, 1.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(1.5)")?, 2.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(1.6)")?, 2.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(2.5)")?, 3.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(1.2345, 3)")?, 1.235f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(1.25, 1)")?, 1.3f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(1.35, 1)")?, 1.4f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(15, -1)")?, 20.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(123.456, -1)")?, 120.0f64)
+
+        // castDoubleToIntRounds
+        assert vs_text(vs_val(mut db, mut s, "SELECT CAST(1.5 AS INT)")?) == "2"
+        assert vs_text(vs_val(mut db, mut s, "SELECT CAST(-1.5 AS INT)")?) == "-2"
+        assert vs_text(vs_val(mut db, mut s, "SELECT CAST(1.4 AS INT)")?) == "1"
+        assert vs_eq(vs_val(mut db, mut s, "SELECT CAST(1.9 AS DOUBLE)")?, 1.9f64)
+
+        // truncWithSingleArgument
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(1.9)")?, 1.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(1)")?, 1.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT TRUNC(CAST(1 AS DECIMAL(10,2)))")?, 1.0f64)
+
+        // roundOnDecimalKeepsDecimalSemantics: exact BigDecimal-style result
+        let rd1 = vs_val(mut db, mut s, "SELECT ROUND(CAST(1.005 AS DECIMAL(10,3)), 2)")?
+        match rd1 {
+            lealone.common.Value.Decimal { digits, scale } => assert digits == "101" && scale == 2i64,
+            _ => assert false,
+        }
+        let rd2 = vs_val(mut db, mut s, "SELECT ROUND(CAST(2.5 AS DECIMAL(10,1)))")?
+        match rd2 {
+            lealone.common.Value.Decimal { digits, scale } => assert digits == "3" && scale == 0i64,
+            _ => assert false,
+        }
+
+        // roundTieRoundsAwayFromZero
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(-2.5)")?, -3.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(-1.5)")?, -2.0f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT ROUND(CAST(-2.5 AS DECIMAL(10,1)))")?, -3.0f64)
+
+        // testRoundNegativeScale: integer results render without scientific notation or fractional suffix
+        let r1 = vs_val(mut db, mut s, "SELECT ROUND(123.456, -1)")?
+        assert r1 is lealone.common.Value.Int(_) && vs_text(r1.clone()) == "120"
+        let r2 = vs_val(mut db, mut s, "SELECT ROUND(CAST(123.456 AS DECIMAL(10,3)), -2)")?
+        assert r2 is lealone.common.Value.Int(_) && vs_text(r2.clone()) == "100"
+        let r3 = vs_val(mut db, mut s, "SELECT ROUND(CAST(150 AS DECIMAL(10,0)), -2)")?
+        assert r3 is lealone.common.Value.Int(_) && vs_text(r3.clone()) == "200"
+        let r4 = vs_val(mut db, mut s, "SELECT ROUND(-123.456, -1)")?
+        assert r4 is lealone.common.Value.Int(_) && vs_text(r4) == "-120"
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "ValueSemanticsTest overflow division by zero avg integer and decimal division scale" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("vs_java_3", lealone.common.default_config())
+        let s = db.create_session()
+
+        // integerOverflowErrorCodes
+        assert vs_code(mut db, mut s, "SELECT CAST(2147483647 AS INT) + 1") == 22003
+        assert vs_code(mut db, mut s, "SELECT 2147483647 * 2") == 22003
+        assert vs_code(mut db, mut s, "SELECT CAST(2147483648 AS INT)") == 22003
+        assert vs_code(mut db, mut s, "SELECT CAST(9223372036854775807 AS BIGINT) + 1") == 22003
+        assert vs_code(mut db, mut s, "SELECT ABS(CAST(-2147483648 AS INT))") == 22003
+        assert vs_code(mut db, mut s, "SELECT CAST(1e40 AS INT)") == 22003
+        assert vs_code(mut db, mut s, "SELECT CAST('99999999999999' AS INT)") == 22018
+        assert vs_code(mut db, mut s, "SELECT CAST('abc' AS INT)") == 22018
+
+        // divisionByZeroErrorCode
+        assert vs_code(mut db, mut s, "SELECT CAST(1 AS INT) / CAST(0 AS INT)") == 22012
+        assert vs_code(mut db, mut s, "SELECT CAST(1 AS INT) % 0") == 22012
+        assert vs_code(mut db, mut s, "SELECT CAST(1 AS DECIMAL(10,2)) / CAST(0 AS DECIMAL(10,2))") == 22012
+
+        // avgOnIntegerColumnIsTruncated / avgOnBigintColumn
+        assert vs_eq(vs_val(mut db, mut s, "SELECT AVG(x) FROM (SELECT 1 x UNION ALL SELECT 2)")?, 1.5f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT AVG(c1) FROM (VALUES(1),(2))")?, 1.5f64)
+        assert vs_eq(vs_val(mut db, mut s, "SELECT AVG(x) FROM (SELECT CAST(1 AS BIGINT) x UNION ALL SELECT CAST(2 AS BIGINT))")?, 1.5f64)
+
+        // decimalDivisionScaleIsTooLarge: decimal division result has at most 20 fractional digits
+        let dv = vs_val(mut db, mut s, "SELECT CAST(1 AS DECIMAL(10,4)) / CAST(3 AS DECIMAL(10,4))")?
+        assert dv is lealone.common.Value.Decimal { .. }
+        assert vs_eq(dv.clone(), 0.3333333333333333f64)
+        assert lealone.common.Value.decimal_scale(dv.clone()) == 20i64
+        let ds = vs_text(dv)
+        let frac_digits = 0u64
+        let dot = 0u64
+        let has_dot = false
+        for i in 0..ds.len() {
+            if ds.byte(i) == '.' { dot = i; has_dot = true }
+            else if has_dot { frac_digits += 1u64 }
+        }
+        assert frac_digits <= 20u64
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

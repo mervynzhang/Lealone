@@ -1,0 +1,987 @@
+/// ZIP backup archives with BACKUP.MANIFEST size/CRC32 entries, incremental diffs,
+/// RESTORE extraction and BackupRestoreCheck helper.
+namespace lealone.sql;
+
+pub struct BackupManifestEntry {
+    pub name: str,
+    pub size: u64,
+    pub crc32: u64,
+    pub chunk_id: i64,
+    pub sequence: i64,
+    pub content_hash: u64,
+}
+
+pub struct BackupManifest {
+    pub type: str,
+    pub base_id: Option<str>,
+    pub id: str,
+    pub created: u64,
+    pub entries: Vec<BackupManifestEntry>,
+    pub deleted: Vec<str>,
+}
+
+pub struct BackupZipEntry {
+    pub name: str,
+    pub size: u64,
+    pub crc32: u64,
+    pub data: Vec<u8>,
+}
+
+fn bp_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn bp_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    bp_slice(s, a, b)
+}
+
+fn bp_push_byte(mut out: str, b: u8) {
+    std.text.push_byte(mut out, b)
+}
+
+fn bp_starts(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn bp_ends(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn bp_ends_public(s: str, suffix: str) -> bool {
+    bp_ends(s, suffix)
+}
+
+fn bp_find(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.Some(from) }
+    if from + needle.len() > s.len() { return Option.None }
+    for i in from..=(s.len() - needle.len()) {
+        let same = true
+        for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) { same = false; break }
+        }
+        if same { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn bp_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '\n' {
+            out.push(bp_slice(s.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn bp_split_tabs(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '\t' {
+            out.push(bp_slice(s.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn bp_parse_i64(s: str) -> Option<i64> {
+    let t = bp_trim(s)
+    if t.len() == 0u64 { return Option.None }
+    try { Option.Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None }
+}
+
+fn bp_parse_u64(s: str) -> u64 {
+    match bp_parse_i64(s) {
+        Option.Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() },
+        Option.None => 0u64,
+    }
+}
+
+fn bp_sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, data)
+    let digest = std.crypto.Sha256.finish(mut h)
+    let hexchars = "0123456789abcdef"
+    let out = ""
+    for i in 0..32u64 {
+        let x = digest[i]
+        bp_push_byte(mut out, hexchars.byte((x >> 4u8).to_u64()))
+        bp_push_byte(mut out, hexchars.byte((x & 15u8).to_u64()))
+    }
+    out
+}
+
+fn bp_crc32(data: [u8]) -> u64 {
+    std.hash.crc32(data).to_u64()
+}
+
+fn bp_parse_chunk_name(name: str) -> (i64, i64) {
+    let pos = 0u64
+    let has = false
+    for i in 0..name.len() {
+        if name.byte(i) == '/' { pos = i + 1u64; has = true }
+    }
+    let base = if has { bp_slice(name.clone(), pos, name.len()) } else { name.clone() }
+    if !bp_starts(base.clone(), "c_") || !bp_ends(base.clone(), ".db") { return (-1i64, -1i64) }
+    let str_part = bp_slice(base.clone(), 2u64, base.len() - 3u64)
+    match bp_find(str_part.clone(), "_".clone(), 0u64) {
+        Option.Some(up) => {
+            if up == 0u64 { return (-1i64, -1i64) }
+            let a = bp_parse_i64(bp_slice(str_part.clone(), 0u64, up))
+            let b = bp_parse_i64(bp_slice(str_part.clone(), up + 1u64, str_part.len()))
+            match (a, b) {
+                (Option.Some(x), Option.Some(y)) => (x, y),
+                _ => (-1i64, -1i64),
+            }
+        },
+        Option.None => (-1i64, -1i64),
+    }
+}
+
+fn bp_push_line(mut out: str, line: str) {
+    std.text.push(mut out, line.clone())
+    bp_push_byte(mut out, '\n')
+}
+
+fn bp_manifest_base_text(m: BackupManifest) -> str {
+    let out = ""
+    bp_push_line(mut out, "VERSION=1".clone())
+    bp_push_line(mut out, "TYPE=${m.type}")
+    match m.base_id.clone() {
+        Option.Some(bid) => bp_push_line(mut out, "BASE_ID=${bid}"),
+        Option.None => {},
+    }
+    bp_push_line(mut out, "CREATED=${m.created}")
+    for i in 0..m.entries.len() {
+        let e = m.entries[i].clone()
+        bp_push_line(mut out, "ENTRY=${e.name}\t${e.size}\t${e.crc32}\t${e.chunk_id}\t${e.sequence}\t${e.content_hash}")
+    }
+    for i in 0..m.deleted.len() {
+        bp_push_line(mut out, "DEL=${m.deleted[i].clone()}")
+    }
+    out
+}
+
+pub fn backup_manifest_id(m: BackupManifest) -> str {
+    let text = bp_manifest_base_text(m)
+    bp_sha256_hex(std.bytes.of_str(text).view_of())
+}
+
+pub fn backup_manifest_bytes(m: BackupManifest) -> Vec<u8> {
+    let text = bp_manifest_base_text(m)
+    let id = bp_sha256_hex(std.bytes.of_str(text.clone()).view_of())
+    let final = "${text}ID=${id}\n"
+    std.bytes.of_str(final)
+}
+
+pub fn backup_manifest_parse(bytes: [u8]) -> BackupManifest fails { lealone.common.DbError } {
+    let text = match (try std.bytes.to_str(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => fail lealone.common.corrupt("backup manifest decode failed"),
+    }
+    let m = BackupManifest {
+        type: "FULL".clone(),
+        base_id: Option.None,
+        id: "".clone(),
+        created: 0u64,
+        entries: Vec.new(),
+        deleted: Vec.new(),
+    }
+    let buff = ""
+    let declared = ""
+    let lines = bp_split_lines(text)
+    for i in 0..lines.len() {
+        let line = bp_trim(lines[i].clone())
+        if line.len() == 0u64 { continue }
+        match bp_find(line.clone(), "=".clone(), 0u64) {
+            Option.Some(pos) => {
+                let key = bp_slice(line.clone(), 0u64, pos)
+                let value = bp_slice(line.clone(), pos + 1u64, line.len())
+                if key == "ID" {
+                    declared = value
+                    continue
+                }
+                bp_push_line(mut buff, line.clone())
+                if key == "TYPE" {
+                    m.type = value
+                } else if key == "BASE_ID" {
+                    m.base_id = Option.Some(value)
+                } else if key == "CREATED" {
+                    m.created = bp_parse_u64(value)
+                } else if key == "ENTRY" {
+                    let parts = bp_split_tabs(value)
+                    if parts.len() >= 5u64 {
+                        let cid = match bp_parse_i64(parts[3u64].clone()) { Option.Some(v) => v, Option.None => -1i64 }
+                        let seq = match bp_parse_i64(parts[4u64].clone()) { Option.Some(v) => v, Option.None => -1i64 }
+                        let ch = if parts.len() >= 6u64 { bp_parse_u64(parts[5u64].clone()) } else { 0u64 }
+                        m.entries.push(BackupManifestEntry {
+                            name: parts[0u64].clone(),
+                            size: bp_parse_u64(parts[1u64].clone()),
+                            crc32: bp_parse_u64(parts[2u64].clone()),
+                            chunk_id: cid,
+                            sequence: seq,
+                            content_hash: ch,
+                        })
+                    } else if parts.len() >= 3u64 {
+                        let cs = bp_parse_chunk_name(parts[0u64].clone())
+                        m.entries.push(BackupManifestEntry {
+                            name: parts[0u64].clone(),
+                            size: bp_parse_u64(parts[1u64].clone()),
+                            crc32: bp_parse_u64(parts[2u64].clone()),
+                            chunk_id: cs.1,
+                            sequence: cs.0,
+                            content_hash: 0u64,
+                        })
+                    }
+                } else if key == "DEL" {
+                    m.deleted.push(value)
+                }
+            },
+            Option.None => {},
+        }
+    }
+    m.id = declared.clone()
+    if declared.len() > 0u64 {
+        let calc = bp_sha256_hex(std.bytes.of_str(buff).view_of())
+        if calc != declared {
+            fail lealone.common.corrupt("backup manifest is corrupted, id mismatch")
+        }
+    }
+    m
+}
+
+pub fn BackupManifest.is_incremental(m: BackupManifest) -> bool {
+    m.type == "INCREMENTAL"
+}
+
+pub fn BackupManifest.entry_count(m: BackupManifest) -> u64 {
+    m.entries.len()
+}
+
+pub fn BackupManifest.contains(m: BackupManifest, name: str) -> bool {
+    backup_manifest_contains(m, name)
+}
+
+pub fn BackupManifest.get_entry(m: BackupManifest, name: str) -> Option<BackupManifestEntry> {
+    backup_manifest_get_entry(m, name)
+}
+
+pub fn backup_manifest_contains(m: BackupManifest, name: str) -> bool {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name == name { return true }
+    }
+    false
+}
+
+pub fn backup_manifest_get_entry(m: BackupManifest, name: str) -> Option<BackupManifestEntry> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].name == name { return Option.Some(m.entries[i].clone()) }
+    }
+    Option.None
+}
+
+fn bp_le_u16(raw: Vec<u8>, pos: u64) -> u16 {
+    if pos + 1u64 >= raw.len() { return 0u16 }
+    raw[pos].to_u16() | (raw[pos + 1u64].to_u16() << 8u16)
+}
+
+fn bp_le_u32(raw: Vec<u8>, pos: u64) -> u32 {
+    if pos + 3u64 >= raw.len() { return 0u32 }
+    raw[pos].to_u32() | (raw[pos + 1u64].to_u32() << 8u32)
+        | (raw[pos + 2u64].to_u32() << 16u32) | (raw[pos + 3u64].to_u32() << 24u32)
+}
+
+fn bp_put_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 255u16).to_u8())
+    out.push_byte(((v >> 8u16) & 255u16).to_u8())
+}
+
+fn bp_put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 255u32).to_u8())
+    out.push_byte(((v >> 8u32) & 255u32).to_u8())
+    out.push_byte(((v >> 16u32) & 255u32).to_u8())
+    out.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+fn bp_bytes_slice(raw: Vec<u8>, a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b - a)
+    for i in a..b { out.push(raw[i]) }
+    out
+}
+
+fn bp_zip_write(path: str, entries: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    let count = 0u16
+    for i in 0..entries.len() {
+        let name = entries[i].0.clone()
+        let data = entries[i].1.clone()
+        let name_bytes = std.bytes.of_str(name.clone())
+        let crc = std.hash.crc32(data.view_of())
+        let size = data.len().to_u32()
+        let local_off = std.bytes.Bytes.len(out.clone()).to_u32()
+        bp_put_u32(mut out, 0x04034b50u32)
+        bp_put_u16(mut out, 20u16)
+        bp_put_u16(mut out, 0u16)
+        bp_put_u16(mut out, 0u16)
+        bp_put_u16(mut out, 0u16)
+        bp_put_u16(mut out, 0x0021u16)
+        bp_put_u32(mut out, crc)
+        bp_put_u32(mut out, size)
+        bp_put_u32(mut out, size)
+        bp_put_u16(mut out, name_bytes.len().to_u16())
+        bp_put_u16(mut out, 0u16)
+        out.push_bytes(name_bytes.view_of())
+        out.push_bytes(data.view_of())
+        // central directory record
+        bp_put_u32(mut central, 0x02014b50u32)
+        bp_put_u16(mut central, 20u16)
+        bp_put_u16(mut central, 20u16)
+        bp_put_u16(mut central, 0u16)
+        bp_put_u16(mut central, 0u16)
+        bp_put_u16(mut central, 0u16)
+        bp_put_u16(mut central, 0x0021u16)
+        bp_put_u32(mut central, crc)
+        bp_put_u32(mut central, size)
+        bp_put_u32(mut central, size)
+        bp_put_u16(mut central, name_bytes.len().to_u16())
+        bp_put_u16(mut central, 0u16)
+        bp_put_u16(mut central, 0u16)
+        bp_put_u16(mut central, 0u16)
+        bp_put_u16(mut central, 0u16)
+        bp_put_u32(mut central, 0u32)
+        bp_put_u32(mut central, local_off)
+        central.push_bytes(name_bytes.view_of())
+        count += 1u16
+    }
+    let cd_offset = std.bytes.Bytes.len(out.clone()).to_u32()
+    let cd_size = std.bytes.Bytes.len(central.clone()).to_u32()
+    out.push_bytes(central.view_of())
+    bp_put_u32(mut out, 0x06054b50u32)
+    bp_put_u16(mut out, 0u16)
+    bp_put_u16(mut out, 0u16)
+    bp_put_u16(mut out, count)
+    bp_put_u16(mut out, count)
+    bp_put_u32(mut out, cd_size)
+    bp_put_u32(mut out, cd_offset)
+    bp_put_u16(mut out, 0u16)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    try {
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("backup write failed"),
+    }
+    ()
+}
+
+pub fn backup_zip_read(path: str) -> Vec<BackupZipEntry> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("backup read failed: ${path}"),
+    }
+    let out: Vec<BackupZipEntry> = Vec.new()
+    let pos = 0u64
+    let running = true
+    while running && pos + 30u64 <= raw.len() {
+        if bp_le_u32(raw.clone(), pos) != 0x04034b50u32 { running = false } else {
+            let method = bp_le_u16(raw.clone(), pos + 8u64)
+            let crc = bp_le_u32(raw.clone(), pos + 14u64).to_u64()
+            let csize = bp_le_u32(raw.clone(), pos + 18u64).to_u64()
+            let usize = bp_le_u32(raw.clone(), pos + 22u64).to_u64()
+            let nlen = bp_le_u16(raw.clone(), pos + 26u64).to_u64()
+            let elen = bp_le_u16(raw.clone(), pos + 28u64).to_u64()
+            let name_start = pos + 30u64
+            let data_start = name_start + nlen + elen
+            if data_start + csize > raw.len() { fail lealone.common.corrupt("truncated backup zip entry") }
+            if method != 0u16 { fail lealone.common.unsupported("compressed backup zip entries not supported") }
+            let name = match (try std.bytes.to_str(bp_bytes_slice(raw.clone(), name_start, name_start + nlen).view_of())) {
+                .Ok(v) => v,
+                .Err(_) => fail lealone.common.corrupt("bad zip entry name"),
+            }
+            let data = bp_bytes_slice(raw.clone(), data_start, data_start + csize)
+            let actual = bp_crc32(data.view_of())
+            if actual != crc { fail lealone.common.corrupt("backup zip entry crc mismatch: ${name}") }
+            out.push(BackupZipEntry { name, size: usize, crc32: crc, data })
+            pos = data_start + csize
+        }
+    }
+    out
+}
+
+pub fn backup_zip_read_entry(path: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let entries = backup_zip_read(path)?
+    for i in 0..entries.len() {
+        if entries[i].name == name { return Option.Some(entries[i].data.clone()) }
+    }
+    Option.None
+}
+
+pub fn backup_manifest_read(path: str) -> BackupManifest needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match backup_zip_read_entry(path.clone(), "BACKUP.MANIFEST".clone())? {
+        Option.Some(bytes) => backup_manifest_parse(bytes.view_of())?,
+        Option.None => fail lealone.common.corrupt("backup manifest not found: ${path}"),
+    }
+}
+
+pub fn backup_manifest_read_base(path: str) -> Option<BackupManifest> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match backup_zip_read_entry(path, "BASE.MANIFEST".clone())? {
+        Option.Some(bytes) => Option.Some(backup_manifest_parse(bytes.view_of())?),
+        Option.None => Option.None,
+    }
+}
+
+fn bp_entry_index_in(entries: Vec<BackupManifestEntry>, name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].name == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn bp_export_entries(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let script = export_script(db, s)?
+    let lines = bp_split_lines(script)
+    let metadata = ""
+    let table_names: Vec<str> = Vec.new()
+    let table_rows: Vec<Vec<str>> = Vec.new()
+    for i in 0..lines.len() {
+        let t = bp_trim(lines[i].clone())
+        if t.len() == 0u64 { continue }
+        if bp_starts(t.clone(), "CREATE TABLE ".clone()) {
+            bp_push_line(mut metadata, t)
+        } else if bp_starts(t.clone(), "INSERT INTO ".clone()) {
+            match bp_find(t.clone(), " VALUES ".clone(), 12u64) {
+                Option.Some(vpos) => {
+                    let tname = bp_trim(bp_slice(t.clone(), 12u64, vpos))
+                    let found = false
+                    for ti in 0..table_names.len() {
+                        if table_names[ti] == tname { found = true; table_rows[ti].push(t.clone()) }
+                    }
+                    if !found {
+                        let rows: Vec<str> = Vec.new()
+                        rows.push(t)
+                        table_names.push(tname)
+                        table_rows.push(rows)
+                    }
+                },
+                Option.None => bp_push_line(mut metadata, t),
+            }
+        } else {
+            bp_push_line(mut metadata, t)
+        }
+    }
+    let out: Vec<(str, Vec<u8>)> = Vec.new()
+    if metadata.len() > 0u64 {
+        out.push(("meta/c_0_0.db".clone(), std.bytes.of_str(metadata)))
+    }
+    for ti in 0..table_names.len() {
+        let tname = table_names[ti].clone()
+        let tid = match lealone.db.Database.find_table(db, tname) { Option.Some(v) => v, Option.None => ti + 1u64 }
+        let rows = table_rows[ti].clone()
+        if rows.len() == 0u64 { continue }
+        let start = 0u64
+        let seq = 0u64
+        while start < rows.len() {
+            let end = if start + 1000u64 < rows.len() { start + 1000u64 } else { rows.len() }
+            let content = ""
+            for ri in start..end { bp_push_line(mut content, rows[ri].clone()) }
+            let name = "t_${tid}/c_${tid}_${seq}.db"
+            out.push((name, std.bytes.of_str(content)))
+            start = end
+            seq += 1u64
+        }
+    }
+    out
+}
+
+fn bp_map_path_of_chunk(name: str) -> str {
+    let last = u64.MAX
+    for i in 0..name.len() {
+        if name.byte(i) == '/' { last = i }
+    }
+    if last == u64.MAX { name.clone() } else { bp_slice(name.clone(), 0u64, last) }
+}
+
+fn bp_find_entry_for_map(entries: Vec<BackupManifestEntry>, map_path: str) -> Option<BackupManifestEntry> {
+    for i in 0..entries.len() {
+        if bp_map_path_of_chunk(entries[i].name.clone()) == map_path {
+            return Option.Some(entries[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn bp_name_in_vec(v: Vec<str>, name: str) -> bool {
+    for i in 0..v.len() { if v[i] == name { return true } }
+    false
+}
+
+fn bp_push_deleted_once(mut v: Vec<str>, name: str) -> () {
+    if !bp_name_in_vec(v.clone(), name.clone()) { v.push(name.clone()) }
+}
+
+fn bp_next_chunk_id_after_name(name: str, cur: u64) -> u64 {
+    let cs = bp_parse_chunk_name(name)
+    let id = if cs.1 < 0i64 { 0u64 } else { cs.1.to_u64() }
+    if id >= cur { id + 1u64 } else { cur }
+}
+
+pub fn backup_create(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    path: str,
+    incremental_from: Option<str>,
+) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let plan = lealone.db.Database.export_native_backup_plan(db, s)?
+    match incremental_from {
+        Option.Some(base_path) => {
+            let exists = try { std.sys.Fs.exists(base_path.clone())? } catch { std.sys.IoError { .. } => false }
+            if !exists { fail lealone.common.not_found("base backup not found: ${base_path}") }
+            let base_manifest_bytes = try {
+                match backup_zip_read_entry(base_path.clone(), "BACKUP.MANIFEST".clone())? {
+                    Option.Some(b) => b,
+                    Option.None => fail lealone.common.corrupt("base backup manifest missing"),
+                }
+            } catch {
+                err => fail err,
+            }
+            let base_m = backup_manifest_parse(base_manifest_bytes.view_of())?
+            // Sequential chunk-id allocator watermark from base manifest active + deleted ids.
+            let mut_next_id = 3u64
+            for i in 0..base_m.entries.len() {
+                mut_next_id = bp_next_chunk_id_after_name(base_m.entries[i].name.clone(), mut_next_id)
+            }
+            for i in 0..base_m.deleted.len() {
+                mut_next_id = bp_next_chunk_id_after_name(base_m.deleted[i].clone(), mut_next_id)
+            }
+            let entries: Vec<BackupManifestEntry> = Vec.new()
+            let changed_zip: Vec<(str, Vec<u8>)> = Vec.new()
+            let current_map_paths: Vec<str> = Vec.new()
+            // Fixed metadata/root entries keep their fixed chunk file names.
+            for i in 0..plan.fixed_entries.len() {
+                let name = plan.fixed_entries[i].0.clone()
+                let data = plan.fixed_entries[i].1.clone()
+                let map_path = bp_map_path_of_chunk(name.clone())
+                current_map_paths.push(map_path.clone())
+                let ch = bp_crc32(data.view_of())
+                let changed = match bp_find_entry_for_map(base_m.entries.clone(), map_path.clone()) {
+                    Option.Some(be) => be.content_hash != ch,
+                    Option.None => true,
+                }
+                if changed {
+                    let cs = bp_parse_chunk_name(name.clone())
+                    entries.push(BackupManifestEntry {
+                        name: name.clone(), size: data.len(), crc32: ch,
+                        chunk_id: cs.1, sequence: cs.0, content_hash: ch,
+                    })
+                    changed_zip.push((name, data))
+                }
+            }
+            // Data map chunks rotate to newly allocated sequential chunk ids when content changes.
+            for i in 0..plan.data_chunks.len() {
+                let c = plan.data_chunks[i].clone()
+                current_map_paths.push(c.map_path.clone())
+                let base_opt = bp_find_entry_for_map(base_m.entries.clone(), c.map_path.clone())
+                let unchanged = match base_opt.clone() {
+                    Option.Some(be) => be.content_hash == c.content_hash && be.content_hash != 0u64,
+                    Option.None => false,
+                }
+                if unchanged { continue }
+                let cid = mut_next_id
+                mut_next_id += 1u64
+                let data = lealone.aose.encode_backup_data_chunk(c.clone(), cid.to_u32())
+                let name = "${c.map_path}/c_2_${cid}.db"
+                let crc = bp_crc32(data.view_of())
+                entries.push(BackupManifestEntry {
+                    name: name.clone(), size: data.len(), crc32: crc,
+                    chunk_id: cid.to_i64(), sequence: 2i64, content_hash: c.content_hash,
+                })
+                changed_zip.push((name.clone(), data))
+            }
+            let deleted: Vec<str> = Vec.new()
+            // Empty previous placeholder block is replaced below.
+            let _ = deleted
+            let deleted2: Vec<str> = Vec.new()
+            // Rotated old chunks for changed maps that existed in base.
+            for i in 0..plan.data_chunks.len() {
+                let mp = plan.data_chunks[i].map_path.clone()
+                match bp_find_entry_for_map(base_m.entries.clone(), mp.clone()) {
+                    Option.Some(be) => {
+                        let new_name = {
+                            let found = ""
+                            for ei in 0..entries.len() {
+                                if bp_map_path_of_chunk(entries[ei].name.clone()) == mp {
+                                    found = entries[ei].name.clone()
+                                }
+                            }
+                            found
+                        }
+                        if new_name.len() > 0u64 && new_name != be.name {
+                            bp_push_deleted_once(mut deleted2, be.name.clone())
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            // Base entries whose logical map no longer exists in current state.
+            for i in 0..base_m.entries.len() {
+                let bname = base_m.entries[i].name.clone()
+                let mp = bp_map_path_of_chunk(bname.clone())
+                if !bp_name_in_vec(current_map_paths.clone(), mp) {
+                    bp_push_deleted_once(mut deleted2, bname)
+                }
+            }
+            let base_id = if base_m.id.len() > 0u64 { base_m.id.clone() } else { backup_manifest_id(base_m.clone()) }
+            let inc_m = BackupManifest {
+                type: "INCREMENTAL".clone(),
+                base_id: Option.Some(base_id),
+                id: "".clone(),
+                created: 0u64,
+                entries,
+                deleted: deleted2,
+            }
+            let zip_entries: Vec<(str, Vec<u8>)> = Vec.new()
+            for i in 0..changed_zip.len() { zip_entries.push(changed_zip[i].clone()) }
+            zip_entries.push(("BASE.MANIFEST".clone(), base_manifest_bytes.clone()))
+            zip_entries.push(("BACKUP.MANIFEST".clone(), backup_manifest_bytes(inc_m.clone())))
+            bp_zip_write(path, zip_entries)?
+        },
+        Option.None => {
+            let mentries: Vec<BackupManifestEntry> = Vec.new()
+            let zip_entries: Vec<(str, Vec<u8>)> = Vec.new()
+            let mut_next_id = 3u64
+            for i in 0..plan.fixed_entries.len() {
+                let name = plan.fixed_entries[i].0.clone()
+                let data = plan.fixed_entries[i].1.clone()
+                let crc = bp_crc32(data.view_of())
+                let cs = bp_parse_chunk_name(name.clone())
+                mentries.push(BackupManifestEntry {
+                    name: name.clone(), size: data.len(), crc32: crc,
+                    chunk_id: cs.1, sequence: cs.0, content_hash: crc,
+                })
+                zip_entries.push((name, data))
+            }
+            for i in 0..plan.data_chunks.len() {
+                let c = plan.data_chunks[i].clone()
+                let cid = mut_next_id
+                mut_next_id += 1u64
+                let data = lealone.aose.encode_backup_data_chunk(c.clone(), cid.to_u32())
+                let name = "${c.map_path}/c_2_${cid}.db"
+                let crc = bp_crc32(data.view_of())
+                mentries.push(BackupManifestEntry {
+                    name: name.clone(), size: data.len(), crc32: crc,
+                    chunk_id: cid.to_i64(), sequence: 2i64, content_hash: c.content_hash,
+                })
+                zip_entries.push((name, data))
+            }
+            let full_m = BackupManifest {
+                type: "FULL".clone(), base_id: Option.None, id: "".clone(), created: 0u64,
+                entries: mentries.clone(), deleted: Vec.new(),
+            }
+            zip_entries.push(("BACKUP.MANIFEST".clone(), backup_manifest_bytes(full_m)))
+            bp_zip_write(path, zip_entries)?
+        },
+    }
+}
+
+fn bp_make_parent(path: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let slash = 0u64
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = i; found = true }
+    }
+    if found && slash > 0u64 {
+        let dir = bp_slice(path.clone(), 0u64, slash)
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail lealone.common.io("mkdir failed") }
+    }
+    ()
+}
+
+fn bp_collect_files(
+    root: str,
+    rel: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let dir = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let exists = try { std.sys.Fs.exists(dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return () }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => return () }
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        let child = if rel.len() == 0u64 { nm.clone() } else { "${rel}/${nm}" }
+        match entries[i].kind {
+            std.sys.FileKind.Dir => bp_collect_files(root, child, mut out)?,
+            std.sys.FileKind.File => out.push(child),
+            _ => {},
+        }
+    }
+}
+
+fn bp_sort_strings(mut v: Vec<str>) {
+    let n = v.len()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        let lim = n - i
+        while j + 1u64 < lim {
+            if v[j] > v[j + 1u64] {
+                let tmp = v[j].clone()
+                v[j] = v[j + 1u64].clone()
+                v[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn bp_native_i64(v: lealone.aose.NativeValue) -> i64 {
+    match v {
+        lealone.aose.NativeValue.Int(x) => x.to_i64(),
+        lealone.aose.NativeValue.Long(x) => x,
+        _ => 0i64,
+    }
+}
+
+fn bp_native_text(v: lealone.aose.NativeValue) -> str {
+    match v {
+        lealone.aose.NativeValue.Text(s) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn bp_native_literal(v: lealone.aose.NativeValue) -> str {
+    match v {
+        lealone.aose.NativeValue.Null => "NULL".clone(),
+        lealone.aose.NativeValue.Bool(b) => if b { "TRUE".clone() } else { "FALSE".clone() },
+        lealone.aose.NativeValue.Int(x) => "${x}".clone(),
+        lealone.aose.NativeValue.Long(x) => "${x}".clone(),
+        lealone.aose.NativeValue.Float(x) => "${x}".clone(),
+        lealone.aose.NativeValue.Double(x) => "${x}".clone(),
+        lealone.aose.NativeValue.Decimal { digits, scale } => lealone.common.decimal_to_text(lealone.common.Value.Decimal { digits: digits.clone(), scale }),
+        lealone.aose.NativeValue.Enum(x) => "${x}".clone(),
+        lealone.aose.NativeValue.Text(t) => {
+            let out = "'"
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                bp_push_byte(mut out, b)
+                if b == '\'' { bp_push_byte(mut out, '\'') }
+            }
+            bp_push_byte(mut out, '\'')
+            out
+        },
+        lealone.aose.NativeValue.Bytes(b) => {
+            let hex = "0123456789abcdef"
+            let out = "X'"
+            for i in 0..b.len() {
+                let x = b[i]
+                bp_push_byte(mut out, hex.byte((x >> 4u8).to_u64()))
+                bp_push_byte(mut out, hex.byte((x & 15u8).to_u64()))
+            }
+            bp_push_byte(mut out, '\'')
+            out
+        },
+        lealone.aose.NativeValue.Array(items) => {
+            let out = "("
+            for i in 0..items.len() {
+                if i > 0u64 { bp_push_byte(mut out, ',') }
+                std.text.push(mut out, bp_native_literal(items[i].clone()))
+            }
+            bp_push_byte(mut out, ')')
+            out
+        },
+    }
+}
+
+fn bp_path_part(path: str, want: u64) -> str {
+    let idx = 0u64
+    let start = 0u64
+    for i in 0..=path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if idx == want { return bp_slice(path.clone(), start, i) }
+            idx += 1u64
+            start = i + 1u64
+        }
+    }
+    "".clone()
+}
+
+fn bp_last_underscore_part(s: str) -> str {
+    let pos = 0u64
+    let has = false
+    for i in 0..s.len() {
+        if s.byte(i) == '_' { pos = i + 1u64; has = true }
+    }
+    if has { bp_slice(s.clone(), pos, s.len()) } else { s.clone() }
+}
+
+fn bp_strip_public(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    let target = "PUBLIC."
+    while i < s.len() {
+        if i + target.len() <= s.len() && bp_slice(s.clone(), i, i + target.len()) == target {
+            i += target.len()
+        } else {
+            bp_push_byte(mut out, s.byte(i))
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn bp_find_char_depth(s: str, ch: u8, from: u64) -> u64 {
+    let depth = 1i64
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1i64 }
+        else if b == ')' {
+            depth -= 1i64
+            if depth == 0i64 { return i }
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+fn bp_parse_create_table(create_sql: str, mut tables: Vec<(u64, str, str)>) {
+    let p0 = match bp_find(create_sql.clone(), "(".clone(), 0u64) { Option.Some(v) => v, Option.None => return () }
+    let close = bp_find_char_depth(create_sql.clone(), ')', p0 + 1u64)
+    let cols = bp_slice(create_sql.clone(), p0 + 1u64, close)
+    let name_start = match bp_find(create_sql.clone(), "PUBLIC.".clone(), 0u64) {
+        Option.Some(v) => v + 7u64,
+        Option.None => 0u64,
+    }
+    let name = bp_trim(bp_slice(create_sql.clone(), name_start, p0))
+    tables.push((0u64, name, cols))
+}
+
+fn bp_bind_create_table_id(mut tables: Vec<(u64, str, str)>, id: u64, sql: str) -> () {
+    let tmp: Vec<(u64, str, str)> = Vec.new()
+    bp_parse_create_table(sql, mut tmp)
+    if tmp.len() == 0u64 { return () }
+    tables.push((id, tmp[0u64].1.clone(), tmp[0u64].2.clone()))
+}
+
+fn bp_rebuild_from_native(target: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    // Restored directories keep the Java-native db_0/db_N chunk layout; drop any
+    // stale portable/catalog artifacts so Database.open_persistent loads the native chunks.
+    let p_sql = "${target}/lealone-portable.sql"
+    let has_sql = try { std.sys.Fs.exists(p_sql.clone())? } catch { std.sys.IoError { .. } => false }
+    if has_sql { let _ = try { std.sys.Fs.remove(p_sql)?; true } catch { _ => false } }
+    let old_catalog = "${target}/db-catalog.dat"
+    let has = try { std.sys.Fs.exists(old_catalog.clone())? } catch { std.sys.IoError { .. } => false }
+    if has { let _ = try { std.sys.Fs.remove(old_catalog)?; true } catch { _ => false } }
+    let old_bin = "${target}/lealone-portable.bin"
+    let hasb = try { std.sys.Fs.exists(old_bin.clone())? } catch { std.sys.IoError { .. } => false }
+    if hasb { let _ = try { std.sys.Fs.remove(old_bin)?; true } catch { _ => false } }
+    ()
+}
+
+fn bp_rebuild_portable(target: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let root_path = "${target}/db_0/t_0_0/c_2_2.db"
+    let root_exists = try { std.sys.Fs.exists(root_path)? } catch { std.sys.IoError { .. } => false }
+    if root_exists {
+        bp_rebuild_from_native(target.clone())?
+        return ()
+    }
+    let files: Vec<str> = Vec.new()
+    bp_collect_files(target.clone(), "".clone(), mut files)?
+    bp_sort_strings(mut files)
+    let sql = ""
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        // metadata first, then table chunks; ignore other restored artifacts
+        let keep = (bp_starts(rel.clone(), "meta/".clone()) || bp_starts(rel.clone(), "t_".clone())) && bp_ends(rel.clone(), ".db".clone())
+        if !keep { continue }
+        let raw = try { std.sys.Fs.read("${target}/${rel}")? } catch { std.sys.IoError { .. } => fail lealone.common.io("read chunk failed") }
+        let text = match (try std.bytes.to_str(raw.view_of())) {
+            .Ok(v) => v,
+            .Err(_) => fail lealone.common.corrupt("bad backup chunk text"),
+        }
+        std.text.push(mut sql, text)
+        bp_push_byte(mut sql, '\n')
+    }
+    let p = "${target}/lealone-portable.sql"
+    try { std.sys.Fs.write_atomic(p, std.bytes.of_str(sql).view_of())? } catch { std.sys.IoError { .. } => fail lealone.common.io("write portable sql failed") }
+    let old_catalog = "${target}/db-catalog.dat"
+    let has = try { std.sys.Fs.exists(old_catalog.clone())? } catch { std.sys.IoError { .. } => false }
+    if has { let _ = try { std.sys.Fs.remove(old_catalog)?; true } catch { _ => false } }
+    let old_bin = "${target}/lealone-portable.bin"
+    let hasb = try { std.sys.Fs.exists(old_bin.clone())? } catch { std.sys.IoError { .. } => false }
+    if hasb { let _ = try { std.sys.Fs.remove(old_bin)?; true } catch { _ => false } }
+    ()
+}
+
+pub fn backup_restore(path: str, to: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let entries = backup_zip_read(path.clone())?
+    let manifest_bytes = match backup_zip_read_entry(path.clone(), "BACKUP.MANIFEST".clone())? {
+        Option.Some(b) => b,
+        Option.None => fail lealone.common.corrupt("backup manifest not found: ${path}"),
+    }
+    let m = backup_manifest_parse(manifest_bytes.view_of())?
+    try { std.sys.Fs.make_dir_all(to.clone())? } catch { std.sys.IoError { .. } => fail lealone.common.io("restore mkdir failed") }
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if e.name == "BACKUP.MANIFEST" || e.name == "BASE.MANIFEST" { continue }
+        match backup_manifest_get_entry(m.clone(), e.name.clone()) {
+            Option.Some(me) => {
+                if me.crc32 != e.crc32 || me.size != e.size {
+                    fail lealone.common.corrupt("backup entry does not match manifest: ${e.name}")
+                }
+            },
+            Option.None => {},
+        }
+        let dest = "${to}/${e.name}"
+        bp_make_parent(dest.clone())?
+        try { std.sys.Fs.write_atomic(dest, e.data.view_of())? } catch { std.sys.IoError { .. } => fail lealone.common.io("restore write failed") }
+    }
+    for i in 0..m.deleted.len() {
+        let dest = "${to}/${m.deleted[i].clone()}"
+        let has = try { std.sys.Fs.exists(dest.clone())? } catch { std.sys.IoError { .. } => false }
+        if has { let _ = try { std.sys.Fs.remove(dest)?; true } catch { _ => false } }
+    }
+    bp_rebuild_portable(to.clone())?
+    ()
+}
+
+pub fn BackupRestoreCheck.run(base_dir: str, db_name: str, sql: str) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base_dir)
+    let db = lealone.db.Database.open_persistent(db_name, cfg)?
+    let s = db.create_session()
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    let buff = ""
+    for i in 0..r.rows.len() {
+        for j in 0..r.rows[i].values.len() {
+            if j > 0u64 { std.text.push(mut buff, ",") }
+            std.text.push(mut buff, lealone.common.Value.to_text(r.rows[i].values[j].clone()))
+        }
+        std.text.push(mut buff, ";")
+    }
+    db.close_session(mut s)
+    db.close()
+    "RESULT=${buff}"
+}

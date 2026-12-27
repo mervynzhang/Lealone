@@ -1,0 +1,368 @@
+namespace lealone.demo.tests;
+
+test "SourceCompiler compile class and instance parses fields and methods" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let name = "com.lealone.test.misc.SourceCompilerTest"
+        let src = "public class Test { ${name} f; public void m() { ${name}.test(); }}"
+        let clz = lealone.test.misc.SourceCompiler.compile_as_class("Test".clone(), src.clone())?
+        assert clz.simple_name == "Test" && clz.source_name == "Test"
+        assert clz.fields.len() == 1u64
+        assert clz.fields[0].0 == "com.lealone.test.misc.SourceCompilerTest" && clz.fields[0].1 == "f"
+        assert lealone.test.misc.CompiledClass.has_field(clz.clone(), "f".clone())
+        assert clz.methods.len() == 1u64 && clz.methods[0] == "m"
+        assert lealone.test.misc.CompiledClass.has_bytecode(clz.clone())
+        assert lealone.test.misc.CompiledClass.invoke(clz.clone(), "m".clone())
+        assert !lealone.test.misc.CompiledClass.invoke(clz.clone(), "missing".clone())
+
+        let obj = lealone.test.misc.SourceCompiler.compile_as_instance("Test".clone(), src.clone())?
+        assert obj.simple_name == "Test"
+        assert lealone.test.misc.CompiledClass.has_bytecode(obj.clone())
+        assert lealone.test.misc.CompiledClass.invoke(obj.clone(), "m".clone())
+        assert lealone.test.misc.SourceCompiler.test() == "test"
+
+        // invalid source is rejected by javac
+        let failed = try {
+            let _ = lealone.test.misc.SourceCompiler.compile_as_class("Bad".clone(), "public class Bad {".clone())?
+            false
+        } catch {
+            _ => true,
+        }
+        assert failed
+        let missing = try {
+            let _ = lealone.test.misc.SourceCompiler.compile_as_class("Bad2".clone(), "public interface X {}".clone())?
+            false
+        } catch {
+            _ => true,
+        }
+        assert missing
+    }
+}
+
+test "SourceCompilerTest invokes compiled JVM bytecode with static local loop and print calls" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let name = "com.lealone.test.misc.SourceCompilerTest"
+        let src = "public class Test { ${name} f; public void m() { ${name}.test(); } }"
+        let clz = lealone.test.misc.SourceCompiler.compile_as_class("Test".clone(), src.clone())?
+        assert lealone.test.misc.CompiledClass.has_bytecode(clz.clone())
+        assert lealone.test.misc.CompiledClass.invoke_method(clz.clone(), "m".clone()) == Option.Some("test\n")
+        assert lealone.test.misc.CompiledClass.invoke_method(clz.clone(), "missing".clone()) == Option.None
+        let obj = lealone.test.misc.SourceCompiler.compile_as_instance("Test".clone(), src.clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(obj, "m".clone()) == Option.Some("test\n")
+
+        let src2 = "public class Test2 { public void m() { ${name}.test(); helper(); com.lealone.test.misc.SourceCompiler.test(); System.out.println(\"ok\"); System.out.println(6 * 7); } public void helper() {} }"
+        let c2 = lealone.test.misc.SourceCompiler.compile_as_class("Test2".clone(), src2.clone())?
+        assert c2.methods.len() == 2u64 && c2.methods[0] == "m" && c2.methods[1] == "helper"
+        assert c2.method_bodies.len() == 2u64
+        assert lealone.test.misc.CompiledClass.has_bytecode(c2.clone())
+        assert lealone.test.misc.CompiledClass.invoke_method(c2.clone(), "m".clone()) == Option.Some("test\nok\n42\n")
+        assert lealone.test.misc.CompiledClass.invoke_method(c2, "helper".clone()) == Option.Some("")
+
+        // arbitrary Java bytecode: loop/arithmetic compile and execute natively in JVM
+        let src4 = "public class Test4 { public void m() { int s = 0; for (int i = 1; i <= 4; i++) s += i; System.out.println(s); } }"
+        let c4 = lealone.test.misc.SourceCompiler.compile_as_class("Test4".clone(), src4.clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(c4, "m".clone()) == Option.Some("10\n")
+
+        // unresolved method call is rejected at compile time
+        let src3 = "public class Test3 { public void m() { missingCall(); } }"
+        let bad = try {
+            let _ = lealone.test.misc.SourceCompiler.compile_as_class("Test3".clone(), src3.clone())?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad
+    }
+}
+
+test "SourceCompiler classDir urls Jar classpath source map and getMethod APIs" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let dir = "/tmp/opencode/blood-sc-api-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let classes = std.path.join(dir.clone(), "classes".clone())
+        let c1 = lealone.test.misc.SourceCompiler.new()
+        assert lealone.test.misc.SourceCompiler.get_class_dir(c1.clone()) == ""
+        assert lealone.test.misc.SourceCompiler.get_urls(c1.clone()).len() == 0u64
+        assert lealone.test.misc.SourceCompiler.source_count(c1.clone()) == 0u64
+        lealone.test.misc.SourceCompiler.set_class_dir(mut c1, classes.clone())
+        assert lealone.test.misc.SourceCompiler.get_class_dir(c1.clone()) == classes
+
+        let dep_src = "public class Dep { public static int value() { return 7; } }"
+        lealone.test.misc.SourceCompiler.set_source(mut c1, "Dep".clone(), dep_src.clone())
+        assert lealone.test.misc.SourceCompiler.source_count(c1.clone()) == 1u64
+        assert lealone.test.misc.SourceCompiler.get_source(c1.clone(), "Dep".clone()) == Option.Some(dep_src.clone())
+        let dep = lealone.test.misc.SourceCompiler.compile(c1.clone(), "Dep".clone())?
+        assert dep.simple_name == "Dep" && dep.class_dir == classes
+        assert lealone.test.misc.CompiledClass.has_bytecode(dep.clone())
+        assert lealone.test.misc.SourceCompiler.get_method(c1.clone(), "Dep".clone()) == Option.Some("value".clone())
+        assert std.sys.Fs.exists(std.path.join(classes.clone(), "Dep.class".clone()))?
+
+        // replace source updates the source map in place and recompiles into classDir
+        lealone.test.misc.SourceCompiler.set_source(mut c1, "Dep".clone(),
+            "public class Dep { public static int value() { return 8; } }".clone())
+        assert lealone.test.misc.SourceCompiler.source_count(c1.clone()) == 1u64
+        let _ = lealone.test.misc.SourceCompiler.compile(c1.clone(), "Dep".clone())?
+
+        // package class compiles to classDir/pkg/Helper.class
+        lealone.test.misc.SourceCompiler.set_source(mut c1, "pkg.Helper".clone(),
+            "package pkg; public class Helper { public static String msg() { return \"hi\"; } }".clone())
+        let helper = lealone.test.misc.SourceCompiler.compile(c1.clone(), "pkg.Helper".clone())?
+        assert helper.simple_name == "Helper"
+        assert lealone.test.misc.CompiledClass.has_bytecode(helper.clone())
+        assert std.sys.Fs.exists(std.path.join(classes.clone(), "pkg/Helper.class".clone()))?
+
+        // build a compressed jar from classDir and index it through setUrls (Zip central directory)
+        let jar = std.path.join(dir.clone(), "dep.jar".clone())
+        let jarcmd = std.sys.command("jar".clone())
+        std.sys.arg(mut jarcmd, "cf".clone())
+        std.sys.arg(mut jarcmd, jar.clone())
+        std.sys.arg(mut jarcmd, "-C".clone())
+        std.sys.arg(mut jarcmd, classes.clone())
+        std.sys.arg(mut jarcmd, "Dep.class".clone())
+        std.sys.arg(mut jarcmd, "-C".clone())
+        std.sys.arg(mut jarcmd, classes.clone())
+        std.sys.arg(mut jarcmd, "pkg".clone())
+        let _jout = std.sys.Process.run(jarcmd)?
+        assert std.sys.Fs.exists(jar.clone())?
+
+        let c2 = lealone.test.misc.SourceCompiler.new()
+        let jar_urls: Vec<lealone.test.misc.SourceUrl> = Vec.new()
+        let jar_url = lealone.test.misc.SourceUrl.from_path(jar.clone())?
+        assert jar_url.protocol == "file" && jar_url.path == jar && jar_url.file == jar && jar_url.port == -1i64
+        jar_urls.push(jar_url)
+        lealone.test.misc.SourceCompiler.set_urls(mut c2, jar_urls)
+        assert lealone.test.misc.SourceCompiler.get_url_objects(c2.clone()).len() == 1u64
+        assert lealone.test.misc.SourceCompiler.get_url_objects(c2.clone())[0u64].path == jar
+        let jnames = lealone.test.misc.SourceCompiler.indexed_class_names(c2.clone())
+        let has_dep = false
+        let has_pkg = false
+        for i in 0..jnames.len() {
+            if jnames[i] == "Dep" { has_dep = true }
+            if jnames[i] == "pkg.Helper" { has_pkg = true }
+        }
+        assert has_dep && has_pkg
+        assert lealone.test.misc.SourceCompiler.class_url_of(c2.clone(), "pkg.Helper".clone()) == Option.Some(jar.clone())
+        assert lealone.test.misc.SourceCompiler.get_class(c2.clone(), "Dep".clone()) is .Some(_)
+        lealone.test.misc.SourceCompiler.set_source(mut c2, "UseJar".clone(),
+            "public class UseJar { public void m() { System.out.println(Dep.value()); System.out.println(pkg.Helper.msg()); } }".clone())
+        let uj = lealone.test.misc.SourceCompiler.compile(c2.clone(), "UseJar".clone())?
+        assert lealone.test.misc.CompiledClass.has_bytecode(uj.clone())
+        assert lealone.test.misc.CompiledClass.invoke_method(uj, "m".clone()) == Option.Some("8\nhi\n")
+
+        // directory URL indexing (also accepts file:// URL form and normalizes it)
+        let c3 = lealone.test.misc.SourceCompiler.new()
+        let dir_urls: Vec<lealone.test.misc.SourceUrl> = Vec.new()
+        let dir_url = lealone.test.misc.SourceUrl.parse("file://${classes}".clone())?
+        assert dir_url.protocol == "file" && dir_url.path == classes && dir_url.file == classes
+        assert dir_url.host == "" && dir_url.query == "" && dir_url.reference == "" && dir_url.port == -1i64
+        assert dir_url.external_form == "file:${classes}"
+        let bad_url = try {
+            let _ = lealone.test.misc.SourceUrl.parse("not-a-url".clone())?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad_url
+        dir_urls.push(dir_url)
+        lealone.test.misc.SourceCompiler.set_urls(mut c3, dir_urls)
+        assert lealone.test.misc.SourceCompiler.get_urls(c3.clone())[0u64] == classes
+        let dnames = lealone.test.misc.SourceCompiler.indexed_class_names(c3.clone())
+        let dir_dep = false
+        let dir_pkg = false
+        for i in 0..dnames.len() {
+            if dnames[i] == "Dep" { dir_dep = true }
+            if dnames[i] == "pkg.Helper" { dir_pkg = true }
+        }
+        assert dir_dep && dir_pkg
+        lealone.test.misc.SourceCompiler.set_source(mut c3, "UseDir".clone(),
+            "public class UseDir { public void m() { System.out.println(pkg.Helper.msg()); } }".clone())
+        let ud = lealone.test.misc.SourceCompiler.compile(c3.clone(), "UseDir".clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(ud, "m".clone()) == Option.Some("hi\n")
+
+        // getMethod returns only public static methods
+        lealone.test.misc.SourceCompiler.set_source(mut c3, "InstanceOnly".clone(),
+            "public class InstanceOnly { public void run() {} }".clone())
+        let _ = lealone.test.misc.SourceCompiler.compile(c3.clone(), "InstanceOnly".clone())?
+        assert lealone.test.misc.SourceCompiler.get_method(c3.clone(), "InstanceOnly".clone()) == Option.None
+        assert lealone.test.misc.SourceCompiler.get_class(c3.clone(), "NoSuchClass".clone()) == Option.None
+    }
+}
+
+test "SourceCompiler in-process JVM recompiles shadowed class and recovers after compile error" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let src1 = "public class Reload { public void m() { System.out.println(\"v1\"); } }"
+        let src2 = "public class Reload { public void m() { System.out.println(\"v2\"); } }"
+        let a = lealone.test.misc.SourceCompiler.compile_as_class("Reload".clone(), src1.clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(a, "m".clone()) == Option.Some("v1\n".clone())
+        let b = lealone.test.misc.SourceCompiler.compile_as_class("Reload".clone(), src2.clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(b, "m".clone()) == Option.Some("v2\n".clone())
+
+        let dir = "/tmp/opencode/blood-sc-reload-${std.sys.Clock.now()}"
+        let c = lealone.test.misc.SourceCompiler.new()
+        lealone.test.misc.SourceCompiler.set_class_dir(mut c, dir.clone())
+        let dsrc1 = "public class DirReload { public void m() { System.out.println(\"v1\"); } }"
+        let dsrc2 = "public class DirReload { public void m() { System.out.println(\"v2\"); } }"
+        lealone.test.misc.SourceCompiler.set_source(mut c, "DirReload".clone(), dsrc1.clone())
+        let d1 = lealone.test.misc.SourceCompiler.compile(c.clone(), "DirReload".clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(d1, "m".clone()) == Option.Some("v1\n".clone())
+        lealone.test.misc.SourceCompiler.set_source(mut c, "DirReload".clone(), dsrc2.clone())
+        let d2 = lealone.test.misc.SourceCompiler.compile(c.clone(), "DirReload".clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(d2, "m".clone()) == Option.Some("v2\n".clone())
+
+        let bad = try {
+            let _ = lealone.test.misc.SourceCompiler.compile_as_class(
+                "BadAfter".clone(),
+                "public class BadAfter { public void m() { missingCall(); } }".clone(),
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad
+        let good = lealone.test.misc.SourceCompiler.compile_as_class(
+            "AfterBad".clone(),
+            "public class AfterBad { public void m() { System.out.println(\"ok\"); } }".clone(),
+        )?
+        assert lealone.test.misc.CompiledClass.invoke_method(good, "m".clone()) == Option.Some("ok\n".clone())
+    }
+}
+
+test "SourceCompiler JVM library auto-discovery configuration and failure recovery" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        // Auto-discovery finds a libjvm through configured env/PATH/standard JDK dirs
+        // without any hardcoded JDK version path.
+        assert lealone.test.misc.SourceCompiler.clear_jvm_library()
+        match lealone.test.misc.SourceCompiler.jvm_library_path() {
+            Option.Some(p) => {
+                assert p.len() > 0u64
+                assert std.sys.Fs.exists(p.clone())?
+            },
+            Option.None => assert false,
+        }
+        // An invalid configured override fails cleanly, exposes the error, and does
+        // not leave JVM state corrupted.
+        assert lealone.test.misc.SourceCompiler.set_jvm_library("/nonexistent/libjvm-for-blood-test.so".clone())
+        match lealone.test.misc.SourceCompiler.jvm_library_path() {
+            Option.None => {},
+            Option.Some(_) => assert false,
+        }
+        assert lealone.test.misc.SourceCompiler.jvm_last_error().len() > 0u64
+        let bad_config = try {
+            let _ = lealone.test.misc.SourceCompiler.compile_as_class(
+                "ConfiguredBad".clone(),
+                "public class ConfiguredBad { public void m() {} }".clone(),
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad_config
+        // Clearing the override restores auto-discovery and compilation/execution.
+        assert lealone.test.misc.SourceCompiler.clear_jvm_library()
+        assert lealone.test.misc.SourceCompiler.jvm_last_error().len() == 0u64
+        match lealone.test.misc.SourceCompiler.jvm_library_path() {
+            Option.Some(p) => assert p.len() > 0u64,
+            Option.None => assert false,
+        }
+        let recovered = lealone.test.misc.SourceCompiler.compile_as_class(
+            "ConfiguredRecovered".clone(),
+            "public class ConfiguredRecovered { public void m() { System.out.println(\"recovered\"); } }".clone(),
+        )?
+        assert lealone.test.misc.CompiledClass.invoke_method(recovered, "m".clone()) == Option.Some("recovered\n".clone())
+
+        // A discovered valid libjvm path can be configured explicitly and still works.
+        match lealone.test.misc.SourceCompiler.jvm_library_path() {
+            Option.Some(p) => {
+                assert lealone.test.misc.SourceCompiler.set_jvm_library(p.clone())
+                match lealone.test.misc.SourceCompiler.jvm_library_path() {
+                    Option.Some(q) => assert q == p,
+                    Option.None => assert false,
+                }
+                let explicit = lealone.test.misc.SourceCompiler.compile_as_class(
+                    "ConfiguredExplicit".clone(),
+                    "public class ConfiguredExplicit { public void m() { System.out.println(\"explicit\"); } }".clone(),
+                )?
+                assert lealone.test.misc.CompiledClass.invoke_method(explicit, "m".clone()) == Option.Some("explicit\n".clone())
+                assert lealone.test.misc.SourceCompiler.clear_jvm_library()
+            },
+            Option.None => assert false,
+        }
+        // Failed Java compilation still recovers after the config-recovery path too.
+        let compile_bad = try {
+            let _ = lealone.test.misc.SourceCompiler.compile_as_class(
+                "AfterConfigBad".clone(),
+                "public class AfterConfigBad { public void m() { noSuchMethod(); } }".clone(),
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert compile_bad
+        let after = lealone.test.misc.SourceCompiler.compile_as_class(
+            "AfterConfigGood".clone(),
+            "public class AfterConfigGood { public void m() { System.out.println(\"ok\"); } }".clone(),
+        )?
+        assert lealone.test.misc.CompiledClass.invoke_method(after, "m".clone()) == Option.Some("ok\n".clone())
+    }
+}
+
+test "SourceCompiler in-memory JavaFileManager resolves source map dependencies without .java files" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let dir = "/tmp/opencode/blood-sc-mem-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let classes = std.path.join(dir.clone(), "classes".clone())
+        let c = lealone.test.misc.SourceCompiler.new()
+        lealone.test.misc.SourceCompiler.set_class_dir(mut c, classes.clone())
+        // Source-map dependency (same package) is resolved on demand by the
+        // custom JavaFileManager rather than prewriting source files.
+        lealone.test.misc.SourceCompiler.set_source(mut c, "mempkg.MemDep".clone(),
+            "package mempkg; public class MemDep { public static int value() { return 21; } }".clone())
+        lealone.test.misc.SourceCompiler.set_source(mut c, "mempkg.MemMain".clone(),
+            "package mempkg; public class MemMain { public static int answer() { return MemDep.value() * 2; } }".clone())
+        let main = lealone.test.misc.SourceCompiler.compile(c.clone(), "mempkg.MemMain".clone())?
+        assert main.simple_name == "MemMain" && main.class_dir == classes
+        assert lealone.test.misc.CompiledClass.has_bytecode(main.clone())
+        assert std.sys.Fs.exists(std.path.join(classes.clone(), "mempkg/MemMain.class".clone()))?
+        assert std.sys.Fs.exists(std.path.join(classes.clone(), "mempkg/MemDep.class".clone()))?
+        // Compilation ran through the in-memory JavaFileManager: no .java files
+        // (including stub helper sources) are materialized in classDir.
+        assert !std.sys.Fs.exists(std.path.join(classes.clone(), "mempkg/MemMain.java".clone()))?
+        assert !std.sys.Fs.exists(std.path.join(classes.clone(), "mempkg/MemDep.java".clone()))?
+        assert !std.sys.Fs.exists(std.path.join(classes.clone(), "com/lealone/test/misc/SourceCompilerTest.java".clone()))?
+        assert !std.sys.Fs.exists(std.path.join(classes.clone(), "com/lealone/test/misc/SourceCompiler.java".clone()))?
+        assert lealone.test.misc.SourceCompiler.get_method(c.clone(), "mempkg.MemMain".clone()) == Option.Some("answer".clone())
+        let inv = lealone.test.misc.SourceCompiler.compile(c.clone(), "mempkg.MemMain".clone())?
+        assert lealone.test.misc.CompiledClass.invoke_method(inv, "answer".clone()) == Option.Some("42".clone())
+    }
+}
+
+test "SourceCompiler public invocation skips accessibility override and private override failures are reported" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let c = lealone.test.misc.SourceCompiler.compile_as_class("AccessProbe",
+            "public class AccessProbe { private void secret() { System.out.println(\"secret\"); } public void open() { System.out.println(\"open\"); } }".clone())?
+        // Public method invokes without setAccessible (no swallowed JDK native-frame exception).
+        assert lealone.test.misc.CompiledClass.invoke_method(c.clone(), "open".clone()) == Option.Some("open\n".clone())
+        // Non-public accessibility override failure is reported as a failed invocation
+        // rather than silently ignored.
+        assert lealone.test.misc.CompiledClass.invoke_method(c, "secret".clone()) is Option.None
+    }
+}
+
+test "SourceUrl retains live JVM java.net.URL through process-cached shared handle" {
+    provide { lealone.test.misc.ScJvm, std.sys.Host } {
+        let u = lealone.test.misc.SourceUrl.parse("file:///tmp/opencode/live-url-check.jar".clone())?
+        assert u.jvm_ref != 0i64
+        // Getters can be called on the retained live Java URL object, not only cached fields.
+        assert lealone.test.misc.SourceUrl.live_external_form(u.clone()) == Option.Some(u.external_form.clone())
+        // Structural copies share a process-cached slot safely; no manual retain/release needed.
+        let copy = u.clone()
+        assert copy.jvm_ref == u.jvm_ref
+        assert lealone.test.misc.SourceUrl.live_external_form(copy) == Option.Some(u.external_form.clone())
+        let dup = lealone.test.misc.SourceUrl.parse("file:///tmp/opencode/live-url-check.jar".clone())?
+        assert dup.jvm_ref == u.jvm_ref
+        let u2 = lealone.test.misc.SourceUrl.from_path("/tmp/opencode/live-url-check2.jar".clone())?
+        assert u2.jvm_ref != 0i64
+        assert lealone.test.misc.SourceUrl.live_external_form(u2.clone()) == Option.Some(u2.external_form.clone())
+        let u2copy = u2.clone()
+        assert lealone.test.misc.SourceUrl.live_external_form(u2copy) == Option.Some(u2.external_form.clone())
+    }
+}

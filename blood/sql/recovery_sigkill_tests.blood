@@ -1,0 +1,213 @@
+namespace lealone.sql.tests;
+
+priv fn rsk_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn rsk_spawn_kill(root: str, tag: str, bin: str, dbname: str, scenario: str, sync_type: str, kill_delay_ms: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError } {
+    let attempt = 0u64
+    while attempt < 3u64 {
+        let base = std.path.join(root.clone(), "${tag}_${attempt}".clone())
+        std.sys.Fs.make_dir_all(base.clone())?
+        let marker = std.path.join(base.clone(), "ready.marker".clone())
+        let cmd = std.sys.command(bin.clone())
+        std.sys.arg(mut cmd, base.clone())
+        std.sys.arg(mut cmd, dbname.clone())
+        std.sys.arg(mut cmd, scenario.clone())
+        std.sys.arg(mut cmd, sync_type.clone())
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let pid = child.pid().to_u64()
+        let ready = false
+        let tries = 0u64
+        // Allow up to 30s for child startup; child failures are retried in a fresh dir.
+        while tries < 600u64 && !ready {
+            let exists = try {
+                std.sys.Fs.exists(marker.clone())?
+            } catch {
+                _ => false,
+            }
+            if exists {
+                ready = true
+            } else {
+                std.time.sleep(std.time.nanos(50_000_000u64));
+                tries += 1u64
+            }
+        }
+        if ready {
+            if kill_delay_ms > 0u64 {
+                std.time.sleep(std.time.nanos(kill_delay_ms * 1_000_000u64))
+            }
+            let killed = try {
+                std.sys.Process.kill(pid, 9i32)?
+                true
+            } catch {
+                _ => false,
+            }
+            if killed {
+                let exit = std.sys.IoChild.close_exit(move child)?
+                match exit {
+                    .Signal { number } => if number == 9u8 { return base.clone() },
+                    _ => {},
+                }
+            } else {
+                std.sys.IoChild.abort(move child)
+            }
+        } else {
+            let killed = try {
+                std.sys.Process.kill(pid, 9i32)?
+                true
+            } catch {
+                _ => false,
+            }
+            if killed {
+                let _ = std.sys.IoChild.close_exit(move child)?
+            } else {
+                std.sys.IoChild.abort(move child)
+            }
+        }
+        attempt += 1u64
+    }
+    assert false
+    "".clone()
+}
+
+@timeout(secs: 180)
+test "real child SIGKILL crash recovery" {
+    provide { std.sys.Host } {
+        let root = "/tmp/opencode/blood-sigkill-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        let child_bin = std.path.join(root.clone(), "crash_child".clone())
+        // Build the writer as a real native entry, then spawn it directly so SIGKILL
+        // hits the writer process itself rather than a `blood run` wrapper.
+        let build = std.sys.command("blood".clone())
+        std.sys.arg(mut build, "build".clone())
+        std.sys.arg(mut build, "lealone.demo.child.main".clone())
+        std.sys.arg(mut build, "-o".clone())
+        std.sys.arg(mut build, child_bin.clone())
+        std.sys.in_dir(mut build, "/home/mzhang/code/Lealone/blood".clone())
+        let _build_out = std.sys.Process.run(build)?
+
+        // Scenario 1: committed rows survive SIGKILL, uncommitted update is rolled back.
+        let base1 = rsk_spawn_kill(root.clone(), "txn".clone(), child_bin.clone(), "crash_kill_db".clone(), "txn-atomicity".clone(), "instant".clone(), 0u64)?
+        let cfg1 = lealone.common.default_config().with_persistence(true).with_base_dir(base1.clone()).with_redo_log_dir("redo_log".clone())
+        let db1 = lealone.db.Database.open_persistent("crash_kill_db", cfg1)?
+        let s1 = db1.create_session()
+        let r1 = lealone.sql.execute(mut db1, mut s1, "SELECT id, v FROM t ORDER BY id")?
+        assert r1.rows.len() == 2u64
+        assert rsk_text(r1.clone(), 0u64, 1u64) == "committed1"
+        assert rsk_text(r1, 1u64, 1u64) == "committed2"
+        db1.close_session(mut s1)
+        db1.close()
+        let lay1 = lealone.db.inspect_recovery_layout(cfg1.clone())?
+        assert lay1.db_catalog && lay1.aose_catalog && lay1.wal_present && lay1.wal_bytes > 0u64
+        assert lay1.wal_records > 0u64 && lay1.chunks_loadable
+
+        // Scenario 2: autocommit bulk rows plus secondary index survive SIGKILL.
+        let base2 = rsk_spawn_kill(root.clone(), "bulk".clone(), child_bin.clone(), "crash_bulk_db".clone(), "commit-durability".clone(), "instant".clone(), 0u64)?
+        let cfg2 = lealone.common.default_config().with_persistence(true).with_base_dir(base2.clone()).with_redo_log_dir("redo_log".clone())
+        let db2 = lealone.db.Database.open_persistent("crash_bulk_db", cfg2)?
+        let s2 = db2.create_session()
+        let cnt = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM t")?
+        assert rsk_text(cnt, 0u64, 0u64) == "100"
+        let hit = lealone.sql.execute(mut db2, mut s2, "SELECT id FROM t WHERE v = 'v99'")?
+        assert hit.rows.len() == 1u64
+        assert rsk_text(hit, 0u64, 0u64) == "99"
+        db2.close_session(mut s2)
+        db2.close()
+        let lay2 = lealone.db.inspect_recovery_layout(cfg2.clone())?
+        assert lay2.db_catalog && lay2.aose_catalog && lay2.wal_present && lay2.wal_bytes > 0u64
+        assert lay2.wal_records >= 100u64 && lay2.chunks_loadable
+
+        // Scenario 3: rows survive CHECKPOINT SYNC followed by SIGKILL.
+        let base3 = rsk_spawn_kill(root.clone(), "ckpt".clone(), child_bin.clone(), "crash_ckpt_db".clone(), "checkpoint".clone(), "instant".clone(), 0u64)?
+        let cfg3 = lealone.common.default_config().with_persistence(true).with_base_dir(base3.clone()).with_redo_log_dir("redo_log".clone())
+        let db3 = lealone.db.Database.open_persistent("crash_ckpt_db", cfg3)?
+        let s3 = db3.create_session()
+        let cnt3 = lealone.sql.execute(mut db3, mut s3, "SELECT COUNT(*) FROM t")?
+        assert rsk_text(cnt3, 0u64, 0u64) == "100"
+        db3.close_session(mut s3)
+        db3.close()
+        let lay3 = lealone.db.inspect_recovery_layout(cfg3.clone())?
+        assert lay3.db_catalog && lay3.aose_catalog && lay3.aose_maps && lay3.chunks_meta
+        assert lay3.chunk_count == lay3.chunk_files && lay3.chunks_loadable
+        assert lay3.chunk_files >= 3u64
+        assert std.sys.Fs.exists(std.path.join(base3.clone(), "aose/db_0/t_0_0/c_2_2.db".clone()))?
+        assert std.sys.Fs.exists(std.path.join(base3.clone(), "aose/db_1/t_1_0/c_2_2.db".clone()))?
+        assert lay3.wal_present && lay3.wal_bytes == 0u64 && lay3.wal_records == 0u64
+
+        // Scenario 4: log-sync instant durability (acknowledged rows + secondary index).
+        let base4 = rsk_spawn_kill(root.clone(), "logsync".clone(), child_bin.clone(), "crash_logsync_db".clone(), "log-sync".clone(), "instant".clone(), 0u64)?
+        let cfg4 = lealone.common.default_config().with_persistence(true).with_base_dir(base4.clone()).with_redo_log_dir("redo_log".clone())
+        let db4 = lealone.db.Database.open_persistent("crash_logsync_db", cfg4)?
+        let s4 = db4.create_session()
+        let cnt4 = lealone.sql.execute(mut db4, mut s4, "SELECT COUNT(*) FROM t")?
+        assert rsk_text(cnt4, 0u64, 0u64) == "100"
+        let idx4 = lealone.sql.execute(mut db4, mut s4, "SELECT COUNT(*) FROM t WHERE v >= ''")?
+        assert rsk_text(idx4, 0u64, 0u64) == "100"
+        let distinct4 = lealone.sql.execute(mut db4, mut s4, "SELECT COUNT(DISTINCT id) FROM t")?
+        assert rsk_text(distinct4, 0u64, 0u64) == "100"
+        db4.close_session(mut s4)
+        db4.close()
+        let lay4 = lealone.db.inspect_recovery_layout(cfg4.clone())?
+        assert lay4.db_catalog && lay4.aose_catalog && lay4.wal_present && lay4.wal_bytes > 0u64
+        assert lay4.wal_records >= 100u64 && lay4.chunks_loadable
+
+        // Scenario 5: log-sync periodic durability with 1000 rows and index parity.
+        let base5 = rsk_spawn_kill(root.clone(), "logsync_periodic".clone(), child_bin.clone(), "crash_logsync_p_db".clone(), "log-sync-periodic".clone(), "periodic".clone(), 0u64)?
+        let cfg5 = lealone.common.default_config().with_persistence(true).with_base_dir(base5.clone()).with_redo_log_dir("redo_log".clone())
+        let db5 = lealone.db.Database.open_persistent("crash_logsync_p_db", cfg5)?
+        let s5 = db5.create_session()
+        let cnt5 = lealone.sql.execute(mut db5, mut s5, "SELECT COUNT(*) FROM t")?
+        assert rsk_text(cnt5, 0u64, 0u64) == "1000"
+        let idx5 = lealone.sql.execute(mut db5, mut s5, "SELECT COUNT(*) FROM t WHERE v >= ''")?
+        assert rsk_text(idx5, 0u64, 0u64) == "1000"
+        let range5 = lealone.sql.execute(mut db5, mut s5, "SELECT COUNT(*) FROM t WHERE id < 0 OR id >= 1000")?
+        assert rsk_text(range5, 0u64, 0u64) == "0"
+        let distinct5 = lealone.sql.execute(mut db5, mut s5, "SELECT COUNT(DISTINCT id) FROM t")?
+        assert rsk_text(distinct5, 0u64, 0u64) == "1000"
+        db5.close_session(mut s5)
+        db5.close()
+        let lay5 = lealone.db.inspect_recovery_layout(cfg5.clone())?
+        assert lay5.db_catalog && lay5.aose_catalog && lay5.wal_present && lay5.wal_bytes > 0u64
+        assert lay5.wal_records >= 1000u64 && lay5.chunks_loadable
+
+        // Scenario 6: committed baseline CLOB survives; in-flight large CLOB is absent or complete.
+        let base6 = rsk_spawn_kill(root.clone(), "lob".clone(), child_bin.clone(), "crash_lob_db".clone(), "lob".clone(), "instant".clone(), 200u64)?
+        let cfg6 = lealone.common.default_config().with_persistence(true).with_base_dir(base6.clone()).with_redo_log_dir("redo_log".clone())
+        let db6 = lealone.db.Database.open_persistent("crash_lob_db", cfg6)?
+        let s6 = db6.create_session()
+        let base_rows = lealone.sql.execute(mut db6, mut s6, "SELECT COUNT(*) FROM lob_t WHERE id = 1")?
+        assert rsk_text(base_rows, 0u64, 0u64) == "1"
+        let base_len = lealone.sql.execute(mut db6, mut s6, "SELECT LENGTH(c) FROM lob_t WHERE id = 1")?
+        assert rsk_text(base_len, 0u64, 0u64) == "1048576"
+        let base_chars = lealone.sql.execute(mut db6, mut s6, "SELECT COUNT(*) FROM lob_t WHERE id = 1 AND SUBSTR(c, 1, 1) = 'A' AND SUBSTR(c, 524288, 1) = 'A' AND SUBSTR(c, 1048576, 1) = 'A'")?
+        assert rsk_text(base_chars, 0u64, 0u64) == "1"
+        let inflight = lealone.sql.execute(mut db6, mut s6, "SELECT COUNT(*) FROM lob_t WHERE id = 2")?
+        let inflight_n = rsk_text(inflight, 0u64, 0u64)
+        assert inflight_n == "0" || inflight_n == "1"
+        if inflight_n == "1" {
+            let inf_len = lealone.sql.execute(mut db6, mut s6, "SELECT LENGTH(c) FROM lob_t WHERE id = 2")?
+            assert rsk_text(inf_len, 0u64, 0u64) == "5242880"
+            let inf_chars = lealone.sql.execute(mut db6, mut s6, "SELECT COUNT(*) FROM lob_t WHERE id = 2 AND SUBSTR(c, 1, 1) = 'B' AND SUBSTR(c, 2621440, 1) = 'B' AND SUBSTR(c, 5242880, 1) = 'B'")?
+            assert rsk_text(inf_chars, 0u64, 0u64) == "1"
+        }
+        let lob_table = lealone.sql.execute(mut db6, mut s6, "SELECT COUNT(*) FROM lob_t")?
+        let lob_index = lealone.sql.execute(mut db6, mut s6, "SELECT COUNT(*) FROM lob_t WHERE tag >= ''")?
+        assert rsk_text(lob_table.clone(), 0u64, 0u64) == rsk_text(lob_index, 0u64, 0u64)
+        db6.close_session(mut s6)
+        db6.close()
+        let lay6 = lealone.db.inspect_recovery_layout(cfg6.clone())?
+        assert lay6.db_catalog && lay6.aose_catalog && lay6.wal_present && lay6.wal_bytes > 0u64
+        assert lay6.wal_records > 0u64 && lay6.chunks_loadable
+    }
+}

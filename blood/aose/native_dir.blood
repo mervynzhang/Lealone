@@ -1,0 +1,81 @@
+/// Native Java AOSE map directory assembly from semantic page data.
+namespace lealone.aose;
+
+fn ndir_make_dir(path: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("native map make_dir failed: ${path}"),
+    }
+}
+
+fn ndir_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("native map write failed: ${path}"),
+    }
+}
+
+fn ndir_max_key(keys: Vec<i64>) -> Option<i64> {
+    if keys.len() == 0u64 { return Option.None }
+    let m = keys[0]
+    for i in 1..keys.len() {
+        if keys[i] > m { m = keys[i] }
+    }
+    Option.Some(m)
+}
+
+pub fn assemble_row_map_dir(
+    storage_dir: str,
+    map_name: str,
+    chunk_file_name: str,
+    chunk_id: u32,
+    leaf: NativeRowLeafPage,
+) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let page = encode_primary_row_leaf_page(leaf.clone(), chunk_id, 0u32, 2u32)
+    let root_pos = make_page_pos(chunk_id, 0u32, 0u32)
+    let h = NativeChunkHeader.new()
+    h.id = chunk_id
+    h.root_page_pos = root_pos.to_i64()
+    h.page_count = 1u32
+    h.map_size = leaf.keys.len().to_i64()
+    h.map_max_key = ndir_max_key(leaf.keys.clone())
+    h.format_version = 2u32
+    h.last_transaction_id = -1i64
+    h.last_redo_log_pos = -1i64
+    let pages: Vec<NativeChunkPageEntry> = Vec.new()
+    pages.push(NativeChunkPageEntry.new(root_pos, page.len().to_u32()))
+    let removed: Vec<u64> = Vec.new()
+    let raw = NativeChunkFile.encode(h, page, pages, removed)
+    let dir = std.path.join(storage_dir.clone(), map_name)
+    ndir_make_dir(dir.clone())?
+    ndir_write(std.path.join(dir, chunk_file_name), raw.view_of())?
+}
+
+pub fn assemble_index_map_dir(
+    storage_dir: str,
+    map_name: str,
+    chunk_file_name: str,
+    chunk_id: u32,
+    leaf: NativeIndexLeafPage,
+) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let page = encode_index_leaf_page(leaf.clone(), chunk_id, 0u32, 2u32)
+    let root_pos = make_page_pos(chunk_id, 0u32, 0u32)
+    let h = NativeChunkHeader.new()
+    h.id = chunk_id
+    h.root_page_pos = root_pos.to_i64()
+    h.page_count = 1u32
+    h.map_size = leaf.entries.len().to_i64()
+    h.map_max_key = Option.Some(0i64)
+    h.format_version = 2u32
+    h.last_transaction_id = -1i64
+    h.last_redo_log_pos = -1i64
+    let pages: Vec<NativeChunkPageEntry> = Vec.new()
+    pages.push(NativeChunkPageEntry.new(root_pos, page.len().to_u32()))
+    let removed: Vec<u64> = Vec.new()
+    let raw = NativeChunkFile.encode(h, page, pages, removed)
+    let dir = std.path.join(storage_dir.clone(), map_name)
+    ndir_make_dir(dir.clone())?
+    ndir_write(std.path.join(dir, chunk_file_name), raw.view_of())?
+}

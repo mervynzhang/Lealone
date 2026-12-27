@@ -1,0 +1,357 @@
+namespace lealone.client.tests;
+
+fn ts_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+fn ts_repeat_unit(unit: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        std.text.push(mut out, unit.clone())
+        i += 1u64
+    }
+    out
+}
+
+fn ts_build_batch_sql(pad: str, rows: i64) -> str {
+    let sql = "INSERT INTO perf_str(id, k, pad) VALUES "
+    let i = 1i64
+    while i <= rows {
+        if i > 1i64 { std.text.push(mut sql, ",") }
+        std.text.push(mut sql, "(${i}, ${i % 1000i64}, '${pad}${i}')")
+        i += 1i64
+    }
+    sql
+}
+
+fn ts_unicode_workflow(port: u16) -> bool needs { std.sys.Net } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let a = ts_ok(c.execute("DROP TABLE IF EXISTS unicode_str".clone())?)
+        let b = ts_ok(c.execute("CREATE TABLE unicode_str(id int primary key, v varchar(20000))".clone())?)
+        let long_value = ts_repeat_unit("中".clone(), 5000u64)
+        let expected: Vec<lealone.common.Value> = Vec.new()
+        expected.push(lealone.common.Value.Text("中文测试".clone()))
+        expected.push(lealone.common.Value.Text("😀🚀".clone()))
+        expected.push(lealone.common.Value.Text("abc".clone()))
+        expected.push(lealone.common.Value.Text("".clone()))
+        expected.push(lealone.common.Value.Null)
+        expected.push(lealone.common.Value.Text(long_value.clone()))
+        let ac = ts_ok(c.execute("SET AUTOCOMMIT false".clone())?)
+        let ps = lealone.client.JdbcPreparedStatement.new("INSERT INTO unicode_str(id, v) VALUES(?, ?)".clone())
+        let ins_ok = true
+        let i = 0u64
+        while i < expected.len() && ins_ok {
+            let id = (i + 1u64).to_i64()
+            let s1 = lealone.client.JdbcPreparedStatement.set_int(mut ps, 1u64, id)
+            let s2 = match expected[i].clone() {
+                lealone.common.Value.Null => lealone.client.JdbcPreparedStatement.set_value(mut ps, 2u64, lealone.common.Value.Null),
+                lealone.common.Value.Text(txt) => lealone.client.JdbcPreparedStatement.set_text(mut ps, 2u64, txt),
+                _ => false,
+            }
+            if !(s1 && s2) { ins_ok = false }
+            if ins_ok { let _ = lealone.client.JdbcPreparedStatement.add_batch(mut ps) }
+            i += 1u64
+        }
+        let counts = if ins_ok { lealone.client.JdbcPreparedStatement.execute_batch(mut ps, c)? } else { Vec.new() }
+        let batch_ok = ins_ok && counts.len() == expected.len()
+        if batch_ok {
+            for ci in 0..counts.len() { if counts[ci] != 1u64 { batch_ok = false } }
+        }
+        let cm = ts_ok(c.execute("COMMIT".clone())?)
+        let r = c.execute("SELECT id, v FROM unicode_str ORDER BY id".clone())?
+        let selected = match r {
+            .Ok { rows, .. } => {
+                if rows.len() != expected.len() { false } else {
+                    let same = true
+                    for j in 0..expected.len() {
+                        if rows[j].len() != 2u64 || rows[j][0].as_i64() != Option.Some((j + 1u64).to_i64()) {
+                            same = false
+                        } else if rows[j][1].is_null() != expected[j].is_null() {
+                            same = false
+                        } else if !rows[j][1].is_null() && rows[j][1].as_str() != expected[j].as_str() {
+                            same = false
+                        }
+                    }
+                    same
+                }
+            },
+            .Error { .. } => false,
+        }
+        a && b && ac && batch_ok && cm && selected
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+fn ts_batch_workflow(port: u16) -> bool needs { std.sys.Net } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let a = ts_ok(c.execute("DROP TABLE IF EXISTS perf_str".clone())?)
+        let b = ts_ok(c.execute("CREATE TABLE perf_str(id bigint primary key, k int, pad varchar(200))".clone())?)
+        let pad = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde".clone()
+        let expected_rows = 300i64
+        let ac = ts_ok(c.execute("SET AUTOCOMMIT false".clone())?)
+        let ps = lealone.client.JdbcPreparedStatement.new("INSERT INTO perf_str(id, k, pad) VALUES(?, ?, ?)".clone())
+        let i = 1i64
+        while i <= expected_rows {
+            let _ = lealone.client.JdbcPreparedStatement.set_long(mut ps, 1u64, i)
+            let _ = lealone.client.JdbcPreparedStatement.set_int(mut ps, 2u64, i % 1000i64)
+            let _ = lealone.client.JdbcPreparedStatement.set_text(mut ps, 3u64, "${pad}${i}".clone())
+            let _ = lealone.client.JdbcPreparedStatement.add_batch(mut ps)
+            i += 1i64
+        }
+        let counts = lealone.client.JdbcPreparedStatement.execute_batch(mut ps, c)?
+        let ins = counts.len().to_i64() == expected_rows
+        if ins {
+            for ci in 0..counts.len() { if counts[ci] != 1u64 { ins = false } }
+        }
+        let cm = ts_ok(c.execute("COMMIT".clone())?)
+        let r = c.execute("SELECT id, pad FROM perf_str".clone())?
+        let selected = match r {
+            .Ok { rows, .. } => {
+                if rows.len().to_i64() != expected_rows { false } else {
+                    let sum_ok = true
+                    let total_len = 0u64
+                    for j in 0..rows.len() {
+                        let txt = rows[j][1].as_str() ?? "".clone()
+                        total_len += txt.len()
+                    }
+                    let expected_total = 0u64
+                    let k = 1i64
+                    while k <= expected_rows {
+                        let id_txt = "${k}"
+                        expected_total += pad.len() + id_txt.len()
+                        k += 1i64
+                    }
+                    if total_len != expected_total { sum_ok = false }
+                    if rows[rows.len() - 1u64][1].as_str() != Option.Some("${pad}${expected_rows}") { sum_ok = false }
+                    sum_ok
+                }
+            },
+            .Error { .. } => false,
+        }
+        a && b && ins && selected
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+test "TCP unicode and long string roundtrip through client protocol" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("tcp_unicode1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { ts_unicode_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served >= 6u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+test "TCP large batch string insert roundtrip" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("tcp_batch1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { ts_batch_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served >= 4u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+fn tp_chunk_sql(table: str, pad: str, start: i64, end: i64) -> str {
+    let sql = "INSERT INTO ${table}(id, k, pad) VALUES "
+    let i = start
+    while i <= end {
+        if i > start { std.text.push(mut sql, ",") }
+        std.text.push(mut sql, "(${i},${i % 1000i64},'${pad}${i}')")
+        i += 1i64
+    }
+    sql
+}
+
+fn tp_digits(n: i64) -> u64 {
+    let x = n
+    let d = 0u64
+    while x > 0i64 {
+        d += 1u64
+        x = x / 10i64
+    }
+    if d == 0u64 { 1u64 } else { d }
+}
+
+fn tp_expected_length(pad_len: u64, rows: i64) -> u64 {
+    let total = 0u64
+    let i = 1i64
+    while i <= rows {
+        total += pad_len + tp_digits(i)
+        i += 1i64
+    }
+    total
+}
+
+fn tp_insert_range(
+    s: lealone.client.ClientSession,
+    table: str,
+    pad: str,
+    rows: i64,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, lealone.common.DbError } {
+    let ok = true
+    let i = 1i64
+    let chunk = 128i64
+    while i <= rows && ok {
+        let end = if i + chunk - 1i64 < rows { i + chunk - 1i64 } else { rows }
+        let sql = tp_chunk_sql(table.clone(), pad.clone(), i, end)
+        match s.execute(sql)? {
+            .Ok { .. } => {},
+            .Error { .. } => { ok = false },
+        }
+        i = end + 1i64
+    }
+    ok
+}
+
+fn tp_verify_table(
+    s: lealone.client.ClientSession,
+    table: str,
+    rows: i64,
+    pad_len: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, lealone.common.DbError } {
+    let r = s.execute("SELECT count(*), sum(length(pad)) FROM ${table}".clone())?
+    let want_len = tp_expected_length(pad_len, rows).to_i64()
+    match r {
+        .Ok { rows: out, .. } => out.len() == 1u64
+            && out[0].len() >= 2u64
+            && out[0][0].as_i64() == Option.Some(rows)
+            && out[0][1].as_i64() == Option.Some(want_len),
+        .Error { .. } => false,
+    }
+}
+
+fn tp_counts_all_one(counts: Vec<u64>, expected: u64) -> bool {
+    if counts.len() != expected { return false }
+    for i in 0..counts.len() {
+        if counts[i] != 1u64 { return false }
+    }
+    true
+}
+
+fn tp_batch_insert_table(
+    s: lealone.client.ClientSession,
+    table: str,
+    pad: str,
+    rows: i64,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, lealone.common.DbError } {
+    let ps = lealone.client.JdbcPreparedStatement.new("INSERT INTO ${table}(id, k, pad) VALUES(?, ?, ?)".clone())
+    let ok = true
+    let i = 1i64
+    let pending = 0u64
+    while i <= rows && ok {
+        let s1 = lealone.client.JdbcPreparedStatement.set_long(mut ps, 1u64, i)
+        let s2 = lealone.client.JdbcPreparedStatement.set_int(mut ps, 2u64, i % 1000i64)
+        let s3 = lealone.client.JdbcPreparedStatement.set_text(mut ps, 3u64, "${pad}${i}".clone())
+        if !(s1 && s2 && s3) {
+            ok = false
+        } else {
+            let _ = lealone.client.JdbcPreparedStatement.add_batch(mut ps)
+            pending += 1u64
+            if pending == 500u64 {
+                let counts = lealone.client.JdbcPreparedStatement.execute_batch(mut ps, s)?
+                if !tp_counts_all_one(counts, 500u64) { ok = false }
+                pending = 0u64
+            }
+        }
+        i += 1i64
+    }
+    if ok && pending > 0u64 {
+        let counts = lealone.client.JdbcPreparedStatement.execute_batch(mut ps, s)?
+        if !tp_counts_all_one(counts, pending) { ok = false }
+    }
+    let extra = lealone.client.JdbcPreparedStatement.execute_batch(mut ps, s)?
+    if extra.len() != 0u64 { ok = false }
+    ok
+}
+
+fn tp_perf_workflow(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let s = try { lealone.client.ClientSession.open(port)? } catch { _ => return false }
+    let ok = try {
+        let a = ts_ok(s.execute("DROP TABLE IF EXISTS perf_str_baseline".clone())?)
+        let b = ts_ok(s.execute("CREATE TABLE perf_str_baseline(id bigint primary key, k int, pad varchar(200))".clone())?)
+        let c = ts_ok(s.execute("DROP TABLE IF EXISTS perf_str".clone())?)
+        let d = ts_ok(s.execute("CREATE TABLE perf_str(id bigint primary key, k int, pad varchar(200))".clone())?)
+        let pad = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde"
+        let baseline_rows = 10000i64
+        let rows = 100000i64
+        let auto1 = ts_ok(s.execute("SET AUTOCOMMIT false".clone())?)
+        let t0 = std.sys.Clock.now()
+        let okb = tp_batch_insert_table(s, "perf_str_baseline", pad.clone(), baseline_rows)?
+        let cb = ts_ok(s.execute("COMMIT".clone())?)
+        let t1 = std.sys.Clock.now()
+        let auto2 = ts_ok(s.execute("SET AUTOCOMMIT false".clone())?)
+        let okp = tp_batch_insert_table(s, "perf_str", pad.clone(), rows)?
+        let cp = ts_ok(s.execute("COMMIT".clone())?)
+        let t2 = std.sys.Clock.now()
+        let v1 = tp_verify_table(s, "perf_str_baseline", baseline_rows, pad.len())?
+        let v2 = tp_verify_table(s, "perf_str", rows, pad.len())?
+        let f = s.execute("SELECT count(*) FROM perf_str WHERE pad = '${pad}100000'".clone())?
+        let find_ok = match f {
+            .Ok { rows: out, .. } => out.len() == 1u64 && out[0].len() >= 1u64 && out[0][0].as_i64() == Option.Some(1i64),
+            .Error { .. } => false,
+        }
+        let baseline_ns = t1 - t0
+        let perf_ns = t2 - t1
+        let baseline_ms = if baseline_ns < 1_000_000u64 { 1u64 } else { baseline_ns / 1_000_000u64 }
+        let perf_ms = perf_ns / 1_000_000u64
+        assert perf_ms <= baseline_ms * 50u64
+        a && b && c && d && auto1 && auto2 && okb && cb && okp && cp && v1 && v2 && find_ok
+    } catch {
+        _ => false,
+    }
+    lealone.client.ClientSession.close(move s)
+    ok
+}
+
+test "TCP 10k and 100k batch insert timing ratio and string roundtrip" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("tcp_perf10k100k", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { tp_perf_workflow(port) }
+            let _served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            client.join_ok()
+        }
+        db.close()
+        assert ok
+    }
+}

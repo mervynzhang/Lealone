@@ -1,0 +1,46 @@
+namespace lealone.aose.tests;
+
+priv fn csfr_create_table(mut db: lealone.db.Database, mut s: lealone.db.Session) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS cs_full_row")?
+    let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE cs_full_row(pk int primary key, f1 varchar, f2 int) Engine AOSE PARAMETERS(page_storage_mode='COLUMN_STORAGE', page_size='16k')")?
+}
+
+priv fn csfr_insert_rows(mut db: lealone.db.Database, mut s: lealone.db.Session, count: u64) needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 1..=count {
+        lealone.sql.execute(mut db, mut s, "INSERT INTO cs_full_row VALUES(${i}, 'v${i}', ${i * 10u64})")?
+    }
+}
+
+test "ColumnStorageFullRowTest full row read script export and checkpoint values" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("column_full_row_java", lealone.common.default_config())
+        let s = db.create_session()
+        csfr_create_table(mut db, mut s)?
+        csfr_insert_rows(mut db, mut s, 50u64)?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT pk, f1, f2 FROM cs_full_row WHERE pk = 7")?
+        assert r.rows.len() == 1u64
+        assert lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone()) == "7"
+        assert lealone.common.Value.to_text(r.rows[0u64].values[1u64].clone()) == "v7"
+        assert lealone.common.Value.to_text(r.rows[0u64].values[2u64].clone()) == "70"
+
+        csfr_create_table(mut db, mut s)?
+        csfr_insert_rows(mut db, mut s, 20u64)?
+        let sc = lealone.sql.execute(mut db, mut s, "SCRIPT")?
+        let lines = 0u64
+        for i in 0..sc.rows.len() {
+            let line = lealone.common.Value.to_text(sc.rows[i].values[0u64].clone())
+            if line.contains("INSERT INTO") { lines += 1u64 }
+        }
+        assert lines > 0u64
+
+        csfr_create_table(mut db, mut s)?
+        csfr_insert_rows(mut db, mut s, 50u64)?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT SYNC")?
+        let agg = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*), SUM(f2) FROM cs_full_row")?
+        assert lealone.common.Value.to_text(agg.rows[0u64].values[0u64].clone()) == "50"
+        assert lealone.common.Value.to_text(agg.rows[0u64].values[1u64].clone()) == "12750"
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,37 @@
+/// HttpServerStart equivalent: /test async binary servlet and /testDispatch forwarding servlet.
+namespace lealone.http;
+
+pub struct HttpServerStart {
+    pub http2_enabled: bool,
+    pub async_servlet: bool,
+    pub router: HttpRouter,
+}
+
+pub fn HttpServerStart.new() -> HttpServerStart {
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0..128u64 { bytes.push(i.to_u8()) }
+    let r = HttpRouter.new()
+    let r = HttpRouter.add_route(r, "GET".clone(), "/test".clone(), RouteAction.Bytes { body: bytes.clone(), content_type: "text/plain;charset=UTF-8".clone() })
+    let r = HttpRouter.add_route(r, "POST".clone(), "/test".clone(), RouteAction.Bytes { body: bytes.clone(), content_type: "text/plain;charset=UTF-8".clone() })
+    let r = HttpRouter.add_route(r, "GET".clone(), "/testDispatch".clone(), RouteAction.Forward { target: "/test".clone() })
+    let r = HttpRouter.add_route(r, "POST".clone(), "/testDispatch".clone(), RouteAction.Forward { target: "/test".clone() })
+    HttpServerStart { http2_enabled: true, async_servlet: true, router: r }
+}
+
+pub fn HttpServerStart.engine(s: HttpServerStart) -> HttpServerEngine {
+    HttpServerEngine.new(s.router.clone())
+}
+
+pub fn HttpServerStart.apply_server_params(s: HttpServerStart, params: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    for i in 0..params.len() {
+        if params[i].0 == "router" || params[i].0 == "http2_enabled" {
+            // overwritten below
+        } else {
+            out.push(params[i].clone())
+        }
+    }
+    out.push(("router".clone(), "lealone.http.HttpServerStart".clone()))
+    out.push(("http2_enabled".clone(), if s.http2_enabled { "true".clone() } else { "false".clone() }))
+    out
+}

@@ -1,0 +1,15 @@
+/// Minimal SQL parser/executor over the Blood DB core.
+/// Supports CREATE TABLE, INSERT, SELECT, UPDATE and DELETE with a primary key index.
+Package {
+    name: "sql"
+    caps: [.Fs, .Clock]
+    test_caps: [.Fs, .Clock, .Scheduler, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+    ]
+    batches: [
+        Batch { name: "sql", include: ["sql/*.blood"], exclude: ["sql/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["sql/*_tests.blood"] }
+    ]
+}

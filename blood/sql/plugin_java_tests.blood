@@ -1,0 +1,12 @@
+namespace lealone.sql.tests;
+
+test "PluginManagerTest getPlugin register deregister class-keyed lookup" {
+    let r = lealone.db.PluginRegistry.with_defaults()
+    assert lealone.db.PluginRegistry.get_plugin(r.clone(), "StorageEngine".clone(), "AOSE".clone()) == Option.Some("AOStorageEngine".clone())
+    assert lealone.db.PluginRegistry.get_plugin(r.clone(), "AOStorageEngine".clone(), "AOSE".clone()) is .None
+    lealone.db.PluginRegistry.register(mut r, "AOStorageEngine".clone(), "myaose".clone(), "my.aose.Engine".clone())
+    assert lealone.db.PluginRegistry.get_plugin(r.clone(), "AOStorageEngine".clone(), "myaose".clone()) == Option.Some("my.aose.Engine".clone())
+    assert lealone.db.PluginRegistry.get_plugin(r.clone(), "StorageEngine".clone(), "myaose".clone()) is .None
+    lealone.db.PluginRegistry.deregister(mut r, "AOStorageEngine".clone(), "myaose".clone())
+    assert lealone.db.PluginRegistry.get_plugin(r, "AOStorageEngine".clone(), "myaose".clone()) is .None
+}

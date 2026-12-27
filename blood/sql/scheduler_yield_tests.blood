@@ -1,0 +1,34 @@
+namespace lealone.sql.tests;
+
+priv fn sy_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "repeated prepared selects before inserts do not duplicate inserted rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sy1", lealone.common.default_config())
+        let s = db.create_session()
+        let t = 0u64
+        while t < 5u64 {
+            let name = "SchedulerYieldBugTest_${t + 1u64}"
+            lealone.sql.execute(mut db, mut s, "CREATE TABLE ${name}(f1 int primary key, f2 int, f3 int)")?
+            let sel = lealone.sql.prepare("SELECT COUNT(*) FROM ${name} WHERE f1 = ?")
+            let i = 1i64
+            while i <= 20i64 {
+                let q: Vec<lealone.common.Value> = Vec.new()
+                q.push(lealone.common.Value.Int(i))
+                let _ = sel.execute(mut db, mut s, q)?
+                let ins: Vec<lealone.common.Value> = Vec.new()
+                ins.push(lealone.common.Value.Int(i))
+                ins.push(lealone.common.Value.Int(i))
+                ins.push(lealone.common.Value.Int(i))
+                let _ = lealone.sql.execute_params(mut db, mut s, "INSERT INTO ${name}(f1, f2, f3) VALUES(?, ?, ?)", ins)?
+                i += 1i64
+            }
+            let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ${name}")?
+            assert sy_text(cnt, 0u64, 0u64) == "20"
+            t += 1u64
+        }
+        db.close()
+    }
+}

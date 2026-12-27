@@ -1,0 +1,1052 @@
+/// AOTransactionEngine: storage + version chains + per-scheduler transaction managers + redo log.
+namespace lealone.aote;
+
+pub struct AOTransactionEngine {
+    pub config: lealone.common.Config,
+    pub scheduler_count: u64,
+    priv storage: lealone.aose.AOStorage,
+    priv version_maps: Vec<lealone.aose.BTreeMap<lealone.common.Value, TransactionalValue>>,
+    priv staged_txs: std.BTreeSet<u64>,
+    priv ephemeral_txs: std.BTreeSet<u64>,
+    priv managers: Vec<TransactionManager>,
+    pub log: LogSyncService,
+    priv write_locks: std.BTreeMap<lealone.common.Value, u64>,
+    priv wait_locks: std.BTreeMap<lealone.common.Value, u64>,
+    priv next_tx_id: u64,
+    priv next_commit_ts: u64,
+    priv before_checkpoint_error: Option<str>,
+    priv dirty_memory: u64,
+    pub pending_wal: Vec<u8>,
+    pub pending_wal_records: u64,
+    pub wal_flush_count: u64,
+}
+
+pub fn AOTransactionEngine.new(config: lealone.common.Config) -> AOTransactionEngine {
+    let sc = if config.scheduler_count == 0u64 { 1u64 } else { config.scheduler_count }
+    let managers: Vec<TransactionManager> = Vec.new()
+    for i in 0..sc {
+        managers.push(TransactionManager.new(i, true))
+    }
+    AOTransactionEngine {
+        storage: lealone.aose.AOStorage.new(config.clone()),
+        scheduler_count: sc,
+        config: config.clone(),
+        version_maps: Vec.new(),
+        staged_txs: std.BTreeSet.new<u64>(),
+        ephemeral_txs: std.BTreeSet.new<u64>(),
+        managers,
+        log: LogSyncService.new(config.log_sync_type),
+        write_locks: std.BTreeMap.new<lealone.common.Value, u64>(),
+        wait_locks: std.BTreeMap.new<lealone.common.Value, u64>(),
+        next_tx_id: 1u64,
+        next_commit_ts: 1u64,
+        before_checkpoint_error: Option.None,
+        dirty_memory: 0u64,
+        pending_wal: Vec.new(),
+        pending_wal_records: 0u64,
+        wal_flush_count: 0u64,
+    }
+}
+
+pub fn AOTransactionEngine.open(config: lealone.common.Config) -> AOTransactionEngine needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let sc = if config.scheduler_count == 0u64 { 1u64 } else { config.scheduler_count }
+    let managers: Vec<TransactionManager> = Vec.new()
+    for i in 0..sc {
+        managers.push(TransactionManager.new(i, true))
+    }
+    let storage = lealone.aose.AOStorage.open(config.clone())?
+    let version_maps: Vec<lealone.aose.BTreeMap<lealone.common.Value, TransactionalValue>> = Vec.new()
+    if config.persist {
+        let mc = storage.map_count()
+        for map_id in 0..mc {
+            let vm = lealone.aose.BTreeMap.new<lealone.common.Value, TransactionalValue>("versions")
+            let entries = storage.entries(map_id)?
+            let n = entries.len()
+            for i in 0..n {
+                let key = entries[i].0.clone()
+                let value = entries[i].1.clone()
+                let chain = TransactionalValue.new()
+                chain.push(TxVersion { tx_id: 0u64, commit_id: 1u64, value: Option.Some(value) })
+                vm.put(key, chain)
+            }
+            version_maps.push(vm)
+        }
+    }
+    let e = AOTransactionEngine {
+        config: config.clone(),
+        scheduler_count: sc,
+        storage,
+        version_maps,
+        staged_txs: std.BTreeSet.new<u64>(),
+        ephemeral_txs: std.BTreeSet.new<u64>(),
+        managers,
+        log: LogSyncService.new(config.log_sync_type),
+        write_locks: std.BTreeMap.new<lealone.common.Value, u64>(),
+        wait_locks: std.BTreeMap.new<lealone.common.Value, u64>(),
+        next_tx_id: 1u64,
+        next_commit_ts: if config.persist { 2u64 } else { 1u64 },
+        before_checkpoint_error: Option.None,
+        dirty_memory: 0u64,
+        pending_wal: Vec.new(),
+        pending_wal_records: 0u64,
+        wal_flush_count: 0u64,
+    }
+    if config.persist {
+        let records = lealone.aote.read_wal(config.clone())?
+        let nr = records.len()
+        for i in 0..nr {
+            let rec = records[i].clone()
+            let ts = e.next_commit_ts
+            e.next_commit_ts += 1u64
+            if rec.tx_id >= e.next_tx_id { e.next_tx_id = rec.tx_id + 1u64 }
+            let nops = rec.ops.len()
+            for j in 0..nops {
+                match rec.ops[j].clone() {
+                    RedoOp.Put { map_id, key, value } => {
+                        e.apply_version(map_id, move key, rec.tx_id, ts, Option.Some(move value))?
+                    },
+                    RedoOp.Delete { map_id, key } => {
+                        e.apply_version(map_id, move key, rec.tx_id, ts, Option.None)?
+                    },
+                }
+            }
+        }
+    }
+    e
+}
+
+pub fn AOTransactionEngine.open_map(mut e: AOTransactionEngine, name: str) -> AOTransactionMap {
+    let id = e.storage.open_map(name)
+    while e.version_maps.len() <= id {
+        e.version_maps.push(lealone.aose.BTreeMap.new<lealone.common.Value, TransactionalValue>("versions"))
+    }
+    AOTransactionMap { map_id: id }
+}
+
+pub fn AOTransactionEngine.begin(mut e: AOTransactionEngine, isolation: IsolationLevel) -> AOTransaction {
+    let id = e.next_tx_id
+    e.next_tx_id += 1u64
+    let tx = AOTransaction.new(id, id % e.scheduler_count, isolation, e.next_commit_ts - 1u64)
+    let slot = tx.scheduler_id % e.scheduler_count
+    e.managers[slot].add(tx.id)
+    tx
+}
+
+pub fn AOTransactionEngine.register(mut e: AOTransactionEngine, tx: AOTransaction) {
+    let slot = tx.scheduler_id % e.scheduler_count
+    e.managers[slot].add(tx.id)
+}
+
+pub fn AOTransactionEngine.tx_manager(e: AOTransactionEngine, scheduler_id: u64) -> view TransactionManager {
+    e.managers[scheduler_id % e.scheduler_count]
+}
+
+pub fn AOTransactionEngine.active_tx_count(e: AOTransactionEngine) -> u64 {
+    let total = 0u64
+    for i in 0..e.managers.len() {
+        total += e.managers[i].count()
+    }
+    total
+}
+
+pub fn AOTransactionEngine.set_ephemeral(mut e: AOTransactionEngine, tx_id: u64, on: bool) {
+    if on {
+        let _ = std.BTreeSet.insert(mut e.ephemeral_txs, tx_id)
+    } else {
+        let _ = std.BTreeSet.remove(mut e.ephemeral_txs, tx_id)
+    }
+}
+
+fn tx_effective_isolation(tx: AOTransaction) -> IsolationLevel {
+    if tx.is_update_command { IsolationLevel.ReadCommitted } else { tx.isolation }
+}
+
+pub fn AOTransactionEngine.get(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    key: lealone.common.Value,
+) -> Option<lealone.common.Value> fails { lealone.common.DbError } {
+    if tx.status is TxStatus.Closed || tx.status is TxStatus.RolledBack {
+        fail lealone.common.DbError.Closed
+    }
+    match tx.own_write(map.map_id, key.clone()) {
+        .Some(v) => return v,
+        .None => {},
+    }
+    if map.map_id >= e.version_maps.len() {
+        return e.storage.get(map.map_id, key)?
+    }
+    match e.version_maps[map.map_id].get_cloned(key) {
+        .Some(chain) => chain.visible(tx.id, tx.read_ts, tx_effective_isolation(tx)),
+        .None => Option.None,
+    }
+}
+
+fn txops_to_redo(ops: Vec<TxOp>) -> Vec<RedoOp> {
+    let out: Vec<RedoOp> = Vec.new()
+    let n = ops.len()
+    for i in 0..n {
+        match ops[i].clone() {
+            TxOp.Put { map_id, key, value } => out.push(RedoOp.Put { map_id, key, value }),
+            TxOp.Delete { map_id, key } => out.push(RedoOp.Delete { map_id, key }),
+        }
+    }
+    out
+}
+
+pub fn AOTransactionEngine.stage_put(
+    mut e: AOTransactionEngine,
+    map_id: u64,
+    key: lealone.common.Value,
+    tx_id: u64,
+    value: lealone.common.Value,
+) {
+    if std.BTreeSet.contains(e.ephemeral_txs, tx_id) { return }
+    let _ = std.BTreeSet.insert(mut e.staged_txs, tx_id)
+    while e.version_maps.len() <= map_id {
+        e.version_maps.push(lealone.aose.BTreeMap.new<lealone.common.Value, TransactionalValue>("versions"))
+    }
+    let chain = match e.version_maps[map_id].get_cloned(key.clone()) {
+        .Some(c) => c,
+        .None => TransactionalValue.new(),
+    }
+    chain.push(TxVersion { tx_id, commit_id: 0u64, value: Option.Some(value.clone()) })
+    let _ = e.version_maps[map_id].put(key.clone(), chain)
+}
+
+pub fn AOTransactionEngine.stage_delete(
+    mut e: AOTransactionEngine,
+    map_id: u64,
+    key: lealone.common.Value,
+    tx_id: u64,
+) {
+    if std.BTreeSet.contains(e.ephemeral_txs, tx_id) { return }
+    let _ = std.BTreeSet.insert(mut e.staged_txs, tx_id)
+    while e.version_maps.len() <= map_id {
+        e.version_maps.push(lealone.aose.BTreeMap.new<lealone.common.Value, TransactionalValue>("versions"))
+    }
+    let chain = match e.version_maps[map_id].get_cloned(key.clone()) {
+        .Some(c) => c,
+        .None => TransactionalValue.new(),
+    }
+    chain.push(TxVersion { tx_id, commit_id: 0u64, value: Option.None })
+    let _ = e.version_maps[map_id].put(key.clone(), chain)
+}
+
+fn release_tx_waits(mut e: AOTransactionEngine, tx_id: u64) {
+    let entries = std.BTreeMap.entries_cloned(e.wait_locks)
+    let drop_keys: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..entries.len() {
+        if entries[i].1 == tx_id { drop_keys.push(entries[i].0.clone()) }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = std.BTreeMap.remove(mut e.wait_locks, drop_keys[i].clone())
+    }
+}
+
+fn wait_target(e: AOTransactionEngine, tx_id: u64) -> Option<u64> {
+    let entries = std.BTreeMap.entries_cloned(e.wait_locks)
+    for i in 0..entries.len() {
+        if entries[i].1 == tx_id {
+            match std.BTreeMap.get_cloned(e.write_locks, entries[i].0.clone()) {
+                .Some(h) => return Option.Some(h),
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+fn wait_reaches(e: AOTransactionEngine, start: u64, target: u64, depth: u64) -> bool {
+    if start == target { return true }
+    if depth == 0u64 { return false }
+    match wait_target(e, start) {
+        .Some(next) => {
+            if next == target { true } else { wait_reaches(e, next, target, depth - 1u64) }
+        },
+        .None => false,
+    }
+}
+
+pub fn AOTransactionEngine.acquire_lock(
+    mut e: AOTransactionEngine,
+    map_id: u64,
+    key: lealone.common.Value,
+    tx_id: u64,
+    timeout_ms: u64,
+    async_retry: bool,
+) needs { std.sys.Clock } fails { lealone.common.DbError } {
+    if std.BTreeSet.contains(e.ephemeral_txs, tx_id) { return }
+    let lk = overlay_key(map_id, key)
+    let timer = std.time.Timer.start()
+    let waiting = true
+    while waiting {
+        let holder: Option<u64> = std.BTreeMap.get_cloned(e.write_locks, lk.clone())
+        match holder {
+            .Some(h) => {
+                if h != tx_id {
+                    release_tx_waits(mut e, tx_id)
+                    if wait_reaches(e, h, tx_id, 16u64) {
+                        fail lealone.common.timeout("deadlock detected")
+                    }
+                    std.BTreeMap.insert(mut e.wait_locks, lk.clone(), tx_id)
+                    if async_retry {
+                        fail lealone.common.timeout("Lock wait retry")
+                    }
+                    if timeout_ms == 0u64 || timer.elapsed_ms() >= timeout_ms {
+                        fail lealone.common.timeout("Timeout trying to lock table")
+                    }
+                    std.time.sleep(std.time.nanos(10_000_000u64))
+                } else {
+                    release_tx_waits(mut e, tx_id)
+                    std.BTreeMap.insert(mut e.write_locks, lk.clone(), tx_id)
+                    return ()
+                }
+            },
+            .None => {
+                release_tx_waits(mut e, tx_id)
+                std.BTreeMap.insert(mut e.write_locks, lk.clone(), tx_id)
+                return ()
+            },
+        }
+    }
+}
+
+pub fn AOTransactionEngine.clear_wait_locks(mut e: AOTransactionEngine, tx_id: u64) -> () {
+    release_tx_waits(mut e, tx_id)
+}
+
+pub fn AOTransactionEngine.try_acquire_lock(
+    mut e: AOTransactionEngine,
+    map_id: u64,
+    key: lealone.common.Value,
+    tx_id: u64,
+) -> bool {
+    if std.BTreeSet.contains(e.ephemeral_txs, tx_id) { return true }
+    let lk = overlay_key(map_id, key)
+    match std.BTreeMap.get_cloned(e.write_locks, lk.clone()) {
+        .Some(holder) => if holder != tx_id { return false },
+        .None => {},
+    }
+    release_tx_waits(mut e, tx_id)
+    std.BTreeMap.insert(mut e.write_locks, lk, tx_id)
+    true
+}
+
+fn release_tx_locks(mut e: AOTransactionEngine, tx_id: u64) {
+    if std.BTreeSet.contains(e.ephemeral_txs, tx_id) {
+        std.BTreeMap.clear(mut e.write_locks)
+        std.BTreeMap.clear(mut e.wait_locks)
+        return ()
+    }
+    release_tx_waits(mut e, tx_id)
+    let entries = std.BTreeMap.entries_cloned(e.write_locks)
+    let drop_keys: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..entries.len() {
+        if entries[i].1 == tx_id { drop_keys.push(entries[i].0.clone()) }
+    }
+    for i in 0..drop_keys.len() {
+        let _ = std.BTreeMap.remove(mut e.write_locks, drop_keys[i].clone())
+    }
+}
+
+fn discard_staged_key(mut e: AOTransactionEngine, map_id: u64, key: lealone.common.Value, tx_id: u64) {
+    if map_id >= e.version_maps.len() { return }
+    let chain = match e.version_maps[map_id].get_cloned(key.clone()) {
+        .Some(c) => c,
+        .None => return,
+    }
+    let nc = TransactionalValue.new()
+    let mut_changed = false
+    for vi in 0..chain.versions.len() {
+        let v = chain.versions[vi].clone()
+        if v.tx_id == tx_id && v.commit_id == 0u64 {
+            mut_changed = true
+        } else {
+            nc.push(v)
+        }
+    }
+    if mut_changed { let _ = e.version_maps[map_id].put(key.clone(), nc) }
+}
+
+fn remove_one_staged_key(mut e: AOTransactionEngine, map_id: u64, key: lealone.common.Value, tx_id: u64) {
+    if map_id >= e.version_maps.len() { return }
+    let chain = match e.version_maps[map_id].get_cloned(key.clone()) {
+        .Some(c) => c,
+        .None => return,
+    }
+    let n = chain.versions.len()
+    let remove_idx = 0u64
+    let has = false
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let v = chain.versions[i].clone()
+        if v.tx_id == tx_id && v.commit_id == 0u64 {
+            remove_idx = i
+            has = true
+            break
+        }
+    }
+    if has {
+        let nc = TransactionalValue.new()
+        for vi in 0..n {
+            if vi != remove_idx { nc.push(chain.versions[vi].clone()) }
+        }
+        let _ = e.version_maps[map_id].put(key.clone(), nc)
+    }
+}
+
+fn commit_staged_version(
+    mut e: AOTransactionEngine,
+    map_id: u64,
+    move key: lealone.common.Value,
+    tx_id: u64,
+    commit_ts: u64,
+    move value: Option<lealone.common.Value>,
+) fails { lealone.common.DbError } {
+    discard_staged_key(mut e, map_id, key.clone(), tx_id)
+    e.apply_version(map_id, move key, tx_id, commit_ts, move value)?
+}
+
+fn refresh_tx_locks(mut e: AOTransactionEngine, tx: AOTransaction) {
+    let active: Vec<lealone.common.Value> = Vec.new()
+    let ops = tx.ops()
+    for i in 0..ops.len() {
+        match ops[i].clone() {
+            TxOp.Put { map_id, key, .. } => active.push(overlay_key(map_id, key)),
+            TxOp.Delete { map_id, key } => active.push(overlay_key(map_id, key)),
+        }
+    }
+    let entries = std.BTreeMap.entries_cloned(e.write_locks)
+    let drops: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..entries.len() {
+        if entries[i].1 == tx.id {
+            let lk = entries[i].0.clone()
+            let found = false
+            for j in 0..active.len() {
+                if active[j] == lk { found = true }
+            }
+            if !found { drops.push(lk) }
+        }
+    }
+    for i in 0..drops.len() {
+        let _ = std.BTreeMap.remove(mut e.write_locks, drops[i].clone())
+    }
+}
+
+pub fn AOTransactionEngine.rollback_to_savepoint(
+    mut e: AOTransactionEngine,
+    mut tx: AOTransaction,
+    target: u64,
+) fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.constraint("Transaction is closed") }
+    let ops = tx.ops()
+    if target < ops.len() {
+        let i = ops.len()
+        while i > target {
+            i -= 1u64
+            match ops[i].clone() {
+                TxOp.Put { map_id, key, .. } => remove_one_staged_key(mut e, map_id, key, tx.id),
+                TxOp.Delete { map_id, key } => remove_one_staged_key(mut e, map_id, key, tx.id),
+            }
+        }
+    }
+    tx.rollback_ops(target)
+    release_tx_waits(mut e, tx.id)
+    refresh_tx_locks(mut e, tx)
+}
+
+pub fn AOTransactionEngine.commit(mut e: AOTransactionEngine, mut tx: AOTransaction) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    tx.status = TxStatus.Committing
+    let ops = tx.take_ops()
+    let had_staged = std.BTreeSet.contains(e.staged_txs, tx.id)
+    if e.config.persist {
+        let redo_ops = txops_to_redo(ops)
+        let log_id = e.log.append(tx.id, redo_ops.clone())
+        e.storage.save_catalog()?
+        let frame = lealone.aote.encode_wal_frame(log_id, tx.id, redo_ops)
+        if e.config.async_log_sync && e.config.log_sync_type == "periodic" {
+            for bi in 0..frame.len() { e.pending_wal.push(frame[bi]) }
+            e.pending_wal_records += 1u64
+        } else {
+            lealone.aote.append_wal_raw(e.config, frame.view_of())?
+            if e.config.log_sync_type == "instant" {
+                let _ = e.log.sync()
+            }
+        }
+    } else {
+        let _ = e.log.append(tx.id, Vec.new())
+    }
+    let commit_ts = e.next_commit_ts
+    e.next_commit_ts += 1u64
+    let n = ops.len()
+    ops.reverse()
+    let applied = 0u64
+    while applied < n {
+        match ops.try_pop() {
+            .Some(op) => match op {
+                TxOp.Put { map_id, key, value } => {
+                    if had_staged {
+                        commit_staged_version(mut e, map_id, move key, tx.id, commit_ts, Option.Some(move value))?
+                    } else {
+                        e.apply_version(map_id, move key, tx.id, commit_ts, .Some(move value))?
+                    }
+                },
+                TxOp.Delete { map_id, key } => {
+                    if had_staged {
+                        commit_staged_version(mut e, map_id, move key, tx.id, commit_ts, Option.None)?
+                    } else {
+                        e.apply_version(map_id, move key, tx.id, commit_ts, .None)?
+                    }
+                },
+            },
+            .None => break,
+        }
+        applied += 1u64
+    }
+    if had_staged { let _ = std.BTreeSet.remove(mut e.staged_txs, tx.id) }
+    release_tx_locks(mut e, tx.id)
+    let _ = std.BTreeSet.remove(mut e.ephemeral_txs, tx.id)
+    let slot = tx.scheduler_id % e.scheduler_count
+    let _ = e.managers[slot].remove(tx.id)
+    tx.commit_ts = commit_ts
+    tx.status = TxStatus.Committed
+    tx.clear_ops()
+    if n > 0u64 {
+        e.dirty_memory += n
+        if e.dirty_memory >= 32768u64 && e.before_checkpoint_error is Option.None {
+            e.dirty_memory = 0u64
+            let _ = e.log.checkpoint()
+        }
+    }
+}
+
+fn AOTransactionEngine.apply_version(
+    mut e: AOTransactionEngine,
+    map_id: u64,
+    move key: lealone.common.Value,
+    tx_id: u64,
+    commit_ts: u64,
+    move value: Option<lealone.common.Value>,
+) fails { lealone.common.DbError } {
+    while e.version_maps.len() <= map_id {
+        e.version_maps.push(lealone.aose.BTreeMap.new<lealone.common.Value, TransactionalValue>("versions"))
+    }
+    if e.config.persist {
+        match value.clone() {
+            .Some(v) => e.storage.put(map_id, key.clone(), v)?,
+            .None => { let _ = e.storage.remove(map_id, key.clone())? },
+        }
+    }
+    let chain = match e.version_maps[map_id].get_cloned(key) {
+        .Some(c) => c,
+        .None => TransactionalValue.new(),
+    }
+    chain.push(TxVersion { tx_id, commit_id: commit_ts, value: move value })
+    let _ = e.version_maps[map_id].put(move key, chain)
+}
+
+fn discard_staged_tx(mut e: AOTransactionEngine, tx_id: u64, ops: Vec<TxOp>) {
+    for i in 0..ops.len() {
+        match ops[i].clone() {
+            TxOp.Put { map_id, key, .. } => discard_staged_key(mut e, map_id, key, tx_id),
+            TxOp.Delete { map_id, key } => discard_staged_key(mut e, map_id, key, tx_id),
+        }
+    }
+}
+
+pub fn AOTransactionEngine.async_commit(mut e: AOTransactionEngine, mut tx: AOTransaction) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    AOTransactionEngine.commit(mut e, mut tx)?
+    tx.commit_ts
+}
+
+pub fn AOTransactionEngine.remove_storage_map(mut e: AOTransactionEngine, map: AOTransactionMap) {
+    if map.map_id < e.version_maps.len() { lealone.aose.BTreeMap.clear(mut e.version_maps[map.map_id]) }
+    lealone.aose.AOStorage.remove_map(mut e.storage, map.map_id)
+}
+
+pub fn AOTransactionEngine.clear_storage_map(mut e: AOTransactionEngine, map: AOTransactionMap) {
+    if map.map_id < e.version_maps.len() { lealone.aose.BTreeMap.clear(mut e.version_maps[map.map_id]) }
+    lealone.aose.AOStorage.clear_map(mut e.storage, map.map_id)
+}
+
+pub fn AOTransactionEngine.get_lockable_value(
+    e: AOTransactionEngine,
+    map: AOTransactionMap,
+    key: lealone.common.Value,
+) -> TransactionalValue {
+    if map.map_id < e.version_maps.len() {
+        match e.version_maps[map.map_id].get_cloned(key) {
+            .Some(v) => return v,
+            .None => {},
+        }
+    }
+    TransactionalValue.new()
+}
+
+pub fn AOTransactionEngine.async_commit_with_callback(
+    mut e: AOTransactionEngine,
+    mut tx: AOTransaction,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if tx.status is TxStatus.Open {
+        let _ = AOTransactionEngine.commit(mut e, mut tx)?
+    }
+    true
+}
+
+pub fn AOTransaction.async_commit_complete(tx: AOTransaction) -> bool {
+    let _ = tx
+    false
+}
+
+pub fn AOTransactionEngine.rollback(mut e: AOTransactionEngine, mut tx: AOTransaction) {
+    if tx.status is TxStatus.Open || tx.status is TxStatus.Committing {
+        if std.BTreeSet.contains(e.staged_txs, tx.id) {
+            discard_staged_tx(mut e, tx.id, tx.ops())
+            let _ = std.BTreeSet.remove(mut e.staged_txs, tx.id)
+        }
+        release_tx_locks(mut e, tx.id)
+        let _ = std.BTreeSet.remove(mut e.ephemeral_txs, tx.id)
+        let slot = tx.scheduler_id % e.scheduler_count
+        let _ = e.managers[slot].remove(tx.id)
+        tx.clear_ops()
+        tx.status = TxStatus.RolledBack
+    }
+}
+
+pub fn AOTransactionEngine.set_before_checkpoint_error(
+    mut e: AOTransactionEngine,
+    msg: Option<str>,
+) -> () {
+    e.before_checkpoint_error = msg.clone()
+}
+
+pub fn AOTransactionEngine.run_before_checkpoint_handler(
+    e: AOTransactionEngine,
+) -> () fails { lealone.common.DbError } {
+    match e.before_checkpoint_error.clone() {
+        Option.Some(msg) => fail lealone.common.general("before checkpoint handler failed: ${msg}"),
+        Option.None => {},
+    }
+}
+
+pub fn AOTransactionEngine.collect_dirty_memory(e: AOTransactionEngine) -> u64 {
+    e.dirty_memory
+}
+
+pub fn AOTransactionEngine.checkpoint(mut e: AOTransactionEngine) -> u64 {
+    if e.before_checkpoint_error is Option.Some(_) {
+        return e.log.checkpoint_count
+    }
+    e.dirty_memory = 0u64
+    e.log.checkpoint()
+}
+
+pub fn AOTransactionEngine.checkpoint_persistent(mut e: AOTransactionEngine) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if e.before_checkpoint_error is Option.Some(_) {
+        return e.log.checkpoint_count
+    }
+    if e.config.persist {
+        let _ = e.flush_pending_wal()?
+        e.storage.save()?
+        lealone.aote.clear_wal(e.config)?
+    }
+    e.dirty_memory = 0u64
+    e.log.checkpoint()
+}
+
+pub fn AOTransactionEngine.pending_wal_bytes(e: AOTransactionEngine) -> u64 {
+    e.pending_wal.len()
+}
+
+pub fn AOTransactionEngine.pending_wal_record_count(e: AOTransactionEngine) -> u64 {
+    e.pending_wal_records
+}
+
+pub fn AOTransactionEngine.flush_pending_wal(mut e: AOTransactionEngine) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if e.pending_wal.len() == 0u64 { return 0u64 }
+    let pending = e.pending_wal.clone()
+    let records = e.pending_wal_records
+    lealone.aote.append_wal_raw(e.config, pending.view_of())?
+    e.pending_wal = Vec.new()
+    e.pending_wal_records = 0u64
+    e.wal_flush_count += 1u64
+    let _ = e.log.sync()
+    records
+}
+
+pub fn AOTransactionEngine.poll_log_sync(mut e: AOTransactionEngine, elapsed_ms: u64) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if e.config.async_log_sync && e.config.log_sync_type == "periodic" && e.pending_wal.len() > 0u64 && elapsed_ms >= e.config.loop_interval_ms {
+        return e.flush_pending_wal()?
+    }
+    0u64
+}
+
+pub fn AOTransactionEngine.sync_log(mut e: AOTransactionEngine) -> u64 {
+    e.log.sync()
+}
+
+fn engine_collect_visible(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map_id: u64,
+    raw: Vec<(lealone.common.Value, TransactionalValue)>,
+) -> Vec<(lealone.common.Value, lealone.common.Value)> {
+    let out: Vec<(lealone.common.Value, lealone.common.Value)> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let key = raw[i].0.clone()
+        let chain = raw[i].1.clone()
+        let visible = match tx.own_write(map_id, key.clone()) {
+            .Some(v) => v,
+            .None => chain.visible(tx.id, tx.read_ts, tx_effective_isolation(tx)),
+        }
+        match visible {
+            Option.Some(v) => out.push((key, v)),
+            Option.None => {},
+        }
+    }
+    out
+}
+
+fn engine_value_prefix_match(key: lealone.common.Value, prefix: Vec<lealone.common.Value>) -> bool {
+    match key {
+        lealone.common.Value.Array(parts) => {
+            if parts.len() < prefix.len() { return false }
+            for i in 0..prefix.len() {
+                if parts[i] != prefix[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn engine_value_in_bounds(
+    key: lealone.common.Value,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> bool {
+    match lo {
+        std.Bound.Unbounded => {},
+        std.Bound.Included { value } => if std.Ord.cmp(key.clone(), value.clone()) is std.Ordering.Less { return false },
+        std.Bound.Excluded { value } => if std.Ord.cmp(key.clone(), value.clone()) is std.Ordering.Less || std.Ord.cmp(key.clone(), value) is std.Ordering.Equal { return false },
+    }
+    match hi {
+        std.Bound.Unbounded => {},
+        std.Bound.Included { value } => if std.Ord.cmp(key.clone(), value.clone()) is std.Ordering.Greater { return false },
+        std.Bound.Excluded { value } => if std.Ord.cmp(key.clone(), value.clone()) is std.Ordering.Greater || std.Ord.cmp(key.clone(), value) is std.Ordering.Equal { return false },
+    }
+    true
+}
+
+fn engine_append_overlay_prefix(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map_id: u64,
+    prefix: Vec<lealone.common.Value>,
+    mut out: Vec<(lealone.common.Value, lealone.common.Value)>,
+) -> () {
+    let oentries = std.BTreeMap.entries_cloned(tx.overlay)
+    for i in 0..oentries.len() {
+        match oentries[i].0.clone() {
+            lealone.common.Value.Array(parts) => {
+                if parts.len() >= 2u64 {
+                    match parts[0u64].clone() {
+                        lealone.common.Value.Int(mid) => {
+                            if mid == map_id.to_i64() {
+                                let key = parts[1u64].clone()
+                                if engine_value_prefix_match(key.clone(), prefix.clone())
+                                    && !(map_id < e.version_maps.len() && e.version_maps[map_id].contains(key.clone())) {
+                                    match oentries[i].1.clone() {
+                                        Option.Some(v) => out.push((key, v)),
+                                        Option.None => {},
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn engine_append_overlay_bounds(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map_id: u64,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+    mut out: Vec<(lealone.common.Value, lealone.common.Value)>,
+) -> () {
+    let oentries = std.BTreeMap.entries_cloned(tx.overlay)
+    for i in 0..oentries.len() {
+        match oentries[i].0.clone() {
+            lealone.common.Value.Array(parts) => {
+                if parts.len() >= 2u64 {
+                    match parts[0u64].clone() {
+                        lealone.common.Value.Int(mid) => {
+                            if mid == map_id.to_i64() {
+                                let key = parts[1u64].clone()
+                                if engine_value_in_bounds(key.clone(), lo.clone(), hi.clone())
+                                    && !(map_id < e.version_maps.len() && e.version_maps[map_id].contains(key.clone())) {
+                                    match oentries[i].1.clone() {
+                                        Option.Some(v) => out.push((key, v)),
+                                        Option.None => {},
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn AOTransactionEngine.scan_array_prefix(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    prefix: Vec<lealone.common.Value>,
+) -> Vec<(lealone.common.Value, lealone.common.Value)> {
+    let out: Vec<(lealone.common.Value, lealone.common.Value)> = Vec.new()
+    if map.map_id < e.version_maps.len() {
+        let raw = lealone.aose.BTreeMap.scan_value_array_prefix(e.version_maps[map.map_id], prefix.clone())
+        let vis = engine_collect_visible(e, tx, map.map_id, raw)
+        for i in 0..vis.len() { out.push(vis[i].clone()) }
+    }
+    engine_append_overlay_prefix(e, tx, map.map_id, prefix, mut out)
+    out
+}
+
+pub fn AOTransactionEngine.scan_array_bounds(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> Vec<(lealone.common.Value, lealone.common.Value)> {
+    let out: Vec<(lealone.common.Value, lealone.common.Value)> = Vec.new()
+    if map.map_id < e.version_maps.len() {
+        let raw = lealone.aose.BTreeMap.scan_value_array_bounds(e.version_maps[map.map_id], lo.clone(), hi.clone())
+        let vis = engine_collect_visible(e, tx, map.map_id, raw)
+        for i in 0..vis.len() { out.push(vis[i].clone()) }
+    }
+    engine_append_overlay_bounds(e, tx, map.map_id, lo, hi, mut out)
+    out
+}
+
+pub fn AOTransactionEngine.storage_len(e: AOTransactionEngine, map: AOTransactionMap) -> u64 fails { lealone.common.DbError } {
+    if !e.config.persist {
+        if map.map_id >= e.version_maps.len() { return 0u64 }
+        let cnt = 0u64
+        lealone.aose.BTreeMap.for_each(e.version_maps[map.map_id], |k: lealone.common.Value, chain: TransactionalValue| {
+            let _ = k
+            let nv = chain.versions.len()
+            if nv > 0u64 {
+                if chain.versions[nv - 1u64].value is .Some(_) { cnt += 1u64 }
+            }
+        })
+        return cnt
+    }
+    e.storage.map_len(map.map_id)?
+}
+
+pub fn AOTransactionEngine.close(mut e: AOTransactionEngine) {
+    e.storage.close()
+    e.log.running = false
+}
+
+pub fn AOTransactionEngine.for_each_visible(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    f: |move lealone.common.Value| -> () fails E,
+) fails E {
+    if std.BTreeMap.is_empty(tx.overlay) && map.map_id < e.version_maps.len() {
+        let level = tx_effective_isolation(tx)
+        lealone.aose.BTreeMap.for_each(e.version_maps[map.map_id], |k: lealone.common.Value, chain: TransactionalValue| {
+            let _ = k
+            match chain.visible(tx.id, tx.read_ts, level) {
+                Option.Some(v) => f(v)?,
+                Option.None => {},
+            }
+        })?
+        return ()
+    }
+    let entries = AOTransactionEngine.scan(e, tx, map)
+    for i in 0..entries.len() {
+        f(entries[i].1.clone())?
+    }
+    ()
+}
+
+/// Borrow each visible stored row value without cloning the row array.
+pub fn AOTransactionEngine.for_each_visible_ref(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    f: |lealone.common.Value| -> () fails E,
+) fails E {
+    if std.BTreeMap.is_empty(tx.overlay) && map.map_id < e.version_maps.len() {
+        let level = tx_effective_isolation(tx)
+        lealone.aose.BTreeMap.for_each(e.version_maps[map.map_id], |k: lealone.common.Value, chain: TransactionalValue| {
+            let _ = k
+            match chain.visible_index(tx.id, tx.read_ts, level) {
+                Option.Some(vi) => match chain.versions[vi].value {
+                    Option.Some(v) => f(v)?,
+                    Option.None => {},
+                },
+                Option.None => {},
+            }
+        })?
+        return ()
+    }
+    let entries = AOTransactionEngine.scan(e, tx, map)
+    for i in 0..entries.len() {
+        f(entries[i].1.clone())?
+    }
+    ()
+}
+
+/// Count visible entries of a map within key bounds without cloning row values.
+pub fn AOTransactionEngine.count_visible_bounds(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> u64 {
+    if std.BTreeMap.is_empty(tx.overlay) && map.map_id < e.version_maps.len() {
+        let level = tx_effective_isolation(tx)
+        let cnt = 0u64
+        lealone.aose.BTreeMap.for_each_range(e.version_maps[map.map_id], lo, hi, |k: lealone.common.Value, chain: TransactionalValue| {
+            let _ = k
+            match chain.visible_index(tx.id, tx.read_ts, level) {
+                Option.Some(vi) => {
+                    if chain.versions[vi].value is .Some(_) { cnt += 1u64 }
+                },
+                Option.None => {},
+            }
+        })
+        return cnt
+    }
+    let entries = AOTransactionEngine.scan_bounds(e, tx, map, lo, hi)
+    entries.len()
+}
+
+/// Visible entries of a map for `tx` within key bounds, in key order.
+pub fn AOTransactionEngine.scan_bounds(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> Vec<(lealone.common.Value, lealone.common.Value)> {
+    let out: Vec<(lealone.common.Value, lealone.common.Value)> = Vec.new()
+    if std.BTreeMap.is_empty(tx.overlay) {
+        if map.map_id < e.version_maps.len() {
+            let raw = lealone.aose.BTreeMap.scan_value_array_bounds(e.version_maps[map.map_id], lo.clone(), hi.clone())
+            let level = tx_effective_isolation(tx)
+            for i in 0..raw.len() {
+                let key = raw[i].0.clone()
+                let chain = raw[i].1.clone()
+                match chain.visible(tx.id, tx.read_ts, level) {
+                    Option.Some(v) => out.push((key, v)),
+                    Option.None => {},
+                }
+            }
+        }
+        return out
+    }
+    if map.map_id < e.version_maps.len() {
+        let raw = lealone.aose.BTreeMap.scan_value_array_bounds(e.version_maps[map.map_id], lo.clone(), hi.clone())
+        let vis = engine_collect_visible(e, tx, map.map_id, raw)
+        for i in 0..vis.len() { out.push((vis[i].0.clone(), vis[i].1.clone())) }
+    }
+    engine_append_overlay_bounds(e, tx, map.map_id, lo, hi, mut out)
+    // Keep deterministic primary-key order when overlay keys are present.
+    let np = out.len()
+    for i in 1..np {
+        let kp = out[i].clone()
+        let j = i
+        while j > 0u64 {
+            let ord = std.Ord.cmp(out[j - 1u64].0.clone(), kp.0.clone())
+            if !(ord is std.Ordering.Greater) { break }
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = kp
+    }
+    out
+}
+
+/// Visible entries of a map for `tx`, in key order. Deleted rows are omitted.
+pub fn AOTransactionEngine.scan(
+    e: AOTransactionEngine,
+    tx: AOTransaction,
+    map: AOTransactionMap,
+) -> Vec<(lealone.common.Value, lealone.common.Value)> {
+    let out: Vec<(lealone.common.Value, lealone.common.Value)> = Vec.new()
+    // Fast path for read-only transactions: avoid rebuilding a merged
+    // BTreeMap on every scan; the version map is already in key order.
+    if map.map_id < e.version_maps.len() && std.BTreeMap.is_empty(tx.overlay) {
+        let level = tx_effective_isolation(tx)
+        lealone.aose.BTreeMap.for_each(e.version_maps[map.map_id], |k: lealone.common.Value, chain: TransactionalValue| {
+            match chain.visible(tx.id, tx.read_ts, level) {
+                Option.Some(v) => out.push((k.clone(), v)),
+                Option.None => {},
+            }
+        })
+        return out
+    }
+    let merged = std.BTreeMap.new<lealone.common.Value, Option<lealone.common.Value>>()
+    if map.map_id < e.version_maps.len() {
+        let all = e.version_maps[map.map_id].entries()
+        let n = all.len()
+        for i in 0..n {
+            let key = all[i].0.clone()
+            let chain = all[i].1.clone()
+            let visible = match tx.own_write(map.map_id, key.clone()) {
+                .Some(v) => v,
+                .None => chain.visible(tx.id, tx.read_ts, tx_effective_isolation(tx)),
+            }
+            std.BTreeMap.insert(mut merged, key, visible)
+        }
+    }
+    // Include own uncommitted overlay keys not yet present in version chains.
+    let oentries = std.BTreeMap.entries_cloned(tx.overlay)
+    for i in 0..oentries.len() {
+        match oentries[i].0.clone() {
+            lealone.common.Value.Array(parts) => {
+                if parts.len() >= 2u64 {
+                    match parts[0u64].clone() {
+                        lealone.common.Value.Int(mid) => {
+                            if mid == map.map_id.to_i64() {
+                                std.BTreeMap.insert(mut merged, parts[1u64].clone(), oentries[i].1.clone())
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let allv = std.BTreeMap.entries_cloned(merged)
+    for i in 0..allv.len() {
+        match allv[i].1.clone() {
+            Option.Some(v) => out.push((allv[i].0.clone(), v)),
+            Option.None => {},
+        }
+    }
+    out
+}

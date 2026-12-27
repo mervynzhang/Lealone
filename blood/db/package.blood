@@ -1,0 +1,15 @@
+/// Lealone DB core: database/schema/table/index/row/session on top of AOSE + AOTE.
+Package {
+    name: "db"
+    caps: [.Fs, .Clock]
+    test_caps: [.Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "aose", caps: [.Fs] }
+        Dep { name: "aote", caps: [.Fs, .Clock] }
+    ]
+    batches: [
+        Batch { name: "db", include: ["db/*.blood"], exclude: ["db/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["db/*_tests.blood"] }
+    ]
+}

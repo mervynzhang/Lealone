@@ -1,0 +1,285 @@
+namespace lealone.sql.tests;
+
+priv fn st_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn st_count(mut db: lealone.db.Database, mut s: lealone.db.Session, table: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let r = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ${table}") ?? lealone.sql.empty_result()
+    st_text(r, 0u64, 0u64)
+}
+
+test "TRUNCATE TABLE clears rows indexes and is transactionally rollbackable" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("stmt1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, f2 INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 3), (2, 1), (3, 2)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX t_idx ON t(f2)")?
+        lealone.sql.execute(mut db, mut s, "TRUNCATE TABLE t")?
+        assert st_count(mut db, mut s, "t".clone()) == "0"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (4, 9)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE f2 = 9")?
+        assert st_text(r, 0u64, 0u64) == "4"
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (5, 5)")?
+        let tr = lealone.sql.execute(mut db, mut s, "TRUNCATE TABLE t")?
+        assert st_count(mut db, mut s, "t".clone()) == "0"
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert st_count(mut db, mut s, "t".clone()) == "1"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (6, 6)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (7, 7)")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert st_count(mut db, mut s, "t".clone()) == "2"
+        lealone.sql.execute(mut db, mut s, "TRUNCATE TABLE IF EXISTS missing_table")?
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "TRUNCATE TABLE missing_table")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "SET AUTOCOMMIT and SAVEPOINT rollback release" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("stmt2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE tx (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert st_count(mut db, mut s, "tx".clone()) == "0"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (3, 'c')")?
+        lealone.sql.execute(mut db, mut s, "SAVEPOINT sp1")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (4, 'd')")?
+        lealone.sql.execute(mut db, mut s, "SAVEPOINT sp2")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (5, 'e')")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK TO SAVEPOINT sp1")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id FROM tx WHERE id >= 3")?
+        assert r.rows.len() == 1u64
+        assert st_text(r, 0u64, 0u64) == "3"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (4, 'new')")?
+        lealone.sql.execute(mut db, mut s, "RELEASE SAVEPOINT sp1")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        assert st_count(mut db, mut s, "tx".clone()) == "3"
+        let bad_sp = try {
+            lealone.sql.execute(mut db, mut s, "SAVEPOINT outside")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_sp
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tx VALUES (6, 'f')")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        assert st_count(mut db, mut s, "tx".clone()) == "4"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "ALTER USER RENAME updates login grants and persistence" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-alter-user-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("alteruser", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE docs (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO docs VALUES (1, 'ok')")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER test1 PASSWORD 'test'")?
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON TABLE docs TO test1")?
+        lealone.sql.execute(mut db, mut s, "ALTER USER test1 RENAME TO test2")?
+        assert db.user_count() == 1u64 && db.grant_count() == 1u64
+        let old_login = try {
+            let _ = db.login_session("test1".clone(), "test".clone())?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert old_login
+        let su = db.login_session("test2".clone(), "test".clone())?
+        let r = lealone.sql.execute(mut db, mut su, "SELECT v FROM docs WHERE id = 1")?
+        assert st_text(r, 0u64, 0u64) == "ok"
+        db.close_session(mut su)
+        lealone.sql.execute(mut db, mut s, "CREATE USER test3 PASSWORD 'p3'")?
+        let dup = try {
+            lealone.sql.execute(mut db, mut s, "ALTER USER test3 RENAME TO test2")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "ALTER USER nobody RENAME TO someone")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("alteruser", cfg)?
+        assert db2.user_count() == 2u64
+        let su2 = db2.login_session("test2".clone(), "test".clone())?
+        let r2 = lealone.sql.execute(mut db2, mut su2, "SELECT v FROM docs WHERE id = 1")?
+        assert st_text(r2, 0u64, 0u64) == "ok"
+        db2.close_session(mut su2)
+        db2.close()
+    }
+}
+
+test "session variables SET and SELECT substitution" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("stmt3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE vt (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO vt VALUES (1, 'a'), (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "SET @v1 1")?
+        lealone.sql.execute(mut db, mut s, "SET @v2 TO 2")?
+        lealone.sql.execute(mut db, mut s, "SET @v3 = 3")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT @v1, @v2, @v3")?
+        assert r.rows.len() == 1u64
+        assert st_text(r.clone(), 0u64, 0u64) == "1"
+        assert st_text(r.clone(), 0u64, 1u64) == "2"
+        assert st_text(r, 0u64, 2u64) == "3"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT @v1 + 10 AS x")?
+        assert st_text(r2, 0u64, 0u64) == "11"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT name FROM vt WHERE id = @v2")?
+        assert st_text(r3, 0u64, 0u64) == "b"
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT @missingVar")?
+        assert r4.rows[0u64].values[0].is_null()
+        lealone.sql.execute(mut db, mut s, "SET @str = 'hello world'")?
+        let r5 = lealone.sql.execute(mut db, mut s, "SELECT @str")?
+        assert st_text(r5, 0u64, 0u64) == "hello world"
+        lealone.sql.execute(mut db, mut s, "SET @v1 5")?
+        let r6 = lealone.sql.execute(mut db, mut s, "SELECT @v1")?
+        assert st_text(r6, 0u64, 0u64) == "5"
+        let ra = lealone.sql.execute(mut db, mut s, "SELECT @v1 := 7")?
+        assert st_text(ra, 0u64, 0u64) == "7"
+        let r7 = lealone.sql.execute(mut db, mut s, "SELECT @v1")?
+        assert st_text(r7, 0u64, 0u64) == "7"
+        let rb = lealone.sql.execute(mut db, mut s, "SELECT @v2 := @v1 + 1")?
+        assert st_text(rb, 0u64, 0u64) == "8"
+        let r8 = lealone.sql.execute(mut db, mut s, "SELECT @v2")?
+        assert st_text(r8, 0u64, 0u64) == "8"
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "SET @empty =")?
+            false
+        } catch {
+            lealone.common.DbError.Syntax { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "ROWNUM pseudo column and EXPLAIN output" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("stmt4", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE rn (pk TEXT PRIMARY KEY, f1 TEXT, f2 INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO rn VALUES ('01', 'a1', 10), ('02', 'a2', 50), ('03', 'a3', 30)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT ROWNUM, pk FROM rn")?
+        assert r.rows.len() == 3u64
+        assert st_text(r.clone(), 0u64, 0u64) == "1"
+        assert st_text(r.clone(), 1u64, 0u64) == "2"
+        assert st_text(r, 2u64, 0u64) == "3"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER(), pk FROM rn")?
+        assert st_text(r2, 0u64, 0u64) == "1"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT ROWNUM AS rn, pk FROM rn")?
+        assert r3.columns[0] == "rn"
+        let e1 = lealone.sql.execute(mut db, mut s, "EXPLAIN SELECT * FROM rn WHERE f2 > 10")?
+        assert e1.columns.len() == 1u64 && e1.columns[0] == "PLAN"
+        let plan = st_text(e1, 0u64, 0u64)
+        assert plan.starts_with("EXPLAIN SELECT") && plan.contains("FROM rn")
+        let e2 = lealone.sql.execute(mut db, mut s, "EXPLAIN ANALYZE DELETE FROM rn WHERE pk = '01'")?
+        let plan2 = st_text(e2, 0u64, 0u64)
+        assert plan2.starts_with("EXPLAIN ANALYZE DELETE") && plan2.contains("changes=1")
+        let rc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM rn")?
+        assert st_text(rc, 0u64, 0u64) == "2"
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "EXPLAIN")?
+            false
+        } catch {
+            lealone.common.DbError.Syntax { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "TransactionStatementTest autocommit savepoints and async commit rollback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("txstmt_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "drop table IF EXISTS TransactionStatementTest")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS TransactionStatementTest(id int, name varchar(4))")?
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(1, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(1, 'b1')")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let c0 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM TransactionStatementTest")?
+        assert st_text(c0, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(2, 'a2')")?
+        lealone.sql.execute(mut db, mut s, "SAVEPOINT sp1")?
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(3, 'a3')")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK TO SAVEPOINT sp1")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM TransactionStatementTest where id=2")?
+        assert st_text(c2, 0u64, 0u64) == "1"
+        let c3 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM TransactionStatementTest where id=3")?
+        assert st_text(c3, 0u64, 0u64) == "0"
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(3, 'a3')")?
+        let conn = lealone.client.JdbcDriver.open("jdbc:lealone:embed:txstmt_java".clone())?
+        assert lealone.common.AsyncResult.is_ok(lealone.client.JdbcConnection.rollback_async(conn.clone()))
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let c3b = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM TransactionStatementTest where id=3")?
+        assert st_text(c3b, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(3, 'a3')")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "SAVEPOINT mySavepoint")?
+        lealone.sql.execute(mut db, mut s, "insert into TransactionStatementTest(id, name) values(4, 'a4')")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK TO SAVEPOINT mySavepoint")?
+        assert lealone.common.AsyncResult.is_ok(lealone.client.JdbcConnection.commit_async(conn.clone()))
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        let c3c = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM TransactionStatementTest where id=3")?
+        assert st_text(c3c, 0u64, 0u64) == "1"
+        let c4 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM TransactionStatementTest where id=4")?
+        assert st_text(c4, 0u64, 0u64) == "0"
+
+        let conn2 = lealone.client.JdbcDriver.open("jdbc:lealone:embed:txstmt_java".clone())?
+        lealone.client.JdbcConnection.close(mut conn2)
+        let closed = lealone.client.JdbcConnection.commit_async(conn2.clone())
+        assert lealone.common.AsyncResult.is_error(closed)
+        let closed2 = lealone.client.JdbcConnection.rollback_async(conn2)
+        assert lealone.common.AsyncResult.is_error(closed2)
+        lealone.client.JdbcConnection.close(mut conn)
+        db.close_session(mut s)
+        db.close()
+    }
+}

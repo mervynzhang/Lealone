@@ -1,0 +1,46 @@
+namespace lealone.slt.tests;
+
+test "SLT statement failure turns gate red" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-slt-gate-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "gate_statement.test".clone())
+        let script = "statement ok\ncreate table gs_t(id int primary key, v int)\n\n# failing statement must be gated\nstatement ok\ninsert into gs_no_such_table values(1)\n\nquery I\nselect 1\n----\n1\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let r = lealone.slt.SltRunner.run_file(file.clone(), "gate_statement.test".clone(), "slt_gate_stmt_${std.sys.Clock.now()}")
+        assert r.failures.len() > 0u64
+        assert r.q_total == 1i64 && r.q_pass == 1i64
+        assert r.stmt_ok_pass == 1i64 && r.stmt_ok_fail == 1i64
+        let has_statement_failure = false
+        for i in 0..r.failures.len() {
+            let f = r.failures[i].clone()
+            if f.kind == "statement" {
+                has_statement_failure = true
+                assert lealone.slt.Failure.gated(f.clone())
+            }
+        }
+        assert has_statement_failure
+        let results: Vec<lealone.slt.FileResult> = Vec.new()
+        results.push(r.clone())
+        let baseline = lealone.slt.Baseline.new()
+        lealone.slt.SltBaseline.classify(mut results, baseline)
+        assert results[0].gated_fail > 0i64
+        assert results[0].delta > 0i64
+    }
+}
+
+test "SLT runner records query value and exception failures" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-slt-query-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "query_fail.test".clone())
+        let script = "statement ok\ncreate table q_t(id int primary key)\n\nquery I\nselect 99\n----\n1\n\nquery I\nselect id from missing_table\n----\n1\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let r = lealone.slt.SltRunner.run_file(file.clone(), "query_fail.test".clone(), "slt_query_fail_${std.sys.Clock.now()}")
+        assert r.q_total == 2i64 && r.q_fail == 2i64 && r.q_pass == 0i64
+        assert r.failures.len() == 2u64
+        assert r.failures[0].kind == "query" && r.failures[0].subtype == "value"
+        assert r.failures[1].kind == "query" && r.failures[1].subtype == "exception"
+        assert r.q_value == 1i64 && r.q_exception == 1i64
+    }
+}

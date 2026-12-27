@@ -1,0 +1,20 @@
+namespace lealone.fs.tests;
+
+test "FilePath nio and file schemes resolve existing files" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-fs-fp-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "lealone-test.sql".clone())
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str("select 1;").view_of())?
+        let fpNio = lealone.fs.FilePath.get("nio:${file}")
+        let fpFile = lealone.fs.FilePath.get("file:${file}")
+        assert fpNio.scheme == "nio" && fpFile.scheme == "file"
+        assert fpNio.path == file && fpFile.path == file
+        assert lealone.fs.FilePath.exists(fpNio.clone())
+        assert lealone.fs.FilePath.exists(fpFile.clone())
+        let missing = lealone.fs.FilePath.get("file:${file}.missing")
+        assert !lealone.fs.FilePath.exists(missing)
+        let plain = lealone.fs.FilePath.get(file.clone())
+        assert plain.scheme == "file" && plain.path == file
+    }
+}

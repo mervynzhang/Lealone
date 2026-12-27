@@ -1,0 +1,66 @@
+namespace lealone.sql.tests;
+
+test "COMMENT ON TABLE COLUMN ROLE metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("comment1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS CommentTest (f1 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS myrole")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON COLUMN CT.MAIN.CommentTest.f1 IS 'column comment'")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON TABLE MAIN.CommentTest IS 'table comment'")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON ROLE myrole IS 'role comment'")?
+        assert lealone.db.Database.comment_text(db, "TABLE".clone(), "CommentTest".clone()) == Option.Some("table comment")
+        assert lealone.db.Database.comment_text(db, "COLUMN".clone(), "CommentTest.f1".clone()) == Option.Some("column comment")
+        assert lealone.db.Database.comment_text(db, "ROLE".clone(), "myrole".clone()) == Option.Some("role comment")
+        assert db.find_comment("table".clone(), "commenttest".clone()) is .Some(_)
+        // Replace existing comment text.
+        lealone.sql.execute(mut db, mut s, "COMMENT ON TABLE CommentTest IS 'table comment 2'")?
+        assert lealone.db.Database.comment_text(db, "TABLE".clone(), "CommentTest".clone()) == Option.Some("table comment 2")
+        assert lealone.db.Database.comment_count(db) == 3u64
+        // COMMENT ... IS NULL removes the comment.
+        lealone.sql.execute(mut db, mut s, "COMMENT ON ROLE myrole IS NULL")?
+        assert db.find_comment("ROLE".clone(), "myrole".clone()) is .None
+        assert lealone.db.Database.comment_count(db) == 2u64
+        // Invalid targets fail with NotFound.
+        let bad1 = try { lealone.sql.execute(mut db, mut s, "COMMENT ON TABLE missing_tbl IS 'x'")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        let bad2 = try { lealone.sql.execute(mut db, mut s, "COMMENT ON COLUMN CommentTest.missing_col IS 'x'")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        let bad3 = try { lealone.sql.execute(mut db, mut s, "COMMENT ON ROLE missing_role IS 'x'")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert bad1 && bad2 && bad3
+        db.close()
+    }
+}
+
+test "COMMENT metadata persists and participates in DDL rollback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-comment-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("comment2", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY)")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON TABLE t IS 'old table'")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON COLUMN t.id IS 'old col'")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON ROLE r IS 'old role'")?
+        // Rollback restores previous comment metadata.
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON TABLE t IS 'new table'")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON ROLE r IS NULL")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert lealone.db.Database.comment_text(db, "TABLE".clone(), "t".clone()) == Option.Some("old table")
+        assert lealone.db.Database.comment_text(db, "ROLE".clone(), "r".clone()) == Option.Some("old role")
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("comment2", cfg.clone())?
+        assert lealone.db.Database.comment_text(db2, "TABLE".clone(), "t".clone()) == Option.Some("old table")
+        assert lealone.db.Database.comment_text(db2, "COLUMN".clone(), "t.id".clone()) == Option.Some("old col")
+        assert lealone.db.Database.comment_text(db2, "ROLE".clone(), "r".clone()) == Option.Some("old role")
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "COMMENT ON ROLE r IS NULL")?
+        db2.close_session(mut s2)
+        db2.close()
+        let db3 = lealone.db.Database.open_persistent("comment2", cfg)?
+        assert db3.find_comment("ROLE".clone(), "r".clone()) is .None
+        assert lealone.db.Database.comment_text(db3, "TABLE".clone(), "t".clone()) == Option.Some("old table")
+        db3.close()
+    }
+}

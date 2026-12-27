@@ -1,0 +1,213 @@
+/// Typed database errors. Java's unchecked DbException becomes a Blood `fails { DbError }`.
+namespace lealone.common;
+
+@derive(std.Eq, std.Show)
+pub enum DbError {
+    General { msg: str },
+    Syntax { msg: str },
+    NotFound { msg: str },
+    Duplicate { msg: str },
+    Constraint { msg: str },
+    Io { msg: str },
+    Timeout { msg: str },
+    Closed,
+    Unsupported { msg: str },
+    Corrupt { msg: str },
+    DatabaseNotFound { msg: str },
+    FunctionNotFound { msg: str },
+    DataConversion { msg: str },
+    NumericRange { msg: str },
+    ValueTooLong { msg: str },
+    InvalidDatetime { msg: str },
+    DivisionByZero { msg: str },
+    TableExists { msg: str },
+    ColumnNotFound { msg: str },
+    ColumnContainsNull { msg: str },
+    ColumnPartOfIndex { msg: str },
+}
+
+pub fn general(msg: str) -> DbError {
+    DbError.General { msg: msg.clone() }
+}
+
+pub fn syntax(msg: str) -> DbError {
+    DbError.Syntax { msg: msg.clone() }
+}
+
+pub fn not_found(msg: str) -> DbError {
+    DbError.NotFound { msg: msg.clone() }
+}
+
+pub fn duplicate(msg: str) -> DbError {
+    DbError.Duplicate { msg: msg.clone() }
+}
+
+pub fn constraint(msg: str) -> DbError {
+    DbError.Constraint { msg: msg.clone() }
+}
+
+pub fn io(msg: str) -> DbError {
+    DbError.Io { msg: msg.clone() }
+}
+
+pub fn timeout(msg: str) -> DbError {
+    DbError.Timeout { msg: msg.clone() }
+}
+
+pub fn unsupported(msg: str) -> DbError {
+    DbError.Unsupported { msg: msg.clone() }
+}
+
+pub fn corrupt(msg: str) -> DbError {
+    DbError.Corrupt { msg: msg.clone() }
+}
+
+pub fn database_not_found(msg: str) -> DbError {
+    DbError.DatabaseNotFound { msg: msg.clone() }
+}
+
+pub fn function_not_found(msg: str) -> DbError {
+    DbError.FunctionNotFound { msg: msg.clone() }
+}
+
+pub fn data_conversion(msg: str) -> DbError {
+    DbError.DataConversion { msg: msg.clone() }
+}
+
+pub fn numeric_range(msg: str) -> DbError {
+    DbError.NumericRange { msg: msg.clone() }
+}
+
+pub fn value_too_long(msg: str) -> DbError {
+    DbError.ValueTooLong { msg: msg.clone() }
+}
+
+pub fn invalid_datetime(msg: str) -> DbError {
+    DbError.InvalidDatetime { msg: msg.clone() }
+}
+
+pub fn division_by_zero(msg: str) -> DbError {
+    DbError.DivisionByZero { msg: msg.clone() }
+}
+
+pub fn table_exists(msg: str) -> DbError {
+    DbError.TableExists { msg: msg.clone() }
+}
+
+pub fn column_not_found(msg: str) -> DbError {
+    DbError.ColumnNotFound { msg: msg.clone() }
+}
+
+pub fn column_contains_null(msg: str) -> DbError {
+    DbError.ColumnContainsNull { msg: msg.clone() }
+}
+
+pub fn column_part_of_index(msg: str) -> DbError {
+    DbError.ColumnPartOfIndex { msg: msg.clone() }
+}
+
+pub fn DbError.message(err: DbError) -> str {
+    match err {
+        DbError.General { msg } => msg.clone(),
+        DbError.Syntax { msg } => msg.clone(),
+        DbError.NotFound { msg } => msg.clone(),
+        DbError.Duplicate { msg } => msg.clone(),
+        DbError.Constraint { msg } => msg.clone(),
+        DbError.Io { msg } => msg.clone(),
+        DbError.Timeout { msg } => msg.clone(),
+        DbError.Closed => "closed",
+        DbError.Unsupported { msg } => msg.clone(),
+        DbError.Corrupt { msg } => msg.clone(),
+        DbError.DatabaseNotFound { msg } => msg.clone(),
+        DbError.FunctionNotFound { msg } => msg.clone(),
+        DbError.DataConversion { msg } => msg.clone(),
+        DbError.NumericRange { msg } => msg.clone(),
+        DbError.ValueTooLong { msg } => msg.clone(),
+        DbError.InvalidDatetime { msg } => msg.clone(),
+        DbError.DivisionByZero { msg } => msg.clone(),
+        DbError.TableExists { msg } => msg.clone(),
+        DbError.ColumnNotFound { msg } => msg.clone(),
+        DbError.ColumnContainsNull { msg } => msg.clone(),
+        DbError.ColumnPartOfIndex { msg } => msg.clone(),
+    }
+}
+
+/// Error code mapping mirrored from Lealone ErrorCode where needed.
+pub fn DbError.error_code(err: DbError) -> i32 {
+    match err {
+        DbError.DatabaseNotFound { .. } => 90013,
+        DbError.FunctionNotFound { .. } => 90022,
+        DbError.Syntax { .. } => 42000,
+        DbError.Duplicate { msg } => if msg.starts_with("table exists") || msg.starts_with("table already") { 42101 } else { 23505 },
+        DbError.Constraint { msg } => if msg.starts_with("NOT NULL") { 23502 } else if msg.starts_with("row column count mismatch") || msg.starts_with("value count does not match") { 21002 } else { 23000 },
+        DbError.NotFound { .. } => 42102,
+        DbError.Io { .. } => 90031,
+        DbError.Timeout { msg } => if msg.starts_with("STATEMENT_WAS_CANCELED") { 57014 } else { 50200 },
+        DbError.Closed => 90007,
+        DbError.Unsupported { .. } => 50100,
+        DbError.Corrupt { .. } => 90030,
+        DbError.General { msg } => if msg.starts_with("MAX_MEMORY_ROWS") { 90150 } else { 50000 },
+        DbError.DataConversion { .. } => 22018,
+        DbError.NumericRange { .. } => 22003,
+        DbError.ValueTooLong { .. } => 22001,
+        DbError.InvalidDatetime { .. } => 22007,
+        DbError.DivisionByZero { .. } => 22012,
+        DbError.TableExists { .. } => 42101,
+        DbError.ColumnNotFound { .. } => 42122,
+        DbError.ColumnContainsNull { .. } => 90081,
+        DbError.ColumnPartOfIndex { .. } => 90075,
+    }
+}
+
+/// SQL error codes mirrored from Lealone/H2 ErrorCode.
+pub enum ErrorCode {
+    ValueTooLong2,
+    NumericValueOutOfRange1,
+    DivisionByZero1,
+    DataConversionError1,
+    SyntaxError1,
+    ParameterNotSet1,
+    DatabaseNotFound1,
+}
+
+pub fn ErrorCode.number(c: ErrorCode) -> i32 {
+    match c {
+        ErrorCode.ValueTooLong2 => 22001,
+        ErrorCode.NumericValueOutOfRange1 => 22003,
+        ErrorCode.DivisionByZero1 => 22012,
+        ErrorCode.DataConversionError1 => 22018,
+        ErrorCode.SyntaxError1 => 42000,
+        ErrorCode.ParameterNotSet1 => 90012,
+        ErrorCode.DatabaseNotFound1 => 90013,
+    }
+}
+
+/// Java DbException.isDataException: SQL state class 22 (data exception).
+pub fn is_data_exception_code(code: i32) -> bool {
+    code >= 22000 && code < 23000
+}
+
+/// Minimal DbException equivalent for error-code classification checks.
+pub struct DbException {
+    code: Option<i32>,
+    msg: str,
+}
+
+pub fn DbException.get(c: ErrorCode) -> DbException {
+    DbException { code: Option.Some(ErrorCode.number(c)), msg: "".clone() }
+}
+
+pub fn DbException.from_code(code: i32) -> DbException {
+    DbException { code: Option.Some(code), msg: "".clone() }
+}
+
+pub fn DbException.from_general(msg: str) -> DbException {
+    DbException { code: Option.None, msg: msg.clone() }
+}
+
+pub fn DbException.is_data_exception(e: DbException) -> bool {
+    match e.code {
+        Option.Some(code) => is_data_exception_code(code),
+        Option.None => false,
+    }
+}

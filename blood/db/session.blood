@@ -1,0 +1,229 @@
+/// Session/ServerSession shape: one transaction cursor plus auto-commit lifecycle.
+namespace lealone.db;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum SessionStatus {
+    Open,
+    Closed,
+}
+
+pub struct CatalogMetaSnapshot {
+    pub constants: Vec<ConstantDef>,
+    pub schemas: Vec<SchemaDef>,
+    pub plugins: Vec<PluginDef>,
+    pub aggregates: Vec<AggregateDef>,
+    pub user_types: Vec<UserTypeDef>,
+    pub comments: Vec<CommentDef>,
+    pub views: Vec<ViewDef>,
+    pub sequences: Vec<SequenceDef>,
+    pub triggers: Vec<TriggerDef>,
+    pub services: Vec<ServiceDef>,
+    pub users: Vec<UserDef>,
+    pub grants: Vec<GrantDef>,
+    pub roles: Vec<str>,
+    pub aliases: Vec<AliasDef>,
+    pub databases: Vec<ManagedDatabase>,
+}
+
+pub enum DdlUndo {
+    CreateTable { name: str },
+    DropTable { snapshot: TableSnapshot },
+    CreateAlias { name: str },
+    DropAlias { alias: AliasDef },
+    CreateIndex { name: str, table_id: u64 },
+    DropIndex { table_id: u64, index: Index },
+    Meta { snapshot: CatalogMetaSnapshot },
+}
+
+@derive(std.Eq, std.Show)
+pub struct SavepointDef {
+    pub name: str,
+    pub op_count: u64,
+}
+
+pub struct Session {
+    pub id: u64,
+    pub user: str,
+    pub isolation: lealone.aote.IsolationLevel,
+    pub auto_commit: bool,
+    pub lock_timeout: u64,
+    pub lock_wait_retry: bool,
+    pub status: SessionStatus,
+    pub tx: lealone.aote.AOTransaction,
+    pub savepoints: Vec<SavepointDef>,
+    pub variables: Vec<(str, lealone.common.Value)>,
+    pub prepared_statements: Vec<(str, str)>,
+    pub ddl_undo: Vec<DdlUndo>,
+    pub query_statistics_enabled: bool,
+    pub query_statistics_max_entries: u64,
+    pub internal: bool,
+    pub target_db: str,
+}
+
+pub fn Database.single_user_session(db: Database) -> bool {
+    db.active_user_sessions <= 1u64
+}
+
+pub fn Database.create_session(mut db: Database) -> Session {
+    let id = db.next_session_id
+    db.next_session_id += 1u64
+    db.active_user_sessions += 1u64
+    let isolation = lealone.aote.IsolationLevel.ReadCommitted
+    let tx = db.engine.begin(isolation)
+    Session {
+        id,
+        user: "admin".clone(),
+        isolation,
+        auto_commit: true,
+        lock_timeout: 2000u64,
+        lock_wait_retry: false,
+        status: SessionStatus.Open,
+        tx,
+        savepoints: Vec.new(),
+        variables: Vec.new(),
+        prepared_statements: Vec.new(),
+        ddl_undo: Vec.new(),
+        query_statistics_enabled: false,
+        query_statistics_max_entries: 100u64,
+        internal: false,
+        target_db: "".clone(),
+    }
+}
+
+/// Engine-internal session without connection info; does not count as a user connection.
+pub fn Database.create_internal_session(mut db: Database) -> Session {
+    let id = db.next_session_id
+    db.next_session_id += 1u64
+    let isolation = lealone.aote.IsolationLevel.ReadCommitted
+    let tx = db.engine.begin(isolation)
+    Session {
+        id,
+        user: "admin".clone(),
+        isolation,
+        auto_commit: true,
+        lock_timeout: 2000u64,
+        lock_wait_retry: false,
+        status: SessionStatus.Open,
+        tx,
+        savepoints: Vec.new(),
+        variables: Vec.new(),
+        prepared_statements: Vec.new(),
+        ddl_undo: Vec.new(),
+        query_statistics_enabled: false,
+        query_statistics_max_entries: 100u64,
+        internal: true,
+        target_db: "".clone(),
+    }
+}
+
+/// Session bound to a managed database name; invalidated when that database shuts down.
+pub fn Database.create_session_for_database(mut db: Database, name: str) -> Session {
+    let s = Database.create_session(mut db)
+    s.target_db = name.clone()
+    s
+}
+
+pub fn Database.login_session(
+    mut db: Database,
+    user: str,
+    password: str,
+) -> Session fails { lealone.common.DbError } {
+    if !db.verify_user(user.clone(), password.clone()) {
+        fail lealone.common.constraint("invalid user or password")
+    }
+    let s = Database.create_session(mut db)
+    s.user = user.clone()
+    s
+}
+
+pub fn Database.commit_session(mut db: Database, mut s: Session) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if s.status is SessionStatus.Closed { fail lealone.common.DbError.Closed }
+    let old_tx_id = s.tx.id
+    db.engine.commit(mut s.tx)?
+    db.commit_constants(old_tx_id)?
+    s.ddl_undo = Vec.new()
+    s.tx = db.engine.begin(s.isolation)
+    s.savepoints = Vec.new()
+}
+
+pub fn Database.rollback_session(mut db: Database, mut s: Session) needs { std.sys.Fs } {
+    if s.status is SessionStatus.Closed { return }
+    let old_tx_id = s.tx.id
+    db.engine.rollback(mut s.tx)
+    db.rollback_constants(old_tx_id)
+    db.apply_ddl_undo(mut s)
+    s.tx = db.engine.begin(s.isolation)
+    s.savepoints = Vec.new()
+}
+
+pub fn Database.close_session(mut db: Database, mut s: Session) {
+    if s.status is SessionStatus.Closed { return }
+    if !db.closed { db.engine.rollback(mut s.tx) }
+    s.status = SessionStatus.Closed
+    if !s.internal {
+        if db.active_user_sessions > 0u64 { db.active_user_sessions -= 1u64 }
+        if db.active_user_sessions == 0u64 && !db.closed {
+            let close_now = match Database.get_setting(db, "DB_CLOSE_DELAY".clone()) {
+                Option.Some(v) => v == "0",
+                Option.None => false,
+            }
+            if close_now {
+                db.engine.close()
+                db.closed = true
+            }
+        }
+    }
+}
+
+pub fn Database.create_savepoint(db: Database, mut s: Session, name: str) -> () fails { lealone.common.DbError } {
+    if s.status is SessionStatus.Closed { fail lealone.common.DbError.Closed }
+    if s.target_db.len() > 0u64 && Database.is_database_shutdown(db, s.target_db.clone()) {
+        fail lealone.common.DbError.Closed
+    }
+    if s.auto_commit { fail lealone.common.constraint("savepoint requires an active transaction") }
+    let count = lealone.aote.AOTransaction.op_count(s.tx)
+    s.savepoints.push(SavepointDef { name: name.clone(), op_count: count })
+}
+
+fn find_savepoint(s: Session, name: str) -> Option<u64> {
+    let i = s.savepoints.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.savepoints[i].name == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn Database.rollback_to_savepoint(
+    mut db: Database,
+    mut s: Session,
+    name: str,
+) -> () fails { lealone.common.DbError } {
+    if s.auto_commit { fail lealone.common.constraint("savepoint requires an active transaction") }
+    match find_savepoint(s, name.clone()) {
+        .Some(idx) => {
+            let target = s.savepoints[idx].op_count
+            db.engine.rollback_to_savepoint(mut s.tx, target)?
+            let kept: Vec<SavepointDef> = Vec.new()
+            for i in 0..=idx { kept.push(s.savepoints[i].clone()) }
+            s.savepoints = kept
+        },
+        .None => fail lealone.common.not_found("savepoint not found: ${name}"),
+    }
+}
+
+pub fn Database.release_savepoint(
+    db: Database,
+    mut s: Session,
+    name: str,
+) -> () fails { lealone.common.DbError } {
+    let _ = db
+    match find_savepoint(s, name.clone()) {
+        .Some(idx) => {
+            let kept: Vec<SavepointDef> = Vec.new()
+            for i in 0..idx { kept.push(s.savepoints[i].clone()) }
+            s.savepoints = kept
+        },
+        .None => fail lealone.common.not_found("savepoint not found: ${name}"),
+    }
+}

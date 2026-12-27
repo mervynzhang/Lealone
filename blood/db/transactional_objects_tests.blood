@@ -1,0 +1,56 @@
+namespace lealone.db.tests;
+
+priv fn tdo_obj(name: str) -> lealone.db.TdoObject {
+    lealone.db.TdoObject { name: name.clone(), value: 1i64 }
+}
+
+test "TransactionalDbObjectsTest commit takes effect only once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("tdo_java1", lealone.common.default_config())
+        let s = db.create_session()
+        let tdo = lealone.db.TransactionalDbObjects.new()
+        lealone.db.TransactionalDbObjects.add(mut tdo, tdo_obj("TDO_C1".clone()))
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        let tid1 = s.tx.id.to_i64()
+        lealone.db.TransactionalDbObjects.copy_on_add(mut tdo, s, tdo_obj("TDO_C2".clone()))
+        lealone.db.TransactionalDbObjects.copy_on_add(mut tdo, s, tdo_obj("TDO_C3".clone()))
+        lealone.db.TransactionalDbObjects.commit(mut tdo)
+        lealone.db.TransactionalDbObjects.commit(mut tdo)
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+
+        assert lealone.db.TransactionalDbObjects.version(tdo.clone()) == 0i64
+        assert lealone.db.TransactionalDbObjects.has_old(tdo.clone())
+        assert lealone.db.TransactionalDbObjects.old_version(tdo.clone()) == Option.Some(tid1)
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "TransactionalDbObjectsTest rollback takes effect only once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("tdo_java2", lealone.common.default_config())
+        let s = db.create_session()
+        let tdo = lealone.db.TransactionalDbObjects.new()
+        lealone.db.TransactionalDbObjects.add(mut tdo, tdo_obj("TDO_C1".clone()))
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.db.TransactionalDbObjects.copy_on_add(mut tdo, s, tdo_obj("TDO_C2".clone()))
+        lealone.db.TransactionalDbObjects.copy_on_add(mut tdo, s, tdo_obj("TDO_C3".clone()))
+        lealone.db.TransactionalDbObjects.commit(mut tdo)
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.db.TransactionalDbObjects.copy_on_remove(mut tdo, s, "TDO_C2".clone())
+        lealone.db.TransactionalDbObjects.copy_on_remove(mut tdo, s, "TDO_C3".clone())
+        lealone.db.TransactionalDbObjects.rollback(mut tdo)
+        lealone.db.TransactionalDbObjects.rollback(mut tdo)
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+
+        assert lealone.db.TransactionalDbObjects.find(tdo.clone(), s, "TDO_C1".clone()) is .Some(_)
+        assert lealone.db.TransactionalDbObjects.find(tdo.clone(), s, "TDO_C2".clone()) is .Some(_)
+        assert lealone.db.TransactionalDbObjects.find(tdo.clone(), s, "TDO_C3".clone()) is .Some(_)
+        assert lealone.db.TransactionalDbObjects.version(tdo) == 0i64
+        db.close_session(mut s)
+        db.close()
+    }
+}

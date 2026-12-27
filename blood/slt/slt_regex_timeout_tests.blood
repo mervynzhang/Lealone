@@ -1,0 +1,81 @@
+namespace lealone.slt.tests;
+
+priv fn rt_rule(id: str, regex: str) -> lealone.slt.Rule {
+    lealone.slt.Rule { id: id.clone(), regex: regex.clone(), reason: "test".clone() }
+}
+
+test "SLT allowlist regex supports classes alternation quantifiers escapes and anchors" {
+    let text = "ALL-SYNTAX\t^exception\\t[^\\t]*\\t.*Syntax error.*\\tALL\tall quantifier\nSQLITE-REPLACE\t^stmt_error\\t(REPLACE INTO|INSERT OR REPLACE).*\treplace\nSQLITE-UNTYPED\t^stmt_error\\tCREATE TABLE \\w+ ?\\([^)]*\\)\tuntyped\n"
+    let rules = lealone.slt.SltBaseline.load_allowlist(text)?
+    assert rules.len() == 3u64
+    assert lealone.slt.Rule.matches(rules[0].clone(), "exception\tselect 1\tSyntax error near ALL\tALL".clone())
+    assert !lealone.slt.Rule.matches(rules[0].clone(), "exception\tselect 1\tSyntax error near ALL".clone())
+    assert !lealone.slt.Rule.matches(rules[0].clone(), "stmt_error\tselect 1\tSyntax error\tALL".clone())
+    assert !lealone.slt.Rule.matches(rules[0].clone(), "exception\tselect 1\tunexpected token\tALL".clone())
+    // negated class stops at tab
+    assert !lealone.slt.Rule.matches(rt_rule("NEG".clone(), "^a[^\\t]*\\tend$".clone()), "a1\t2\tend".clone())
+    assert lealone.slt.Rule.matches(rt_rule("NEG".clone(), "^a[^\\t]*\\tend$".clone()), "a1\tend".clone())
+
+    // alternation inside group
+    assert lealone.slt.Rule.matches(rules[1].clone(), "stmt_error\tREPLACE INTO t VALUES(1)".clone())
+    assert lealone.slt.Rule.matches(rules[1].clone(), "stmt_error\tINSERT OR REPLACE INTO t VALUES(1)".clone())
+    assert !lealone.slt.Rule.matches(rules[1].clone(), "stmt_error\tUPDATE t SET a = 1".clone())
+
+    // \w+, optional space, escaped parens and negated class
+    assert lealone.slt.Rule.matches(rules[2].clone(), "stmt_error\tCREATE TABLE t(a,b)".clone())
+    assert lealone.slt.Rule.matches(rules[2].clone(), "stmt_error\tCREATE TABLE abc ()".clone())
+    assert !lealone.slt.Rule.matches(rules[2].clone(), "stmt_error\tCREATE TABLE (a)".clone())
+
+    // unanchored find, dots excluding newlines, quantifiers and escapes
+    assert lealone.slt.Rule.matches(rt_rule("F".clone(), "Index on BLOB or CLOB column".clone()), "query\tx\tIndex on BLOB or CLOB column".clone())
+    assert lealone.slt.Rule.matches(rt_rule("DOT".clone(), "^a.*b$".clone()), "axb".clone())
+    assert !lealone.slt.Rule.matches(rt_rule("DOT".clone(), "^a.*b$".clone()), "a\nb".clone())
+    assert lealone.slt.Rule.matches(rt_rule("Q".clone(), "^a{2,3}$".clone()), "aaa".clone())
+    assert !lealone.slt.Rule.matches(rt_rule("Q".clone(), "^a{2,3}$".clone()), "a".clone())
+    assert lealone.slt.Rule.matches(rt_rule("R".clone(), "^[a-c]+$".clone()), "abcabc".clone())
+    assert !lealone.slt.Rule.matches(rt_rule("R".clone(), "^[a-c]+$".clone()), "abd".clone())
+    assert lealone.slt.Rule.matches(rt_rule("E".clone(), "^f\\(1\\)$".clone()), "f(1)".clone())
+    assert !lealone.slt.Rule.matches(rt_rule("E".clone(), "^f\\(1\\)$".clone()), "f1".clone())
+    assert lealone.slt.Rule.matches(rt_rule("NUM".clone(), "v\\d+\\.\\d+".clone()), "tag v12.34 end".clone())
+    assert lealone.slt.Rule.matches(rt_rule("WORD".clone(), "^\\w+$".clone()), "A_b9".clone())
+    assert !lealone.slt.Rule.matches(rt_rule("WORD".clone(), "^\\w+$".clone()), "A-b".clone())
+}
+
+test "SLT runner caller timeout cancellation and --timeout CLI wiring" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-slt-timeout-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let suite = std.path.join(base.clone(), "suite".clone())
+        std.sys.Fs.make_dir_all(suite.clone())?
+        let script = "statement ok\ncreate table rt_t(id int primary key)\n\nquery I\nselect 1\n----\n1\n\nquery I\nselect 2\n----\n2\n\n"
+        let file = std.path.join(suite.clone(), "basic.test".clone())
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+
+        // 0ms cooperative deadline triggers before executing any record
+        let timed = lealone.slt.SltRunner.run_file_with_timeout_ms(file.clone(), "basic.test".clone(), "slt_rt_timeout_${std.sys.Clock.now()}", 0i64)
+        assert timed.timeout && timed.status == "TIMEOUT"
+        assert timed.q_total == 0i64 && timed.failures.len() == 0u64 && timed.ms >= 0i64
+
+        // timeoutSec <= 0 waits without timeout (Java semantics)
+        let no_timeout = lealone.slt.SltRunner.run_file_with_timeout(file.clone(), "basic.test".clone(), "slt_rt_notimeout_${std.sys.Clock.now()}", 0i64)
+        assert !no_timeout.timeout && no_timeout.q_total == 2i64 && no_timeout.q_pass == 2i64
+
+        let with_timeout = lealone.slt.SltRunner.run_file_with_timeout(file.clone(), "basic.test".clone(), "slt_rt_withtimeout_${std.sys.Clock.now()}", 120i64)
+        assert !with_timeout.timeout && with_timeout.q_total == 2i64 && with_timeout.q_pass == 2i64
+
+        let files: Vec<str> = Vec.new()
+        files.push("basic.test".clone())
+        let out = std.path.join(base.clone(), "report".clone())
+        let results = lealone.slt.SltRunner.run_files_with_timeout(suite.clone(), files.clone(), out.clone(), lealone.slt.Baseline.new(), 120i64)?
+        assert results.len() == 1u64 && !results[0].timeout && results[0].delta == 0i64 && results[0].status == "OK"
+
+        let list = std.path.join(base.clone(), "files.txt".clone())
+        std.sys.Fs.write_atomic(list.clone(), std.bytes.of_str("basic.test\n").view_of())?
+        let args: Vec<str> = Vec.new()
+        args.push("--dir=${suite}")
+        args.push("--files=${list}")
+        args.push("--out=${out}")
+        args.push("--timeout=120")
+        assert lealone.slt.SltRunner.run_cli(args) == 0i64
+    }
+}

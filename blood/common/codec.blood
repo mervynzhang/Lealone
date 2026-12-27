@@ -1,0 +1,165 @@
+/// Binary codec shared by AOSE snapshots, chunk files and the AOTE WAL.
+namespace lealone.common;
+
+pub struct ByteReader {
+    priv data: Vec<u8>,
+    priv pos: u64,
+}
+
+pub fn ByteReader.new(move data: Vec<u8>) -> ByteReader {
+    ByteReader { data, pos: 0u64 }
+}
+
+pub fn ByteReader.remaining(r: ByteReader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+fn need(r: ByteReader, n: u64) -> bool fails { DbError } {
+    if r.remaining() < n { fail lealone.common.corrupt("truncated byte stream") }
+    true
+}
+
+pub fn ByteReader.read_byte(mut r: ByteReader) -> u8 fails { DbError } {
+    let _ = need(r, 1u64)?
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn ByteReader.read_u16(mut r: ByteReader) -> u16 fails { DbError } {
+    let _ = need(r, 2u64)?
+    let v = std.bytes.load_u16_le(r.data.view_of(), r.pos)
+    r.pos += 2u64
+    v
+}
+
+pub fn ByteReader.read_u32(mut r: ByteReader) -> u32 fails { DbError } {
+    let _ = need(r, 4u64)?
+    let v = std.bytes.load_u32_le(r.data.view_of(), r.pos)
+    r.pos += 4u64
+    v
+}
+
+pub fn ByteReader.read_u64(mut r: ByteReader) -> u64 fails { DbError } {
+    let _ = need(r, 8u64)?
+    let v = std.bytes.load_u64_le(r.data.view_of(), r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn ByteReader.read_i64(mut r: ByteReader) -> i64 fails { DbError } {
+    let _ = need(r, 8u64)?
+    let v = std.bytes.load_i64_le(r.data.view_of(), r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn ByteReader.read_raw(mut r: ByteReader, len: u64) -> Vec<u8> fails { DbError } {
+    let _ = need(r, len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let start = r.pos
+    for i in 0..len {
+        out.push(r.data[start + i])
+    }
+    r.pos += len
+    out
+}
+
+pub fn ByteReader.read_bytes(mut r: ByteReader) -> Vec<u8> fails { DbError } {
+    let len = r.read_u64()?
+    let _ = need(r, len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let start = r.pos
+    for i in 0..len {
+        out.push(r.data[start + i])
+    }
+    r.pos += len
+    out
+}
+
+pub fn ByteReader.read_str(mut r: ByteReader) -> str fails { DbError } {
+    let raw = r.read_bytes()?
+    match (try std.bytes.to_str(raw.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => fail lealone.common.corrupt("invalid UTF-8"),
+    }
+}
+
+pub fn encode_value(mut out: DataBuffer, v: Value) {
+    match v {
+        Value.Null => DataBuffer.put_byte(mut out, 0u8),
+        Value.Bool(b) => {
+            DataBuffer.put_byte(mut out, 1u8)
+            DataBuffer.put_byte(mut out, if b { 1u8 } else { 0u8 })
+        },
+        Value.Int(i) => {
+            DataBuffer.put_byte(mut out, 2u8)
+            DataBuffer.put_i64(mut out, i)
+        },
+        Value.Real(f) => {
+            DataBuffer.put_byte(mut out, 3u8)
+            DataBuffer.put_u64(mut out, f.to_bits())
+        },
+        Value.Decimal { digits, scale } => {
+            DataBuffer.put_byte(mut out, 8u8)
+            DataBuffer.put_str(mut out, digits)
+            DataBuffer.put_i64(mut out, scale)
+        },
+        Value.Text(s) => {
+            DataBuffer.put_byte(mut out, 4u8)
+            DataBuffer.put_str(mut out, s)
+        },
+        Value.Bytes(bs) => {
+            DataBuffer.put_byte(mut out, 5u8)
+            DataBuffer.put_bytes(mut out, bs.view_of())
+        },
+        Value.Enum { ordinal, label } => {
+            DataBuffer.put_byte(mut out, 7u8)
+            DataBuffer.put_i64(mut out, ordinal)
+            DataBuffer.put_str(mut out, label)
+        },
+        Value.Array(items) => {
+            DataBuffer.put_byte(mut out, 6u8)
+            DataBuffer.put_u32(mut out, items.len().to_u32())
+            for i in 0..items.len() {
+                encode_value(mut out, items[i].clone())
+            }
+        },
+    }
+}
+
+pub fn decode_value(mut r: ByteReader) -> Value fails { DbError } {
+    let tag = r.read_byte()?
+    match tag {
+        0u8 => Value.Null,
+        1u8 => Value.Bool(r.read_byte()? != 0u8),
+        2u8 => Value.Int(r.read_i64()?),
+        3u8 => Value.Real(std.f64.from_bits(r.read_u64()?)),
+        4u8 => Value.Text(r.read_str()?),
+        5u8 => Value.Bytes(r.read_bytes()?),
+        6u8 => {
+            let n = r.read_u32()?.to_u64()
+            let items: Vec<Value> = Vec.with_capacity(n)
+            for _ in 0..n {
+                items.push(decode_value(mut r)?)
+            }
+            Value.Array(items)
+        },
+        7u8 => {
+            let ordinal = r.read_i64()?
+            let label = r.read_str()?
+            Value.Enum { ordinal, label }
+        },
+        8u8 => {
+            let digits = r.read_str()?
+            let scale = r.read_i64()?
+            Value.Decimal { digits, scale }
+        },
+        _ => fail lealone.common.corrupt("unknown value tag"),
+    }
+}
+
+pub fn bytes_of_buffer(move b: DataBuffer) -> Vec<u8> {
+    let raw = DataBuffer.into_bytes(move b)
+    std.bytes.Bytes.into_vec(move raw)
+}

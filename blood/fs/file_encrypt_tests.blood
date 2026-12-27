@@ -1,0 +1,41 @@
+namespace lealone.fs.tests;
+
+priv fn fe_make_text(unit: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        std.text.push(mut out, unit.clone())
+        i += 1u64
+    }
+    out
+}
+
+test "FilePathEncrypt encrypted path write read delete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        lealone.fs.FilePathEncrypt.register()
+        let base = "/tmp/opencode/blood-fs-encrypt-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let file = std.path.join(base.clone(), "FileEncryptTest.dat".clone())
+        let file_name = "encrypt:mypassword:${file}"
+        let fp = lealone.fs.FilePath.get(file_name.clone())
+        assert fp.scheme == "encrypt" && fp.password == "mypassword" && fp.path == file
+        if !lealone.fs.FilePath.exists(fp.clone()) {
+            lealone.fs.FilePath.create_file(fp.clone())?
+        }
+        let text = fe_make_text("1234567890".clone(), 500u64)
+        let bytes = std.bytes.of_str(text.clone())
+        let fs = lealone.fs.FilePath.open(fp.clone(), "rw")?
+        lealone.fs.FileStorage.write_fully(mut fs, 0u64, bytes.view_of())?
+        lealone.fs.FileStorage.close(fs)
+        let fp2 = lealone.fs.FilePath.get(file_name.clone())
+        let fs2 = lealone.fs.FilePath.open(fp2.clone(), "rw")?
+        let got = lealone.fs.FileStorage.read_fully(fs2.clone(), 0u64, bytes.len())?
+        assert std.bytes.eq(got.view_of(), bytes.view_of())
+        lealone.fs.FileStorage.close(fs2)
+        let raw = std.sys.Fs.read(fp2.path.clone())?
+        assert !std.bytes.eq(raw.view_of(), bytes.view_of())
+        lealone.fs.FilePath.delete(fp2.clone())?
+        let fp3 = lealone.fs.FilePath.get(file_name)
+        assert !lealone.fs.FilePath.exists(fp3)
+    }
+}

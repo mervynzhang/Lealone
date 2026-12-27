@@ -1,0 +1,114 @@
+namespace lealone.sql.tests;
+
+test "CREATE ALTER DROP DATABASE admin and error behavior" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("lealone", lealone.common.default_config())
+        let s = db.create_session()
+        let bad_drop = try {
+            lealone.sql.execute(mut db, mut s, "DROP DATABASE lealone")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { msg } => msg.contains("lealone"),
+            _ => ?,
+        }
+        assert bad_drop
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS db1")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS db1")?
+        let dup = try {
+            lealone.sql.execute(mut db, mut s, "CREATE DATABASE db1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE db2 PARAMETERS(OPTIMIZE_DISTINCT=true, PERSISTENT=true)")?
+        assert lealone.db.Database.database_param(db, "db2".clone(), "OPTIMIZE_DISTINCT".clone()) == Option.Some("true")
+        assert lealone.db.Database.database_param(db, "db2".clone(), "PERSISTENT".clone()) == Option.Some("true")
+        lealone.sql.execute(mut db, mut s, "ALTER DATABASE db2 PARAMETERS(OPTIMIZE_DISTINCT=false)")?
+        assert lealone.db.Database.database_param(db, "db2".clone(), "OPTIMIZE_DISTINCT".clone()) == Option.Some("false")
+        assert lealone.db.Database.database_param(db, "db2".clone(), "PERSISTENT".clone()) == Option.Some("true")
+        lealone.sql.execute(mut db, mut s, "ALTER DATABASE db2 RUN MODE REPLICATION")?
+        assert lealone.db.Database.find_database(db, "db2".clone()) is .Some(_)
+        let miss_alter = try {
+            lealone.sql.execute(mut db, mut s, "ALTER DATABASE nodb PARAMETERS(X=1)")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert miss_alter
+        lealone.sql.execute(mut db, mut s, "DROP DATABASE IF EXISTS db1")?
+        assert lealone.db.Database.find_database(db, "db1".clone()) is .None
+        let miss_drop = try {
+            lealone.sql.execute(mut db, mut s, "DROP DATABASE db1")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert miss_drop
+        lealone.sql.execute(mut db, mut s, "DROP DATABASE IF EXISTS db1")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE db3")?
+        lealone.sql.execute(mut db, mut s, "DROP DATABASE IF EXISTS db3 DELETE FILES")?
+        assert lealone.db.Database.find_database(db, "db3".clone()) is .None
+        // Non-management database sessions cannot execute database statements.
+        let app = lealone.db.Database.open("appdb", lealone.common.default_config())
+        let sa = app.create_session()
+        let c1 = try { lealone.sql.execute(mut app, mut sa, "CREATE DATABASE x1")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        let c2 = try { lealone.sql.execute(mut app, mut sa, "ALTER DATABASE db2 PARAMETERS(X=1)")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        let c3 = try { lealone.sql.execute(mut app, mut sa, "DROP DATABASE db2")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert c1 && c2 && c3
+        // Non-admin user on lealone database cannot manage databases either.
+        lealone.sql.execute(mut db, mut s, "CREATE USER plain PASSWORD 'pw'")?
+        let su = db.login_session("plain".clone(), "pw".clone())?
+        let c4 = try { lealone.sql.execute(mut db, mut su, "CREATE DATABASE x2")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert c4
+        db.close_session(mut su)
+        app.close_session(mut sa)
+        db.close_session(mut s)
+        app.close()
+        db.close()
+    }
+}
+
+test "managed databases persist across reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-mgdb-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("lealone", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS pdb PARAMETERS(MODE=MySQL)")?
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("lealone", cfg)?
+        assert lealone.db.Database.find_database(db2, "pdb".clone()) is .Some(_)
+        assert lealone.db.Database.database_param(db2, "pdb".clone(), "MODE".clone()) == Option.Some("MySQL")
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "DROP DATABASE IF EXISTS pdb DELETE FILES")?
+        assert lealone.db.Database.find_database(db2, "pdb".clone()) is .None
+        db2.close()
+    }
+}
+
+test "TransactionalDDLTest create alter database in transaction rollback and commit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("lealone", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS tdb2 PARAMETERS(OPTIMIZE_DISTINCT=true, PERSISTENT=true)")?
+        lealone.sql.execute(mut db, mut s, "ALTER DATABASE tdb2 PARAMETERS(OPTIMIZE_DISTINCT=false)")?
+        assert lealone.db.Database.database_param(db, "tdb2".clone(), "OPTIMIZE_DISTINCT".clone()) == Option.Some("false")
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert lealone.db.Database.find_database(db, "tdb2".clone()) is .None
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS tdb2 PARAMETERS(OPTIMIZE_DISTINCT=true, PERSISTENT=true)")?
+        lealone.sql.execute(mut db, mut s, "ALTER DATABASE tdb2 PARAMETERS(OPTIMIZE_DISTINCT=false)")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        assert lealone.db.Database.find_database(db, "tdb2".clone()) is .Some(_)
+        assert lealone.db.Database.database_param(db, "tdb2".clone(), "OPTIMIZE_DISTINCT".clone()) == Option.Some("false")
+        lealone.sql.execute(mut db, mut s, "DROP DATABASE IF EXISTS tdb2")?
+        db.close_session(mut s)
+        db.close()
+    }
+}

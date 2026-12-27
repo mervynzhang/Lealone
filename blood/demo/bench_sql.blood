@@ -1,0 +1,70 @@
+namespace lealone.demo.benchsql;
+
+const N: u64 = 20_000u64
+const AGG_REPEATS: u64 = 50u64
+const RANGE_REPEATS: u64 = 500u64
+
+fn ms_since(t0: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - t0) / 1_000_000u64
+}
+
+fn print_line(label: str, ops: u64, ms: u64) needs { std.sys.Stdio } {
+    let rate: u64 = if ms == 0u64 { ops * 1000u64 } else { ops * 1000u64 / ms }
+    let line = "${label} ops=${ops} ms=${ms} ops_per_sec=${rate}\n"
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, lealone.common.DbError } {
+    let db = lealone.db.Database.open("bench_sql", lealone.common.default_config())
+    let s = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE bench_t (id INT PRIMARY KEY, name VARCHAR)")?
+
+    let _ = lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+    let t0 = std.sys.Clock.now()
+    for i in 0..N {
+        let p: Vec<lealone.common.Value> = Vec.new()
+        p.push(lealone.common.int(i.to_i64()))
+        p.push(lealone.common.text("v${i}"))
+        let _ = lealone.sql.execute_params(mut db, mut s, "INSERT INTO bench_t VALUES (?, ?)", p)?
+    }
+    let _ = lealone.sql.execute(mut db, mut s, "COMMIT")?
+    print_line("sql_bulk_insert", N, ms_since(t0))
+
+    let t1 = std.sys.Clock.now()
+    for i in 0..N {
+        let k = (i * 7919u64) % N
+        let p: Vec<lealone.common.Value> = Vec.new()
+        p.push(lealone.common.int(k.to_i64()))
+        let r = lealone.sql.execute_params(mut db, mut s, "SELECT name FROM bench_t WHERE id = ?", p)?
+        assert r.rows.len() == 1u64
+    }
+    print_line("sql_point_get", N, ms_since(t1))
+
+    let t2 = std.sys.Clock.now()
+    let rscan = lealone.sql.execute(mut db, mut s, "SELECT id, name FROM bench_t")?
+    assert rscan.rows.len() == N
+    print_line("sql_scan", N, ms_since(t2))
+
+    let t3 = std.sys.Clock.now()
+    for _ in 0..AGG_REPEATS {
+        let ragg = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*), SUM(id) FROM bench_t")?
+        assert ragg.rows.len() == 1u64
+    }
+    print_line("sql_aggregate_scan", AGG_REPEATS, ms_since(t3))
+
+    let t4 = std.sys.Clock.now()
+    for i in 0..RANGE_REPEATS {
+        let lo = (i * 37u64) % N
+        let hi = if lo + 100u64 < N { lo + 100u64 } else { N }
+        let p: Vec<lealone.common.Value> = Vec.new()
+        p.push(lealone.common.int(lo.to_i64()))
+        p.push(lealone.common.int(hi.to_i64()))
+        let rr = lealone.sql.execute_params(mut db, mut s, "SELECT COUNT(*) FROM bench_t WHERE id >= ? AND id < ?", p)?
+        assert rr.rows.len() == 1u64
+    }
+    print_line("sql_range_count", RANGE_REPEATS, ms_since(t4))
+
+    db.close_session(mut s)
+    db.close()
+    0u8
+}

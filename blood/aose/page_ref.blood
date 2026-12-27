@@ -1,0 +1,647 @@
+/// Shared atomic PageReference and SchedulerLock wait/wakeup model matching Java
+/// PageReference/PageInfo/SchedulerLock concurrency semantics.
+namespace lealone.aose;
+
+const PR_VERSION_MASK: u64 = 0xffffffffu64;
+const PR_PAGE_BIT: u64 = 0x1_0000_0000u64;
+const PR_BUFF_BIT: u64 = 0x2_0000_0000u64;
+const PR_POS_MASK: u64 = 0x3fffffffu64;
+
+fn pr_pack(version: u64, page: bool, buff: bool, pos: u64) -> u64 {
+    let w = version & PR_VERSION_MASK
+    if page { w |= PR_PAGE_BIT }
+    if buff { w |= PR_BUFF_BIT }
+    w |= (pos & PR_POS_MASK) << 34u32
+    w
+}
+
+fn pr_version_of(w: u64) -> u64 {
+    w & PR_VERSION_MASK
+}
+
+fn pr_page_of(w: u64) -> bool {
+    (w & PR_PAGE_BIT) != 0u64
+}
+
+fn pr_buff_of(w: u64) -> bool {
+    (w & PR_BUFF_BIT) != 0u64
+}
+
+fn pr_pos_of(w: u64) -> u64 {
+    (w >> 34u32) & PR_POS_MASK
+}
+
+fn pr_now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+pub struct BTreePageReference {
+    pub state: std.sync.Atomic<u64>,
+    pub page_memory: std.sync.Atomic<u64>,
+    pub buff_memory: std.sync.Atomic<u64>,
+    pub hits: std.sync.Atomic<u64>,
+    pub last_time: std.sync.Atomic<u64>,
+    pub lock_owner: std.sync.Atomic<u64>,
+    pub waiters: std.sync.Atomic<u64>,
+    pub wait_events: std.sync.Atomic<u64>,
+    pub wakeups: std.sync.Atomic<u64>,
+    pub lock_cas_failures: std.sync.Atomic<u64>,
+    pub info_cas_failures: std.sync.Atomic<u64>,
+    pub info_cas_retries: std.sync.Atomic<u64>,
+    pub wake: std.sync.Semaphore,
+}
+
+/// Java InternalScheduler.waitingSchedulers owner wait-list model: explicit
+/// unbounded FIFO queue of waiting scheduler ids owned by the current lock
+/// owner (guard with Mutex when shared across threads; BTreeMap uses one queue
+/// per page under its map lock).
+pub struct BTreeWaitQueue {
+    pub owner: u64,
+    pub waiters: Vec<u64>,
+}
+
+pub fn BTreeWaitQueue.new() -> BTreeWaitQueue {
+    BTreeWaitQueue { owner: 0u64, waiters: Vec.new() }
+}
+
+pub fn BTreeWaitQueue.add(mut q: BTreeWaitQueue, owner: u64, waiter: u64) -> () {
+    if q.waiters.len() == 0u64 { q.owner = owner }
+    q.waiters.push(waiter)
+}
+
+pub fn BTreeWaitQueue.remove(mut q: BTreeWaitQueue, waiter: u64) -> bool {
+    let found = false
+    let i = 0u64
+    while i < q.waiters.len() {
+        if q.waiters[i] == waiter {
+            let _ = q.waiters.try_remove(i)
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if q.waiters.len() == 0u64 { q.owner = 0u64 }
+    found
+}
+
+pub fn BTreeWaitQueue.wake_all(mut q: BTreeWaitQueue) -> Vec<u64> {
+    let out: Vec<u64> = q.waiters.clone()
+    q.waiters.clear()
+    q.owner = 0u64
+    out
+}
+
+pub fn BTreeWaitQueue.owner_id(q: BTreeWaitQueue) -> Option<u64> {
+    if q.owner == 0u64 { Option.None } else { Option.Some(q.owner) }
+}
+
+pub fn BTreeWaitQueue.waiting_count(q: BTreeWaitQueue) -> u64 {
+    q.waiters.len()
+}
+
+pub fn BTreeWaitQueue.waiter_at(q: BTreeWaitQueue, idx: u64) -> u64 {
+    if idx >= q.waiters.len() { 0u64 } else { q.waiters[idx] }
+}
+
+pub fn BTreeWaitQueue.snapshot(q: BTreeWaitQueue) -> Vec<u64> {
+    q.waiters.clone()
+}
+
+pub fn BTreeWaitQueue.contains(q: BTreeWaitQueue, waiter: u64) -> bool {
+    q.waiters.contains(waiter)
+}
+
+pub struct BTreeGlobalMemoryManager {
+    pub max_memory: std.sync.Atomic<u64>,
+    pub gc_threshold: std.sync.Atomic<u64>,
+    pub used_memory: std.sync.Atomic<u64>,
+}
+
+pub fn BTreeGlobalMemoryManager.new(max_bytes: u64) -> BTreeGlobalMemoryManager {
+    BTreeGlobalMemoryManager {
+        max_memory: std.sync.Atomic.new<u64>(max_bytes),
+        gc_threshold: std.sync.Atomic.new<u64>(max_bytes / 2u64),
+        used_memory: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn BTreeGlobalMemoryManager.set_max(g: BTreeGlobalMemoryManager, max_bytes: u64) -> () {
+    g.max_memory.store(max_bytes, std.sync.Ordering.SeqCst)
+    g.gc_threshold.store(max_bytes / 2u64, std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreeGlobalMemoryManager.max_bytes(g: BTreeGlobalMemoryManager) -> u64 {
+    g.max_memory.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreeGlobalMemoryManager.threshold(g: BTreeGlobalMemoryManager) -> u64 {
+    g.gc_threshold.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreeGlobalMemoryManager.used(g: BTreeGlobalMemoryManager) -> u64 {
+    g.used_memory.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreeGlobalMemoryManager.add(g: BTreeGlobalMemoryManager, delta: i64) -> u64 {
+    if delta > 0i64 {
+        g.used_memory.fetch_add(delta.to_u64(), std.sync.Ordering.SeqCst)
+    } else if delta < 0i64 {
+        let sub = (-delta).to_u64()
+        let done = false
+        while !done {
+            let old = g.used_memory.load(std.sync.Ordering.SeqCst)
+            let next = if old >= sub { old - sub } else { 0u64 }
+            let (_, ok) = g.used_memory.compare_exchange(old, next, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if ok { done = true }
+        }
+    }
+    g.used_memory.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreeGlobalMemoryManager.reset(g: BTreeGlobalMemoryManager) -> () {
+    g.used_memory.store(0u64, std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreeGlobalMemoryManager.need_gc(g: BTreeGlobalMemoryManager) -> bool {
+    g.used_memory.load(std.sync.Ordering.SeqCst) > g.gc_threshold.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.new_with_state(
+    page_mem: u64,
+    buff_mem: u64,
+    page_resident: bool,
+    buff_resident: bool,
+    pos: u64,
+) -> BTreePageReference {
+    BTreePageReference {
+        state: std.sync.Atomic.new<u64>(pr_pack(0u64, page_resident, buff_resident, pos)),
+        page_memory: std.sync.Atomic.new<u64>(page_mem),
+        buff_memory: std.sync.Atomic.new<u64>(buff_mem),
+        hits: std.sync.Atomic.new<u64>(0u64),
+        last_time: std.sync.Atomic.new<u64>(0u64),
+        lock_owner: std.sync.Atomic.new<u64>(0u64),
+        waiters: std.sync.Atomic.new<u64>(0u64),
+        wait_events: std.sync.Atomic.new<u64>(0u64),
+        wakeups: std.sync.Atomic.new<u64>(0u64),
+        lock_cas_failures: std.sync.Atomic.new<u64>(0u64),
+        info_cas_failures: std.sync.Atomic.new<u64>(0u64),
+        info_cas_retries: std.sync.Atomic.new<u64>(0u64),
+        wake: std.sync.Semaphore.new(0u64),
+    }
+}
+
+pub fn BTreePageReference.new(page_mem: u64, buff_mem: u64) -> BTreePageReference {
+    BTreePageReference.new_with_state(page_mem, buff_mem, false, false, 0u64)
+}
+
+pub fn BTreePageReference.state_word(p: BTreePageReference) -> u64 {
+    p.state.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.info_version(p: BTreePageReference) -> u64 {
+    pr_version_of(p.state.load(std.sync.Ordering.SeqCst))
+}
+
+pub fn BTreePageReference.page_resident(p: BTreePageReference) -> bool {
+    pr_page_of(p.state.load(std.sync.Ordering.SeqCst))
+}
+
+pub fn BTreePageReference.buff_resident(p: BTreePageReference) -> bool {
+    pr_buff_of(p.state.load(std.sync.Ordering.SeqCst))
+}
+
+pub fn BTreePageReference.page_pos(p: BTreePageReference) -> u64 {
+    pr_pos_of(p.state.load(std.sync.Ordering.SeqCst))
+}
+
+pub fn BTreePageReference.is_dirty(p: BTreePageReference) -> bool {
+    pr_pos_of(p.state.load(std.sync.Ordering.SeqCst)) == 0u64
+}
+
+pub fn BTreePageReference.hits(p: BTreePageReference) -> u64 {
+    p.hits.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.last_time(p: BTreePageReference) -> u64 {
+    p.last_time.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.lock_owner_at(p: BTreePageReference) -> u64 {
+    p.lock_owner.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.waiters(p: BTreePageReference) -> u64 {
+    p.waiters.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.wait_events(p: BTreePageReference) -> u64 {
+    p.wait_events.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.wakeups(p: BTreePageReference) -> u64 {
+    p.wakeups.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.lock_cas_failures(p: BTreePageReference) -> u64 {
+    p.lock_cas_failures.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.info_cas_failures(p: BTreePageReference) -> u64 {
+    p.info_cas_failures.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.info_cas_retries(p: BTreePageReference) -> u64 {
+    p.info_cas_retries.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.page_memory_bytes(p: BTreePageReference) -> u64 {
+    p.page_memory.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.buff_memory_bytes(p: BTreePageReference) -> u64 {
+    p.buff_memory.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.set_memories(p: BTreePageReference, page_mem: u64, buff_mem: u64) -> () {
+    p.page_memory.store(page_mem, std.sync.Ordering.SeqCst)
+    p.buff_memory.store(buff_mem, std.sync.Ordering.SeqCst)
+}
+
+pub fn BTreePageReference.used_memory(p: BTreePageReference) -> u64 {
+    let w = p.state.load(std.sync.Ordering.SeqCst)
+    let m = 0u64
+    if pr_page_of(w) { m += p.page_memory.load(std.sync.Ordering.SeqCst) }
+    if pr_buff_of(w) { m += p.buff_memory.load(std.sync.Ordering.SeqCst) }
+    m
+}
+
+// PageReference.getOrReadPage: resident page updates time/hits; missing page
+// creates a new PageInfo and CAS-replaces it, retrying on concurrent updates.
+pub fn BTreePageReference.load_page(p: BTreePageReference) -> bool {
+    let done = false
+    let ok = false
+    while !done {
+        let old = p.state.load(std.sync.Ordering.SeqCst)
+        let ver = pr_version_of(old)
+        let page = pr_page_of(old)
+        let pos = pr_pos_of(old)
+        if page {
+            let hit_done = false
+            while !hit_done {
+                let old_hits = p.hits.load(std.sync.Ordering.SeqCst)
+                let next_hits = if old_hits >= 0x7fffffffu64 { 1u64 } else { old_hits + 1u64 }
+                let (_, hit_ok) = p.hits.compare_exchange(
+                    old_hits, next_hits, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                if hit_ok { hit_done = true }
+            }
+            p.last_time.store(pr_now_ms(), std.sync.Ordering.SeqCst)
+            done = true
+            ok = true
+        } else {
+            let nw = pr_pack((ver + 1u64) & PR_VERSION_MASK, true, true, pos)
+            let (_, swapped) = p.state.compare_exchange(old, nw, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped {
+                p.hits.store(1u64, std.sync.Ordering.SeqCst)
+                p.last_time.store(pr_now_ms(), std.sync.Ordering.SeqCst)
+                done = true
+                ok = true
+            } else {
+                p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                p.info_cas_retries.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+        }
+    }
+    ok
+}
+
+// PageReference.gcPage(pInfoOld, gcType): CAS-releases only when the expected
+// PageInfo state and page lock still match; stale versions fail without changes.
+pub fn BTreePageReference.gc_page_cas(p: BTreePageReference, expected_state: u64, gc_type: u64) -> bool {
+    let current = p.state.load(std.sync.Ordering.SeqCst)
+    if current != expected_state {
+        p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        return false
+    }
+    let ver = pr_version_of(current)
+    let page = pr_page_of(current)
+    let buff = pr_buff_of(current)
+    let pos = pr_pos_of(current)
+    if !(page || buff) || pos == 0u64 || p.lock_owner.load(std.sync.Ordering.SeqCst) != 0u64 {
+        return false
+    }
+    let new_page = if gc_type == 0u64 || gc_type == 1u64 { false } else { page }
+    let new_buff = if gc_type == 0u64 || gc_type == 2u64 { false } else { buff }
+    if new_page == page && new_buff == buff { return false }
+    let nw = pr_pack((ver + 1u64) & PR_VERSION_MASK, new_page, new_buff, pos)
+    let (_, ok) = p.state.compare_exchange(expected_state, nw, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    if !ok {
+        p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        return false
+    }
+    if new_page != page {
+        p.last_time.store(0u64, std.sync.Ordering.SeqCst)
+        p.hits.store(0u64, std.sync.Ordering.SeqCst)
+    }
+    if new_buff != buff {
+        p.last_time.store(0u64, std.sync.Ordering.SeqCst)
+        p.hits.store(0u64, std.sync.Ordering.SeqCst)
+    }
+    true
+}
+
+// Version-based GC CAS used by BTreeMap: builds an expected state word from
+// the caller's expected info version plus the current flags/pos, so a stale
+// expected version fails the atomic compare-exchange and is counted.
+pub fn BTreePageReference.gc_page_version_cas(p: BTreePageReference, expected_version: u64, gc_type: u64) -> bool {
+    let current = p.state.load(std.sync.Ordering.SeqCst)
+    let high = current & (u64.MAX - PR_VERSION_MASK)
+    let expected = high | (expected_version & PR_VERSION_MASK)
+    gc_page_cas(p, expected, gc_type)
+}
+
+// PageReference.updatePage(newPos, pInfoOld, isLocked): single CAS; failure leaves
+// the concurrent PageInfo untouched (the written page is treated as removed).
+pub fn BTreePageReference.update_page_cas(p: BTreePageReference, expected_state: u64, new_pos: u64, keep_buff: bool) -> bool {
+    let current = p.state.load(std.sync.Ordering.SeqCst)
+    if current != expected_state {
+        p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        return false
+    }
+    let ver = pr_version_of(current)
+    let page = pr_page_of(current)
+    if !page { return false }
+    let nw = pr_pack((ver + 1u64) & PR_VERSION_MASK, true, keep_buff, new_pos)
+    let (_, ok) = p.state.compare_exchange(expected_state, nw, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    if !ok {
+        p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        return false
+    }
+    true
+}
+
+// PageReference.markDirtyPage1 CAS retry loop: retries after a concurrent flush
+// updated pos, returns true when the page is dirty, false if GC removed the page.
+pub fn BTreePageReference.mark_dirty(p: BTreePageReference) -> bool {
+    let done = false
+    let ok = false
+    while !done {
+        let old = p.state.load(std.sync.Ordering.SeqCst)
+        let ver = pr_version_of(old)
+        let page = pr_page_of(old)
+        let pos = pr_pos_of(old)
+        if !page {
+            done = true
+            ok = false
+        } else {
+            let nw = pr_pack((ver + 1u64) & PR_VERSION_MASK, true, false, 0u64)
+            let (cur, swapped) = p.state.compare_exchange(old, nw, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped {
+                done = true
+                ok = true
+            } else {
+                p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                let cpage = pr_page_of(cur)
+                let cpos = pr_pos_of(cur)
+                if !cpage {
+                    done = true
+                    ok = false
+                } else if cpos == 0u64 {
+                    done = true
+                    ok = true
+                } else {
+                    let _ = pos
+                    p.info_cas_retries.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                }
+            }
+        }
+    }
+    ok
+}
+
+// PageReference.replacePage(Page newPage): copy-current + CAS loop until success.
+pub fn BTreePageReference.replace_page_retry(p: BTreePageReference, page: bool, buff: bool, pos: u64) -> bool {
+    let done = false
+    while !done {
+        let old = p.state.load(std.sync.Ordering.SeqCst)
+        let ver = pr_version_of(old)
+        let nw = pr_pack((ver + 1u64) & PR_VERSION_MASK, page, buff, pos)
+        let (_, swapped) = p.state.compare_exchange(old, nw, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if swapped {
+            done = true
+        } else {
+            p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            p.info_cas_retries.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        }
+    }
+    true
+}
+
+pub fn BTreePageReference.toggle_buff_retry(p: BTreePageReference) -> bool {
+    let done = false
+    while !done {
+        let old = p.state.load(std.sync.Ordering.SeqCst)
+        let ver = pr_version_of(old)
+        let page = pr_page_of(old)
+        let buff = pr_buff_of(old)
+        let pos = pr_pos_of(old)
+        let nw = pr_pack((ver + 1u64) & PR_VERSION_MASK, page, !buff, pos)
+        let (_, swapped) = p.state.compare_exchange(old, nw, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if swapped {
+            done = true
+        } else {
+            p.info_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            p.info_cas_retries.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        }
+    }
+    true
+}
+
+fn pr_wait_shared(
+    p: BTreePageReference,
+    owner: u64,
+    queue: std.sync.Shared<std.sync.Mutex<BTreeWaitQueue>>,
+    use_timeout: bool,
+    timeout_ns: u64,
+) -> bool {
+    if owner == 0u64 { return false }
+    if p.lock_owner.load(std.sync.Ordering.SeqCst) == owner { return false }
+    let done = false
+    let acquired = false
+    while !done {
+        let observed = p.lock_owner.load(std.sync.Ordering.SeqCst)
+        if observed == owner {
+            done = true
+            acquired = false
+        } else if observed == 0u64 {
+            let (_, ok) = p.lock_owner.compare_exchange(0u64, owner, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if ok {
+                done = true
+                acquired = true
+            } else {
+                p.lock_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+        } else {
+            p.lock_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            p.wait_events.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let _ = queue.with_mutex(|mut q: BTreeWaitQueue| -> u64 {
+                BTreeWaitQueue.add(mut q, observed, owner)
+                BTreeWaitQueue.waiting_count(q)
+            })
+            p.waiters.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let recheck = p.lock_owner.load(std.sync.Ordering.SeqCst)
+            if recheck == 0u64 || recheck != observed {
+                let _ = queue.with_mutex(|mut q: BTreeWaitQueue| -> bool {
+                    BTreeWaitQueue.remove(mut q, owner)
+                })
+                p.waiters.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+            } else {
+                let got = if use_timeout {
+                    std.sync.Semaphore.acquire_timeout(p.wake, 1u64, std.time.nanos(timeout_ns))
+                } else {
+                    std.sync.Semaphore.acquire(p.wake, 1u64)
+                    true
+                }
+                p.waiters.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+                if !got {
+                    let _ = queue.with_mutex(|mut q: BTreeWaitQueue| -> bool {
+                        BTreeWaitQueue.remove(mut q, owner)
+                    })
+                    done = true
+                    acquired = false
+                }
+            }
+        }
+    }
+    acquired
+}
+
+fn pr_wait_local(
+    p: BTreePageReference,
+    owner: u64,
+    mut queue: BTreeWaitQueue,
+    use_timeout: bool,
+    timeout_ns: u64,
+) -> bool {
+    if owner == 0u64 { return false }
+    if p.lock_owner.load(std.sync.Ordering.SeqCst) == owner { return false }
+    let done = false
+    let acquired = false
+    while !done {
+        let observed = p.lock_owner.load(std.sync.Ordering.SeqCst)
+        if observed == owner {
+            done = true
+            acquired = false
+        } else if observed == 0u64 {
+            let (_, ok) = p.lock_owner.compare_exchange(0u64, owner, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if ok {
+                done = true
+                acquired = true
+            } else {
+                p.lock_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+        } else {
+            p.lock_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            p.wait_events.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            BTreeWaitQueue.add(mut queue, observed, owner)
+            p.waiters.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let recheck = p.lock_owner.load(std.sync.Ordering.SeqCst)
+            if recheck == 0u64 || recheck != observed {
+                let _ = BTreeWaitQueue.remove(mut queue, owner)
+                p.waiters.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+            } else {
+                let got = if use_timeout {
+                    std.sync.Semaphore.acquire_timeout(p.wake, 1u64, std.time.nanos(timeout_ns))
+                } else {
+                    std.sync.Semaphore.acquire(p.wake, 1u64)
+                    true
+                }
+                p.waiters.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+                if !got {
+                    let _ = BTreeWaitQueue.remove(mut queue, owner)
+                    done = true
+                    acquired = false
+                }
+            }
+        }
+    }
+    acquired
+}
+
+pub fn BTreePageReference.try_lock(p: BTreePageReference, owner: u64) -> bool {
+    if owner == 0u64 { return false }
+    if p.lock_owner.load(std.sync.Ordering.SeqCst) == owner { return false }
+    let observed = p.lock_owner.load(std.sync.Ordering.SeqCst)
+    if observed == owner { return false }
+    if observed != 0u64 { return false }
+    let (_, ok) = p.lock_owner.compare_exchange(0u64, owner, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    if ok { return true }
+    p.lock_cas_failures.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    false
+}
+
+pub fn BTreePageReference.lock_wait(
+    p: BTreePageReference,
+    owner: u64,
+    queue: std.sync.Shared<std.sync.Mutex<BTreeWaitQueue>>,
+) -> bool {
+    pr_wait_shared(p, owner, queue, false, 0u64)
+}
+
+pub fn BTreePageReference.try_lock_timeout(
+    p: BTreePageReference,
+    owner: u64,
+    timeout_ns: u64,
+    queue: std.sync.Shared<std.sync.Mutex<BTreeWaitQueue>>,
+) -> bool {
+    pr_wait_shared(p, owner, queue, true, timeout_ns)
+}
+
+pub fn BTreePageReference.unlock(
+    p: BTreePageReference,
+    queue: std.sync.Shared<std.sync.Mutex<BTreeWaitQueue>>,
+) -> () {
+    let prev = p.lock_owner.swap(0u64, std.sync.Ordering.SeqCst)
+    if prev != 0u64 {
+        let woken = queue.with_mutex(|mut q: BTreeWaitQueue| -> Vec<u64> {
+            BTreeWaitQueue.wake_all(mut q)
+        })
+        let n = woken.len()
+        if n > 0u64 {
+            p.wakeups.fetch_add(n, std.sync.Ordering.SeqCst)
+            std.sync.Semaphore.release(p.wake, n)
+        }
+    }
+}
+
+pub fn BTreePageReference.lock_wait_local(
+    p: BTreePageReference,
+    owner: u64,
+    mut queue: BTreeWaitQueue,
+) -> bool {
+    pr_wait_local(p, owner, mut queue, false, 0u64)
+}
+
+pub fn BTreePageReference.try_lock_timeout_local(
+    p: BTreePageReference,
+    owner: u64,
+    timeout_ns: u64,
+    mut queue: BTreeWaitQueue,
+) -> bool {
+    pr_wait_local(p, owner, mut queue, true, timeout_ns)
+}
+
+pub fn BTreePageReference.unlock_local(p: BTreePageReference, mut queue: BTreeWaitQueue) -> () {
+    let prev = p.lock_owner.swap(0u64, std.sync.Ordering.SeqCst)
+    if prev != 0u64 {
+        let woken = BTreeWaitQueue.wake_all(mut queue)
+        let n = woken.len()
+        if n > 0u64 {
+            p.wakeups.fetch_add(n, std.sync.Ordering.SeqCst)
+            std.sync.Semaphore.release(p.wake, n)
+        }
+    }
+}
+
+pub fn BTreePageReference.is_locked(p: BTreePageReference) -> bool {
+    p.lock_owner.load(std.sync.Ordering.SeqCst) != 0u64
+}

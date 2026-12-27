@@ -1,0 +1,123 @@
+namespace lealone.sql.tests;
+
+priv fn tg_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "AFTER INSERT UPDATE DELETE triggers with NEW OLD and drop" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("trig1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, v INT, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE au_ins (id INT PRIMARY KEY, v INT, old_v INT, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE au_upd (id INT PRIMARY KEY, old_v INT, new_v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE au_del (id INT PRIMARY KEY, v INT, tag TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE stats (id INT PRIMARY KEY, n INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO stats VALUES (1, 0)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER t_ins AFTER INSERT ON items FOR EACH ROW AS INSERT INTO au_ins VALUES (NEW.id, NEW.v, OLD.v, NEW.name)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER t_upd AFTER UPDATE ON items FOR EACH ROW AS INSERT INTO au_upd VALUES (NEW.id, OLD.v, NEW.v)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER t_del AFTER DELETE ON items FOR EACH ROW AS INSERT INTO au_del VALUES (OLD.id, OLD.v, 'gone')")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER t_stat AFTER INSERT ON items FOR EACH ROW AS UPDATE stats SET n = n + 1 WHERE id = 1")?
+        assert db.trigger_count() == 4u64
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (1, 10, 'O''Brien')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (2, 20, 'b')")?
+        let ai = lealone.sql.execute(mut db, mut s, "SELECT id, v, old_v, name FROM au_ins ORDER BY id")?
+        assert ai.rows.len() == 2u64
+        assert tg_text(ai, 0u64, 0u64) == "1" && tg_text(ai, 0u64, 1u64) == "10"
+        assert tg_text(ai, 0u64, 2u64) == "NULL"
+        assert tg_text(ai, 0u64, 3u64) == "O'Brien"
+        let st = lealone.sql.execute(mut db, mut s, "SELECT n FROM stats WHERE id = 1")?
+        assert tg_text(st, 0u64, 0u64) == "2"
+        lealone.sql.execute(mut db, mut s, "UPDATE items SET v = 15 WHERE id = 1")?
+        let au = lealone.sql.execute(mut db, mut s, "SELECT id, old_v, new_v FROM au_upd")?
+        assert au.rows.len() == 1u64
+        assert tg_text(au, 0u64, 1u64) == "10" && tg_text(au, 0u64, 2u64) == "15"
+        lealone.sql.execute(mut db, mut s, "DELETE FROM items WHERE id = 2")?
+        let ad = lealone.sql.execute(mut db, mut s, "SELECT id, v, tag FROM au_del")?
+        assert ad.rows.len() == 1u64
+        assert tg_text(ad, 0u64, 0u64) == "2" && tg_text(ad, 0u64, 2u64) == "gone"
+        lealone.sql.execute(mut db, mut s, "DROP TRIGGER t_upd")?
+        lealone.sql.execute(mut db, mut s, "DROP TRIGGER IF EXISTS t_upd")?
+        lealone.sql.execute(mut db, mut s, "UPDATE items SET v = 16 WHERE id = 1")?
+        let au2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM au_upd")?
+        assert tg_text(au2, 0u64, 0u64) == "1"
+        db.close()
+    }
+}
+
+test "triggers survive persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-trig-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("trigdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE log (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER t_log AFTER INSERT ON items FOR EACH ROW AS INSERT INTO log VALUES (NEW.id, NEW.v)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (1, 5)")?
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("trigdb", cfg)?
+        let s2 = db2.create_session()
+        assert db2.trigger_count() == 1u64
+        lealone.sql.execute(mut db2, mut s2, "INSERT INTO items VALUES (2, 6)")?
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM log")?
+        assert tg_text(r, 0u64, 0u64) == "2"
+        db2.close()
+    }
+}
+
+test "TriggerObjectTest Java trigger DDL validation and multi-event metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("trig_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS CreateTriggerTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS CreateTriggerTest(id int, name varchar(500))")?
+
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE FORCE TRIGGER IF NOT EXISTS MyTrigger1 BEFORE INSERT,UPDATE,DELETE,SELECT,ROLLBACK ON CreateTriggerTest QUEUE 10 NOWAIT CALL \"com.lealone.test.db.schema.TriggerObjectTest$$MyTrigger\"")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        assert db.trigger_count() == 1u64
+        let found = match db.find_trigger("MyTrigger1") {
+            .Some(tg) => tg,
+            .None => fail lealone.common.not_found("missing trigger"),
+        }
+        assert found.table == "CreateTriggerTest"
+        assert found.timing == "BEFORE"
+        assert found.event == "INSERT,UPDATE,DELETE,SELECT,ROLLBACK"
+
+        let qerr = try {
+            lealone.sql.execute(mut db, mut s, "CREATE TRIGGER IF NOT EXISTS MyTrigger2 AFTER INSERT ON CreateTriggerTest QUEUE -1 CALL \"com.lealone.test.db.schema.TriggerObjectTest$$MyTrigger\"")?
+            "".clone()
+        } catch {
+            err => lealone.common.DbError.message(err),
+        }
+        assert qerr.contains("negative")
+
+        let serr = try {
+            lealone.sql.execute(mut db, mut s, "CREATE TRIGGER IF NOT EXISTS MyTrigger2 AFTER INSERT,UPDATE,DELETE,SELECT,ROLLBACK ON CreateTriggerTest FOR EACH ROW QUEUE 10 NOWAIT CALL \"com.lealone.test.db.schema.TriggerObjectTest$$MyTrigger\"")?
+            "".clone()
+        } catch {
+            err => lealone.common.DbError.message(err),
+        }
+        assert serr.contains("row based")
+
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER IF NOT EXISTS MyTrigger3 INSTEAD OF INSERT,UPDATE,DELETE,ROLLBACK ON CreateTriggerTest FOR EACH ROW QUEUE 10 NOWAIT CALL \"com.lealone.test.db.schema.TriggerObjectTest$$MyTrigger\"")?
+        let ins = lealone.sql.execute(mut db, mut s, "INSERT INTO CreateTriggerTest VALUES(DEFAULT, DEFAULT),(10, 'a'),(20, 'b')")?
+        assert ins.changes == 3u64
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM CreateTriggerTest")?
+        assert tg_text(cnt, 0u64, 0u64) == "3"
+        let r10 = lealone.sql.execute(mut db, mut s, "SELECT name FROM CreateTriggerTest WHERE id=10")?
+        assert tg_text(r10, 0u64, 0u64) == "a"
+        let r20 = lealone.sql.execute(mut db, mut s, "SELECT name FROM CreateTriggerTest WHERE id=20")?
+        assert tg_text(r20, 0u64, 0u64) == "b"
+        let rnull = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM CreateTriggerTest WHERE id IS NULL AND name IS NULL")?
+        assert tg_text(rnull, 0u64, 0u64) == "1"
+
+        lealone.sql.execute(mut db, mut s, "DROP TRIGGER IF EXISTS MyTrigger1")?
+        assert db.find_trigger("MyTrigger1") is .None
+        assert db.trigger_count() == 1u64
+        db.close_session(mut s)
+        db.close()
+    }
+}

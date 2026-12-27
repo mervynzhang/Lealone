@@ -1,0 +1,38 @@
+namespace lealone.sql.tests;
+
+priv fn exj_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "ExplainTest EXPLAIN ANALYZE delete and EXPLAIN WITH RECURSIVE" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("explainjava1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ExplainTest(id int, name varchar(500), b boolean)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX ExplainTestIndex ON ExplainTest(name)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(1, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(1, 'b1', true)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(2, 'a2', false)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(2, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(3, 'a3', false)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(3, 'b3', true)")?
+
+        // EXPLAIN ANALYZE executes the inner statement and reports rows/changes.
+        let e1 = lealone.sql.execute(mut db, mut s, "EXPLAIN ANALYZE delete from ExplainTest where 3>2")?
+        let p1 = exj_text(e1.clone(), 0u64, 0u64)
+        assert p1.starts_with("EXPLAIN ANALYZE delete") && p1.contains("changes=6")
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ExplainTest")?
+        assert exj_text(cnt, 0u64, 0u64) == "0"
+
+        // Re-insert and exercise WITH RECURSIVE EXPLAIN.
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(1, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExplainTest(id, name, b) values(2, 'b2', true)")?
+        let e2 = lealone.sql.execute(mut db, mut s, "EXPLAIN WITH RECURSIVE myTempViewName(f1,f2,f3) AS(select * from ExplainTest UNION ALL select * from ExplainTest) select f1, f2 from myTempViewName")?
+        assert e2.columns.len() == 1u64 && e2.columns[0] == "PLAN"
+        assert exj_text(e2, 0u64, 0u64).contains("WITH RECURSIVE")
+        let wr = lealone.sql.execute(mut db, mut s, "WITH RECURSIVE myTempViewName(f1,f2,f3) AS(select * from ExplainTest UNION ALL select * from ExplainTest) select f1, f2 from myTempViewName")?
+        assert wr.rows.len() == 4u64
+        db.close_session(mut s)
+        db.close()
+    }
+}

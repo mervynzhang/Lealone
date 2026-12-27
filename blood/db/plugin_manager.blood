@@ -1,0 +1,44 @@
+/// Runtime plugin registry keyed by plugin API class and name.
+namespace lealone.db;
+
+pub struct PluginRegistry {
+    priv entries: Vec<(str, str, str)>,
+}
+
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry { entries: Vec.new() }
+}
+
+pub fn PluginRegistry.with_defaults() -> PluginRegistry {
+    let r = PluginRegistry.new()
+    r.register("StorageEngine".clone(), "AOSE".clone(), "AOStorageEngine".clone())
+    r
+}
+
+pub fn PluginRegistry.get_plugin(r: PluginRegistry, api_class: str, name: str) -> Option<str> {
+    for i in 0..r.entries.len() {
+        let e = r.entries[i].clone()
+        if e.0 == api_class && e.1 == name { return Option.Some(e.2.clone()) }
+    }
+    Option.None
+}
+
+pub fn PluginRegistry.register(mut r: PluginRegistry, api_class: str, name: str, impl_name: str) -> () {
+    for i in 0..r.entries.len() {
+        let e = r.entries[i].clone()
+        if e.0 == api_class && e.1 == name {
+            r.entries[i] = (api_class.clone(), name.clone(), impl_name.clone())
+            return ()
+        }
+    }
+    r.entries.push((api_class.clone(), name.clone(), impl_name.clone()))
+}
+
+pub fn PluginRegistry.deregister(mut r: PluginRegistry, api_class: str, name: str) -> () {
+    let kept: Vec<(str, str, str)> = Vec.new()
+    for i in 0..r.entries.len() {
+        let e = r.entries[i].clone()
+        if !(e.0 == api_class && e.1 == name) { kept.push(e) }
+    }
+    r.entries = kept
+}

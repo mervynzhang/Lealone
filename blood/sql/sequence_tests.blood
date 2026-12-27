@@ -1,0 +1,153 @@
+namespace lealone.sql.tests;
+
+priv fn seq_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "CREATE DROP SEQUENCE and NEXT VALUE FOR" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("seq1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE s1")?
+        assert db.sequence_count() == 1u64
+        let a = lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR s1 AS v")?
+        assert seq_text(a, 0u64, 0u64) == "1"
+        let b = lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR s1, NEXT VALUE FOR s1")?
+        assert seq_text(b, 0u64, 0u64) == "2"
+        assert seq_text(b, 0u64, 1u64) == "3"
+        let rows = lealone.sql.execute(mut db, mut s, "SELECT id, NEXT VALUE FOR s1 AS n FROM t ORDER BY id")?
+        assert rows.rows.len() == 3u64
+        assert seq_text(rows, 0u64, 1u64) == "4"
+        assert seq_text(rows, 2u64, 1u64) == "6"
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE s2 START WITH 10 INCREMENT BY 5")?
+        let c = lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR s2 AS x")?
+        assert seq_text(c, 0u64, 0u64) == "10"
+        let d = lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR s2 AS x")?
+        assert seq_text(d, 0u64, 0u64) == "15"
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE IF NOT EXISTS s1")?
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE s2")?
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE IF EXISTS s2")?
+        assert db.sequence_count() == 1u64
+        db.close()
+    }
+}
+
+test "SEQUENCE survives persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-seq-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("seqdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE seq START WITH 5 INCREMENT BY 2")?
+        let a = lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR seq AS v")?
+        assert seq_text(a, 0u64, 0u64) == "5"
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("seqdb", cfg)?
+        let s2 = db2.create_session()
+        assert db2.sequence_count() == 1u64
+        let b = lealone.sql.execute(mut db2, mut s2, "SELECT NEXT VALUE FOR seq AS v")?
+        assert seq_text(b, 0u64, 0u64) == "7"
+        db2.close()
+    }
+}
+
+test "SequenceTest schema create alter drop options and next-value defaults" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("seq_schema_t", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS CreateSequenceTest")?
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE IF EXISTS myseq")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE IF NOT EXISTS myseq START WITH 1000 INCREMENT BY 1 MINVALUE 10 MAXVALUE 10000 CYCLE CACHE 3 BELONGS_TO_TABLE")?
+        let sq = match lealone.db.Database.find_sequence(db, "myseq".clone()) {
+            .Some(v) => v,
+            .None => { assert false; lealone.db.SequenceDef { name: "".clone(), current: 0i64, increment: 1i64, min_value: 0i64, max_value: 0i64, cycle: false, cache: 1i64, belongs_to_table: false } },
+        }
+        assert sq.min_value == 10i64 && sq.max_value == 10000i64
+        assert sq.cycle && sq.cache == 3i64 && sq.belongs_to_table
+
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS CreateSequenceTest(id int primary key, f1 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CreateSequenceTest(id, f1) VALUES(1, myseq.NEXTVAL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CreateSequenceTest(id, f1) VALUES(2, myseq.NEXTVAL)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT f1 FROM CreateSequenceTest where id = 2")?
+        assert seq_text(r, 0u64, 0u64) == "1001"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS CreateSequenceTest")?
+
+        let cv1 = lealone.sql.execute(mut db, mut s, "select myseq.CURRVAL, myseq.NEXTVAL")?
+        assert seq_text(cv1.clone(), 0u64, 0u64) == "1001"
+        assert seq_text(cv1, 0u64, 1u64) == "1002"
+        let cv2 = lealone.sql.execute(mut db, mut s, "select myseq.CURRVAL, myseq.NEXTVAL")?
+        assert seq_text(cv2.clone(), 0u64, 0u64) == "1002"
+        assert seq_text(cv2, 0u64, 1u64) == "1003"
+
+        lealone.sql.execute(mut db, mut s, "ALTER SEQUENCE myseq MAXVALUE 20000")?
+        let sq2 = match lealone.db.Database.find_sequence(db, "myseq".clone()) {
+            .Some(v) => v,
+            .None => { assert false; lealone.db.SequenceDef { name: "".clone(), current: 0i64, increment: 1i64, min_value: 0i64, max_value: 0i64, cycle: false, cache: 1i64, belongs_to_table: false } },
+        }
+        assert sq2.max_value == 20000i64
+
+        lealone.sql.execute(mut db, mut s, "drop table if exists t1_myseq2")?
+        lealone.sql.execute(mut db, mut s, "drop sequence if exists myseq2")?
+        lealone.sql.execute(mut db, mut s, "create sequence if not exists myseq2")?
+        lealone.sql.execute(mut db, mut s, "create table t1_myseq2(f1 int default (next value for myseq2), f2 int)")?
+        lealone.sql.execute(mut db, mut s, "insert into t1_myseq2(f2) values(2)")?
+        let d1 = lealone.sql.execute(mut db, mut s, "select f1 from t1_myseq2 where f2=2")?
+        assert seq_text(d1, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "alter sequence myseq2 restart with 50")?
+        lealone.sql.execute(mut db, mut s, "insert into t1_myseq2(f2) values(3)")?
+        let d2 = lealone.sql.execute(mut db, mut s, "select f1 from t1_myseq2 where f2=3")?
+        assert seq_text(d2, 0u64, 0u64) == "50"
+
+        let drop_failed = try {
+            lealone.sql.execute(mut db, mut s, "DROP SEQUENCE IF EXISTS myseq")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert drop_failed
+        let _ = lealone.db.Database.set_sequence_belongs_to_table(mut db, "myseq".clone(), false)?
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE IF EXISTS myseq")?
+        assert lealone.db.Database.find_sequence(db, "myseq".clone()) is .None
+    }
+}
+
+test "SequenceValue invalid reports typed not found instead of null crash" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("seq_invalid", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE IF EXISTS sv_lost")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE sv_lost START WITH 1 INCREMENT BY 1")?
+        let first = lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR sv_lost")?
+        assert seq_text(first, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE sv_lost")?
+
+        let sql_not_found = try {
+            lealone.sql.execute(mut db, mut s, "SELECT NEXT VALUE FOR sv_lost")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert sql_not_found
+
+        let api_not_found = try {
+            let _ = db.next_sequence_value("sv_lost".clone())?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert api_not_found
+
+        let cur_not_found = try {
+            let _ = db.current_sequence_value("sv_lost".clone())?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert cur_not_found
+    }
+}

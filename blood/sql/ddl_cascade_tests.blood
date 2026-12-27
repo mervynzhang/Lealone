@@ -1,0 +1,182 @@
+namespace lealone.sql.tests;
+
+priv fn dc_upper(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { std.text.push_byte(mut out, b - 32u8) }
+        else { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn dc_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn dc_try_exec(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    try { let _ = lealone.sql.execute(mut db, mut s, sql)?; true } catch { _ => false }
+}
+
+priv fn dc_cleanup(mut db: lealone.db.Database, mut s: lealone.db.Session) needs { std.sys.Clock,  std.sys.Fs } {
+    let _ = dc_try_exec(mut db, mut s, "DROP VIEW IF EXISTS dc_v3".clone())
+    let _ = dc_try_exec(mut db, mut s, "DROP VIEW IF EXISTS dc_v2".clone())
+    let _ = dc_try_exec(mut db, mut s, "DROP VIEW IF EXISTS dc_v1".clone())
+    let _ = dc_try_exec(mut db, mut s, "DROP TABLE IF EXISTS dc_t".clone())
+    let _ = dc_try_exec(mut db, mut s, "DROP TABLE IF EXISTS dc_ps".clone())
+    let _ = dc_try_exec(mut db, mut s, "DROP TABLE IF EXISTS dc_ix".clone())
+}
+
+priv fn dc_init_view_chain(mut db: lealone.db.Database, mut s: lealone.db.Session) needs { std.sys.Clock,  std.sys.Fs } {
+    let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_t(a int primary key, b int)") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO dc_t VALUES(1, 10)") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut s, "CREATE VIEW dc_v1 AS SELECT a, b FROM dc_t") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut s, "CREATE VIEW dc_v2 AS SELECT a FROM dc_v1") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut s, "CREATE VIEW dc_v3 AS SELECT a FROM dc_v2") ?? lealone.sql.empty_result()
+}
+
+test "DdlCascadeTest dependent views table/view drop cascade and column guards" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ddl_cascade_java", lealone.common.default_config())
+        let s = db.create_session()
+
+        // drop table with dependent views fails, then cascade succeeds
+        dc_cleanup(mut db, mut s)
+        dc_init_view_chain(mut db, mut s)
+        assert !dc_try_exec(mut db, mut s, "DROP TABLE dc_t".clone())
+        let tcnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM dc_t")?
+        assert dc_text(tcnt, 0u64, 0u64) == "1"
+        let vcnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM dc_v3")?
+        assert dc_text(vcnt, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE dc_t CASCADE")?
+        assert !dc_try_exec(mut db, mut s, "SELECT * FROM dc_v1".clone())
+        assert !dc_try_exec(mut db, mut s, "SELECT * FROM dc_v2".clone())
+        assert !dc_try_exec(mut db, mut s, "SELECT * FROM dc_v3".clone())
+
+        // drop view default/restrict fails, cascade drops only dependent views
+        dc_cleanup(mut db, mut s)
+        dc_init_view_chain(mut db, mut s)
+        assert !dc_try_exec(mut db, mut s, "DROP VIEW dc_v1".clone())
+        assert !dc_try_exec(mut db, mut s, "DROP VIEW dc_v1 RESTRICT".clone())
+        assert !dc_try_exec(mut db, mut s, "DROP VIEW dc_v2".clone())
+        let v3 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM dc_v3")?
+        assert dc_text(v3, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "DROP VIEW dc_v1 CASCADE")?
+        assert !dc_try_exec(mut db, mut s, "SELECT * FROM dc_v2".clone())
+        assert !dc_try_exec(mut db, mut s, "SELECT * FROM dc_v3".clone())
+        let tcnt2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM dc_t")?
+        assert dc_text(tcnt2, 0u64, 0u64) == "1"
+
+        // drop column not referenced by view succeeds
+        dc_cleanup(mut db, mut s)
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_t(a int primary key, b int)") ?? lealone.sql.empty_result()
+        let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO dc_t VALUES(1, 10)") ?? lealone.sql.empty_result()
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE VIEW dc_v1 AS SELECT a FROM dc_t") ?? lealone.sql.empty_result()
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE dc_t DROP COLUMN b")?
+        let ra = lealone.sql.execute(mut db, mut s, "SELECT a FROM dc_t")?
+        assert dc_text(ra, 0u64, 0u64) == "1"
+        let rv = lealone.sql.execute(mut db, mut s, "SELECT a FROM dc_v1")?
+        assert dc_text(rv, 0u64, 0u64) == "1"
+        assert !dc_try_exec(mut db, mut s, "SELECT b FROM dc_t".clone())
+
+        // drop column referenced by view rejected and state preserved
+        dc_cleanup(mut db, mut s)
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_t(a int primary key, b int)") ?? lealone.sql.empty_result()
+        let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO dc_t VALUES(1, 10)") ?? lealone.sql.empty_result()
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE VIEW dc_v1 AS SELECT b FROM dc_t") ?? lealone.sql.empty_result()
+        let blocked = !dc_try_exec(mut db, mut s, "ALTER TABLE dc_t DROP COLUMN b".clone())
+        assert blocked
+        let rb = lealone.sql.execute(mut db, mut s, "SELECT b FROM dc_t")?
+        assert dc_text(rb, 0u64, 0u64) == "10"
+        let rbv = lealone.sql.execute(mut db, mut s, "SELECT b FROM dc_v1")?
+        assert dc_text(rbv, 0u64, 0u64) == "10"
+        let err_msg = try {
+            let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE dc_t DROP COLUMN b")?
+            "".clone()
+        } catch { err => lealone.common.DbError.message(err) }
+        let up = dc_upper(err_msg)
+        assert up.contains("DC_V1") && !up.contains("ALTER TABLE")
+
+        // add column keeps view valid
+        dc_cleanup(mut db, mut s)
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_t(a int primary key)") ?? lealone.sql.empty_result()
+        let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO dc_t VALUES(1)") ?? lealone.sql.empty_result()
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE VIEW dc_v1 AS SELECT a FROM dc_t") ?? lealone.sql.empty_result()
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE dc_t ADD COLUMN c varchar(10)")?
+        lealone.sql.execute(mut db, mut s, "UPDATE dc_t SET c = 'x'")?
+        let rc = lealone.sql.execute(mut db, mut s, "SELECT c FROM dc_t")?
+        assert dc_text(rc, 0u64, 0u64) == "x"
+        let rv2 = lealone.sql.execute(mut db, mut s, "SELECT a FROM dc_v1")?
+        assert dc_text(rv2, 0u64, 0u64) == "1"
+
+        // prepared statements before/after DDL
+        dc_cleanup(mut db, mut s)
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ps(a int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ps VALUES(1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ps VALUES(2)")?
+        let ps = lealone.sql.prepare("SELECT a FROM dc_ps ORDER BY a")
+        for _ in 0..3u64 {
+            let r = ps.execute(mut db, mut s, Vec.new())?
+            assert r.columns.len() == 1u64 && r.rows.len() == 2u64
+            assert dc_text(r.clone(), 0u64, 0u64) == "1"
+            assert dc_text(r, 1u64, 0u64) == "2"
+        }
+        dc_cleanup(mut db, mut s)
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ps(a int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ps VALUES(1)")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE dc_ps ADD COLUMN b int")?
+        lealone.sql.execute(mut db, mut s, "UPDATE dc_ps SET b = 9")?
+        let ps2 = lealone.sql.prepare("SELECT a, b FROM dc_ps")
+        let r2 = ps2.execute(mut db, mut s, Vec.new())?
+        assert r2.columns.len() == 2u64 && r2.rows.len() == 1u64
+        assert dc_text(r2.clone(), 0u64, 0u64) == "1" && dc_text(r2, 0u64, 1u64) == "9"
+
+        dc_cleanup(mut db, mut s)
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ps(a int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ps VALUES(1)")?
+        let ps3 = lealone.sql.prepare("SELECT * FROM dc_ps")
+        let r3a = ps3.execute(mut db, mut s, Vec.new())?
+        assert r3a.columns.len() == 1u64
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE dc_ps ADD COLUMN b int")?
+        lealone.sql.execute(mut db, mut s, "UPDATE dc_ps SET b = 9")?
+        let r3b = ps3.execute(mut db, mut s, Vec.new())?
+        assert r3b.columns.len() == 2u64 && r3b.rows.len() == 1u64
+        assert dc_text(r3b, 0u64, 1u64) == "9"
+
+        dc_cleanup(mut db, mut s)
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ps(a int, b int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ps VALUES(1, 2)")?
+        let ps4 = lealone.sql.prepare("SELECT b FROM dc_ps WHERE b=?")
+        let pvals: Vec<lealone.common.Value> = Vec.new()
+        pvals.push(lealone.common.Value.Int(2i64))
+        let r4a = ps4.execute(mut db, mut s, pvals.clone())?
+        assert r4a.rows.len() == 1u64
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE dc_ps DROP COLUMN b")?
+        let failed_after_drop = try { let _ = ps4.execute(mut db, mut s, pvals)?; false } catch { _ => true }
+        assert failed_after_drop
+
+        dc_cleanup(mut db, mut s)
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ps(a int)")?
+        let ps5 = lealone.sql.prepare("SELECT * FROM dc_ps")
+        let r5a = ps5.execute(mut db, mut s, Vec.new())?
+        assert r5a.rows.len() == 0u64
+        lealone.sql.execute(mut db, mut s, "DROP TABLE dc_ps")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ps(a int, b int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ps VALUES(1, 2)")?
+        let r5b = ps5.execute(mut db, mut s, Vec.new())?
+        assert r5b.columns.len() == 2u64 && r5b.rows.len() == 1u64
+
+        // order by after create index on existing rows
+        dc_cleanup(mut db, mut s)
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dc_ix(id int primary key, name varchar(10))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dc_ix VALUES(1, 'b'), (2, 'a'), (3, 'd'), (4, 'c')")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX dc_ix_name ON dc_ix(name)")?
+        let r6 = lealone.sql.execute(mut db, mut s, "SELECT name FROM dc_ix ORDER BY name")?
+        let out = ""
+        for i in 0..r6.rows.len() { std.text.push(mut out, dc_text(r6.clone(), i, 0u64)) }
+        assert out == "abcd"
+        dc_cleanup(mut db, mut s)
+        db.close_session(mut s)
+        db.close()
+    }
+}

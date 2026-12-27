@@ -1,0 +1,69 @@
+namespace lealone.sql.tests;
+
+priv fn insj_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "InsertTest multi-row insert from select direct select null_to_default and duplicates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("insert_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE InsertTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE InsertTest2 (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('01', 'a1', 'b', 51)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('02', 'a1', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('03', 'a1', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('25', 'a2', 'b', 51)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('26', 'a2', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('27', 'a2', 'b', 61)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('50', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('51', 'a2', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('52', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('75', 'a1', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('76', 'a2', 'b', 12)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES('77', 'a1', 'b', 12)")?
+        let del1 = lealone.sql.execute(mut db, mut s, "DELETE FROM InsertTest")?
+        assert del1.changes == 12u64
+        let multi = "INSERT INTO InsertTest(pk, f1, f2, f3) VALUES ('01', 'a1', 'b', 12), ('02', 'a1', 'b', 12), ('03', 'a1', 'b', 12), ('25', 'a1', 'b', 12), ('26', 'a1', 'b', 12), ('27', 'a1', 'b', 12), ('50', 'a1', 'b', 12), ('51', 'a1', 'b', 12), ('52', 'a1', 'b', 12), ('75', 'a1', 'b', 12), ('76', 'a1', 'b', 12), ('77', 'a1', 'b', 12)"
+        let m = lealone.sql.execute(mut db, mut s, multi)?
+        assert m.changes == 12u64
+        let del2 = lealone.sql.execute(mut db, mut s, "DELETE FROM InsertTest")?
+        assert del2.changes == 12u64
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS InsertTest3")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS InsertTest3 (f1 int, f2 int NULL_TO_DEFAULT)")?
+        lealone.sql.execute(mut db, mut s, "insert into InsertTest3(f1) values(10)")?
+        let del3 = lealone.sql.execute(mut db, mut s, "DELETE FROM InsertTest3")?
+        assert del3.changes == 1u64
+
+        let ins2 = lealone.sql.execute(mut db, mut s, multi.replace("InsertTest".clone(), "InsertTest2".clone()))?
+        assert ins2.changes == 12u64
+        let ifs = lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) SELECT pk, f1, f2, f3 FROM InsertTest2")?
+        assert ifs.changes == 12u64
+        let del4 = lealone.sql.execute(mut db, mut s, "DELETE FROM InsertTest")?
+        assert del4.changes == 12u64
+        let direct = lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) DIRECT SELECT pk, f1, f2, f3 FROM InsertTest2")?
+        assert direct.changes == 12u64
+        let del5 = lealone.sql.execute(mut db, mut s, "DELETE FROM InsertTest")?
+        assert del5.changes == 12u64
+        let filtered = lealone.sql.execute(mut db, mut s, "INSERT INTO InsertTest(pk, f1, f2, f3) SELECT pk, f1, f2, f3 FROM InsertTest2 WHERE pk='01'")?
+        assert filtered.changes == 1u64
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testUnique")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE testUnique (pk varchar(100) PRIMARY KEY, f1 int)")?
+        let u1 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO testUnique(pk, f1) VALUES('a', 10)")?; true } catch { _ => false }
+        assert u1
+        for i in 2..=3u64 {
+            let _ = try { let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO testUnique(pk, f1) VALUES('a', ${i * 10u64})")?; 0u64 } catch { _ => 0u64 }
+        }
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testPrimaryKeyUniqueIndex")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE testPrimaryKeyUniqueIndex (pk int PRIMARY KEY, f1 int UNIQUE)")?
+        let p1 = try { lealone.sql.execute(mut db, mut s, "INSERT INTO testPrimaryKeyUniqueIndex(pk, f1) VALUES(100, 10)")?; true } catch { _ => false }
+        assert p1
+        for _ in 0..2u64 {
+            let _ = try { let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO testPrimaryKeyUniqueIndex(pk, f1) VALUES(100, 10)")?; 0u64 } catch { _ => 0u64 }
+        }
+        db.close_session(mut s)
+        db.close()
+    }
+}

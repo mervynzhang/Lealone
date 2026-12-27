@@ -1,0 +1,56 @@
+namespace lealone.http.tests;
+
+priv fn hss_header(resp: lealone.http.HttpResponse, name: str) -> str {
+    for i in 0..resp.headers.len() {
+        if resp.headers[i].0 == name { return resp.headers[i].1.clone() }
+    }
+    "".clone()
+}
+
+priv fn hss_has_param(params: Vec<(str, str)>, name: str, value: str) -> bool {
+    for i in 0..params.len() {
+        if params[i].0 == name && params[i].1 == value { return true }
+    }
+    false
+}
+
+test "HttpServerStart test binary servlet dispatch forward and server config params" {
+    let s = lealone.http.HttpServerStart.new()
+    assert s.http2_enabled
+    assert s.async_servlet
+    let engine = lealone.http.HttpServerStart.engine(s.clone())
+
+    let req = lealone.http.HttpRequest.parse("GET /test?name=abc HTTP/1.1\r\nContent-Length: 1\r\n\r\nZ".clone())?
+    assert lealone.http.HttpRequest.query_param(req.clone(), "name".clone()) == Option.Some("abc")
+    assert req.body.len() == 1u64 && req.body.byte(0u64) == 'Z'
+    let resp = lealone.http.HttpServerEngine.handle_request(engine.clone(), req)
+    assert resp.status == 200u16
+    assert hss_header(resp.clone(), "Content-Type".clone()) == "text/plain;charset=UTF-8"
+    assert resp.body_bytes.len() == 128u64
+    for i in 0..128u64 { assert resp.body_bytes[i] == i.to_u8() }
+    let encoded = lealone.http.HttpResponse.encode_bytes(resp.clone())
+    assert encoded.len() > 128u64
+
+    let post = lealone.http.HttpRequest.parse("POST /test?name=p HTTP/1.1\r\nContent-Length: 1\r\n\r\nQ".clone())?
+    let presp = lealone.http.HttpServerEngine.handle_request(engine.clone(), post)
+    assert presp.status == 200u16 && presp.body_bytes.len() == 128u64
+
+    let dreq = lealone.http.HttpRequest.parse("GET /testDispatch?name=dispatch HTTP/1.1\r\n\r\n".clone())?
+    let dresp = lealone.http.HttpServerEngine.handle_request(engine.clone(), dreq)
+    assert dresp.status == 200u16 && dresp.body_bytes.len() == 128u64
+    assert dresp.body_bytes[0] == 0u8 && dresp.body_bytes[127] == 127u8
+    assert hss_header(dresp, "Content-Type".clone()) == "text/plain;charset=UTF-8"
+
+    let dpost = lealone.http.HttpRequest.parse("POST /testDispatch?name=dispatch HTTP/1.1\r\nContent-Length: 1\r\n\r\nX".clone())?
+    let dpresp = lealone.http.HttpServerEngine.handle_request(engine, dpost)
+    assert dpresp.status == 200u16 && dpresp.body_bytes.len() == 128u64
+
+    let params: Vec<(str, str)> = Vec.new()
+    params.push(("router".clone(), "old.Router".clone()))
+    params.push(("http2_enabled".clone(), "false".clone()))
+    params.push(("port".clone(), "9210".clone()))
+    let out = lealone.http.HttpServerStart.apply_server_params(s, params)
+    assert hss_has_param(out.clone(), "router".clone(), "lealone.http.HttpServerStart".clone())
+    assert hss_has_param(out.clone(), "http2_enabled".clone(), "true".clone())
+    assert hss_has_param(out, "port".clone(), "9210".clone())
+}

@@ -1,0 +1,258 @@
+namespace lealone.sql.tests;
+
+priv fn ie_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "INSERT value expressions sequences subqueries and constraints" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, qty INT CHECK (qty >= 0))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1 + 1, upper('abc'), 2 * 5)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (3, concat('a', 'b'), CAST('12' AS INT))")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id, name, qty FROM t ORDER BY id")?
+        assert r.rows.len() == 2u64
+        assert ie_text(r, 0u64, 0u64) == "2" && ie_text(r, 0u64, 1u64) == "ABC" && ie_text(r, 0u64, 2u64) == "10"
+        assert ie_text(r, 1u64, 1u64) == "ab" && ie_text(r, 1u64, 2u64) == "12"
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE seq START WITH 10 INCREMENT BY 2")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t (id, name, qty) VALUES (NEXT VALUE FOR seq, upper('seq'), 3 + 4)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t (id, name, qty) VALUES (NEXT VALUE FOR seq, (SELECT MAX(name) FROM t), 1)")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT id, name, qty FROM t WHERE id >= 10 ORDER BY id")?
+        assert r2.rows.len() == 2u64
+        assert ie_text(r2, 0u64, 0u64) == "10" && ie_text(r2, 0u64, 1u64) == "SEQ" && ie_text(r2, 0u64, 2u64) == "7"
+        assert ie_text(r2, 1u64, 0u64) == "12" && ie_text(r2, 1u64, 2u64) == "1"
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (20, 'bad', 1 - 2)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t")?
+        assert ie_text(cnt, 0u64, 0u64) == "4"
+        db.close()
+    }
+}
+
+test "additional H2 scalar functions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins2", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT power(2, 10), mod(10, 3), floor(2.9), ceil(2.1), sign(-5), sqrt(9), greatest(1, 5, 3), least(1, 5, 3)")?
+        assert ie_text(r, 0u64, 0u64) == "1024.0"
+        assert ie_text(r, 0u64, 1u64) == "1"
+        assert ie_text(r, 0u64, 2u64) == "2.0"
+        assert ie_text(r, 0u64, 3u64) == "3.0"
+        assert ie_text(r, 0u64, 4u64) == "-1"
+        assert ie_text(r, 0u64, 5u64) == "3.0"
+        assert ie_text(r, 0u64, 6u64) == "5"
+        assert ie_text(r, 0u64, 7u64) == "1"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT reverse('abc'), repeat('ab', 3), left('abcdef', 2), right('abcdef', 2), lpad('7', 3, '0'), rpad('7', 3, '.'), concat_ws('-', 'a', NULL, 'b'), ascii('A'), locate('cd', 'abcdef'), position('cd', 'abcdef')")?
+        assert ie_text(r2, 0u64, 0u64) == "cba"
+        assert ie_text(r2, 0u64, 1u64) == "ababab"
+        assert ie_text(r2, 0u64, 2u64) == "ab"
+        assert ie_text(r2, 0u64, 3u64) == "ef"
+        assert ie_text(r2, 0u64, 4u64) == "007"
+        assert ie_text(r2, 0u64, 5u64) == "7.."
+        assert ie_text(r2, 0u64, 6u64) == "a-b"
+        assert ie_text(r2, 0u64, 7u64) == "65"
+        assert ie_text(r2, 0u64, 8u64) == "3"
+        assert ie_text(r2, 0u64, 9u64) == "3"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT sqrt(-1), power(2, NULL), concat_ws('-', 'x', 'y')")?
+        assert ie_text(r3, 0u64, 0u64) == "NULL"
+        assert ie_text(r3, 0u64, 1u64) == "NULL"
+        assert ie_text(r3, 0u64, 2u64) == "x-y"
+        db.close()
+    }
+}
+
+test "GROUP_CONCAT and STRING_AGG aggregates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE tags (id INT PRIMARY KEY, grp TEXT, tag TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO tags VALUES (1, 'a', 'x'), (2, 'a', 'y'), (3, 'a', NULL), (4, 'b', 'z')")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT grp, GROUP_CONCAT(tag) AS g FROM tags GROUP BY grp ORDER BY grp")?
+        assert r.rows.len() == 2u64
+        assert ie_text(r, 0u64, 0u64) == "a" && ie_text(r, 0u64, 1u64) == "x,y"
+        assert ie_text(r, 1u64, 1u64) == "z"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT STRING_AGG(tag) FROM tags WHERE grp = 'none'")?
+        assert ie_text(r2, 0u64, 0u64) == "NULL"
+        db.close()
+    }
+}
+
+test "space bit_length strcmp scalar functions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins4", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT bit_length('ab'), bit_length(X'0102'), strcmp('a', 'b'), strcmp('a', 'a'), strcmp('b', 'a'), length(space(3))")?
+        assert ie_text(r, 0u64, 0u64) == "16"
+        assert ie_text(r, 0u64, 1u64) == "16"
+        assert ie_text(r, 0u64, 2u64) == "-1"
+        assert ie_text(r, 0u64, 3u64) == "0"
+        assert ie_text(r, 0u64, 4u64) == "1"
+        assert ie_text(r, 0u64, 5u64) == "3"
+        db.close()
+    }
+}
+
+test "BOOL_AND EVERY and BOOL_OR aggregates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins5", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE flags (id INT PRIMARY KEY, b BOOL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO flags VALUES (1, TRUE), (2, TRUE), (3, FALSE), (4, NULL)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT BOOL_AND(b), BOOL_OR(b), EVERY(b) FROM flags WHERE id <= 2")?
+        assert ie_text(r, 0u64, 0u64) == "true" && ie_text(r, 0u64, 1u64) == "true" && ie_text(r, 0u64, 2u64) == "true"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT BOOL_AND(b), BOOL_OR(b) FROM flags")?
+        assert ie_text(r2, 0u64, 0u64) == "false" && ie_text(r2, 0u64, 1u64) == "true"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT BOOL_AND(b), BOOL_OR(b) FROM flags WHERE id = 4")?
+        assert ie_text(r3, 0u64, 0u64) == "NULL" && ie_text(r3, 0u64, 1u64) == "NULL"
+        db.close()
+    }
+}
+
+test "trunc char unicode pi bitwise and case aliases" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins6", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT trunc(2.9), char(65), unicode('A'), ROUND(pi(), 2), bitand(6, 3), bitor(4, 1), bitxor(5, 3), lcase('AbC'), ucase('AbC'), char_length('héllo')")?
+        assert ie_text(r, 0u64, 0u64) == "2"
+        assert ie_text(r, 0u64, 1u64) == "A"
+        assert ie_text(r, 0u64, 2u64) == "65"
+        assert ie_text(r, 0u64, 3u64) == "3.14"
+        assert ie_text(r, 0u64, 4u64) == "2"
+        assert ie_text(r, 0u64, 5u64) == "5"
+        assert ie_text(r, 0u64, 6u64) == "6"
+        assert ie_text(r, 0u64, 7u64) == "abc"
+        assert ie_text(r, 0u64, 8u64) == "ABC"
+        assert ie_text(r, 0u64, 9u64) == "5"
+        db.close()
+    }
+}
+
+test "nvl2 mid and charindex functions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins7", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT nvl2(NULL, 'a', 'b'), nvl2('x', 'a', 'b'), mid('abcdef', 2, 3), charindex('cd', 'abcdef')")?
+        assert ie_text(r, 0u64, 0u64) == "b"
+        assert ie_text(r, 0u64, 1u64) == "a"
+        assert ie_text(r, 0u64, 2u64) == "bcd"
+        assert ie_text(r, 0u64, 3u64) == "3"
+        db.close()
+    }
+}
+
+test "variance and standard deviation aggregates" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins8", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE nums (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO nums VALUES (1, 2), (2, 4), (3, 4), (4, 4), (5, 5), (6, 5), (7, 7), (8, 9)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT ROUND(VAR_POP(v), 2), ROUND(STDDEV_POP(v), 2), ROUND(VAR_SAMP(v), 4), ROUND(STDDEV_SAMP(v), 4) FROM nums")?
+        assert ie_text(r, 0u64, 0u64) == "4.0"
+        assert ie_text(r, 0u64, 1u64) == "2.0"
+        assert ie_text(r, 0u64, 2u64) == "4.5714"
+        assert ie_text(r, 0u64, 3u64) == "2.1381"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT VAR_SAMP(v), STDDEV_SAMP(v), VAR_POP(v) FROM nums WHERE id = 1")?
+        assert ie_text(r2, 0u64, 0u64) == "NULL"
+        assert ie_text(r2, 0u64, 1u64) == "NULL"
+        assert ie_text(r2, 0u64, 2u64) == "0.0"
+        db.close()
+    }
+}
+
+test "MEDIAN aggregate and date part functions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins9", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE nums (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO nums VALUES (1, 1), (2, 3), (3, 5), (4, 7)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT MEDIAN(v) FROM nums")?
+        assert ie_text(r, 0u64, 0u64) == "4.0"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT MEDIAN(v) FROM nums WHERE id <= 3")?
+        assert ie_text(r2, 0u64, 0u64) == "3.0"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT MEDIAN(v) FROM nums WHERE id > 10")?
+        assert ie_text(r3, 0u64, 0u64) == "NULL"
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT year('2024-05-17'), month('2024-05-17'), day('2024-05-17'), day_of_month('2024-05-17'), year(NULL)")?
+        assert ie_text(r4, 0u64, 0u64) == "2024"
+        assert ie_text(r4, 0u64, 1u64) == "5"
+        assert ie_text(r4, 0u64, 2u64) == "17"
+        assert ie_text(r4, 0u64, 3u64) == "17"
+        assert ie_text(r4, 0u64, 4u64) == "NULL"
+        db.close()
+    }
+}
+
+test "SQL standard trim substring and date/time functions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins10", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT ASCII(''), ASCII(NULL), TRIM(BOTH 'x' FROM 'xxabxx'), TRIM(LEADING 'x' FROM 'xxabxx'), TRIM(TRAILING 'x' FROM 'xxabxx'), TRIM(LEADING FROM '  ab'), SUBSTRING('abcdef' FROM 2 FOR 3)")?
+        assert ie_text(r, 0u64, 0u64) == "NULL"
+        assert ie_text(r, 0u64, 1u64) == "NULL"
+        assert ie_text(r, 0u64, 2u64) == "ab"
+        assert ie_text(r, 0u64, 3u64) == "abxx"
+        assert ie_text(r, 0u64, 4u64) == "xxab"
+        assert ie_text(r, 0u64, 5u64) == "ab"
+        assert ie_text(r, 0u64, 6u64) == "bcd"
+        let d = lealone.sql.execute(mut db, mut s, "SELECT DAYNAME(DATE '2012-12-21'), DAY_OF_MONTH(DATE '2012-12-21'), DAY_OF_WEEK(DATE '2012-12-21'), DAY_OF_YEAR(DATE '2012-12-21'), MONTHNAME(DATE '2012-12-21'), QUARTER(DATE '2012-12-21'), WEEK(DATE '2012-12-21'), YEAR(DATE '2012-12-21')")?
+        assert ie_text(d, 0u64, 0u64) == "Friday"
+        assert ie_text(d, 0u64, 1u64) == "21"
+        assert ie_text(d, 0u64, 2u64) == "6"
+        assert ie_text(d, 0u64, 3u64) == "356"
+        assert ie_text(d, 0u64, 4u64) == "December"
+        assert ie_text(d, 0u64, 5u64) == "4"
+        assert ie_text(d, 0u64, 6u64) == "51"
+        assert ie_text(d, 0u64, 7u64) == "2012"
+        let i = lealone.sql.execute(mut db, mut s, "SELECT ISO_YEAR(DATE '2012-12-21'), ISO_WEEK(DATE '2012-12-21'), ISO_DAY_OF_WEEK(DATE '2012-12-21'), HOUR(TIMESTAMP '2012-12-21 11:59:59'), MINUTE(TIMESTAMP '2012-12-21 11:59:59'), SECOND(TIMESTAMP '2012-12-21 11:59:59')")?
+        assert ie_text(i, 0u64, 0u64) == "2012"
+        assert ie_text(i, 0u64, 1u64) == "51"
+        assert ie_text(i, 0u64, 2u64) == "5"
+        assert ie_text(i, 0u64, 3u64) == "11"
+        assert ie_text(i, 0u64, 4u64) == "59"
+        assert ie_text(i, 0u64, 5u64) == "59"
+        let a = lealone.sql.execute(mut db, mut s, "SELECT DATEADD('MONTH', 1, DATE '2012-12-21'), DATEDIFF('YEAR', DATE '2001-01-31', DATE '1999-01-31'), DATEDIFF('DAY', DATE '2024-01-01', DATE '2024-01-11'), EXTRACT(DAY FROM DATE '2012-12-21'), EXTRACT(YEAR FROM DATE '2012-12-21')")?
+        assert ie_text(a, 0u64, 0u64) == "2013-01-21"
+        assert ie_text(a, 0u64, 1u64) == "-2"
+        assert ie_text(a, 0u64, 2u64) == "10"
+        assert ie_text(a, 0u64, 3u64) == "21"
+        assert ie_text(a, 0u64, 4u64) == "2012"
+        db.close()
+    }
+}
+
+test "current date time formatdatetime parsedatetime insert quote_ident" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ins11", lealone.common.default_config())
+        let s = db.create_session()
+        let r = lealone.sql.execute(mut db, mut s, "SELECT CURDATE(), CURRENT_DATE(), CURRENT_DATE, CURTIME(), CURRENT_TIME(), CURRENT_TIME, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP, NOW()")?
+        assert ie_text(r, 0u64, 0u64) == "2024-01-02"
+        assert ie_text(r, 0u64, 1u64) == "2024-01-02" && ie_text(r, 0u64, 2u64) == "2024-01-02"
+        assert ie_text(r, 0u64, 3u64) == "03:04:05"
+        assert ie_text(r, 0u64, 4u64) == "03:04:05" && ie_text(r, 0u64, 5u64) == "03:04:05"
+        assert ie_text(r, 0u64, 6u64) == "2024-01-02 03:04:05.678"
+        assert ie_text(r, 0u64, 7u64) == "2024-01-02 03:04:05.678"
+        assert ie_text(r, 0u64, 8u64) == "2024-01-02 03:04:05.678"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT NOW(0), NOW(1), NOW(2), NOW(3), NOW(4)")?
+        assert ie_text(r2, 0u64, 0u64) == "2024-01-02 03:04:05.0"
+        assert ie_text(r2, 0u64, 1u64) == "2024-01-02 03:04:05.6"
+        assert ie_text(r2, 0u64, 2u64) == "2024-01-02 03:04:05.67"
+        assert ie_text(r2, 0u64, 3u64) == "2024-01-02 03:04:05.678"
+        assert ie_text(r2, 0u64, 4u64) == "2024-01-02 03:04:05.678"
+        let f = lealone.sql.execute(mut db, mut s, "SELECT FORMATDATETIME(TIMESTAMP '2012-12-21 11:59:59', 'EEE, d MMM yyyy HH:mm:ss z', 'en', 'GMT'), FORMATDATETIME(NULL, 'yyyy'), FORMATDATETIME(TIMESTAMP '2012-12-21 11:59:59', NULL), PARSEDATETIME('Sat, 3 Feb 2001 03:05:06 GMT', 'EEE, d MMM yyyy HH:mm:ss z', 'en', 'GMT')")?
+        assert ie_text(f, 0u64, 0u64) == "Fri, 21 Dec 2012 11:59:59 GMT"
+        assert ie_text(f, 0u64, 1u64) == "NULL"
+        assert ie_text(f, 0u64, 2u64) == "NULL"
+        assert ie_text(f, 0u64, 3u64) == "2001-02-03 03:05:06.0"
+        let x = lealone.sql.execute(mut db, mut s, "SELECT INSERT('Quadratic', 3, 4, 'What'), QUOTE_IDENT('a\"b'), INSERT(NULL, 1, 1, 'x')")?
+        assert ie_text(x, 0u64, 0u64) == "QuWhattic"
+        assert ie_text(x, 0u64, 1u64) == "\"a\"\"b\""
+        assert ie_text(x, 0u64, 2u64) == "NULL"
+        db.close()
+    }
+}

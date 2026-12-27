@@ -1,0 +1,35 @@
+/// Blood equivalents of AoseTestBase storage/map/cursor helpers.
+namespace lealone.aose;
+
+pub fn AoseTestBase.open_storage() -> AOStorage {
+    AoseTestBase.open_storage_with(1024u64, 0u64)
+}
+
+pub fn AoseTestBase.open_storage_with(page_size: u64, cache_size: u64) -> AOStorage {
+    let _ = cache_size
+    let cfg = lealone.common.default_config().with_persistence(false)
+    cfg.page_size = page_size
+    AOStorage.new(cfg)
+}
+
+pub fn AoseTestBase.open_map(mut storage: AOStorage, name: str) -> u64 {
+    AOStorage.open_map(mut storage, name)
+}
+
+pub fn AoseTestBase.init_map(mut storage: AOStorage, name: str, clear: bool) -> u64 {
+    let id = AOStorage.open_map(mut storage, name)
+    if clear { AOStorage.clear_map(mut storage, id) }
+    id
+}
+
+pub fn AoseTestBase.cursor_count<K: std.Clone, V: std.Clone>(mut c: BTreeCursor<K, V>) -> u64 {
+    let n = 0u64
+    let running = true
+    while running {
+        match c.next() {
+            .Some(_) => n += 1u64,
+            .None => running = false,
+        }
+    }
+    n
+}

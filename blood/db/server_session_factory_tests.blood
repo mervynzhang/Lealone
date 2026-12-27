@@ -1,0 +1,33 @@
+namespace lealone.db.tests;
+
+test "ServerSessionFactoryTest create server session missing database error code" {
+    let known: Vec<str> = Vec.new()
+    let f = lealone.db.ServerSessionFactory.new(known)
+    let url = "jdbc:lealone:tcp://localhost:9210/NOT_FOUND".clone()
+    let code = try {
+        let _ = lealone.db.ServerSessionFactory.create_session(f.clone(), url.clone())?
+        0i32
+    } catch {
+        err => lealone.common.DbError.error_code(err),
+    }
+    assert code == 90013
+    assert lealone.common.ErrorCode.number(lealone.common.ErrorCode.DatabaseNotFound1) == 90013
+
+    let msg = try {
+        let _ = lealone.db.ServerSessionFactory.create_session(f, url)?
+        "".clone()
+    } catch {
+        err => lealone.common.DbError.message(err),
+    }
+    assert msg.contains("NOT_FOUND")
+}
+
+test "ServerSessionFactoryTest create server session known database" {
+    let known: Vec<str> = Vec.new()
+    known.push("TESTDB".clone())
+    let f = lealone.db.ServerSessionFactory.new(known)
+    let url = "jdbc:lealone:tcp://localhost:9210/TESTDB".clone()
+    let s = lealone.db.ServerSessionFactory.create_session(f, url)?
+    assert s.status is lealone.db.SessionStatus.Open
+    assert s.user == "admin"
+}

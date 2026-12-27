@@ -1,0 +1,202 @@
+namespace lealone.sql.tests;
+
+priv fn imj_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn imj_count(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    imj_text(r, 0u64, 0u64)
+}
+
+priv fn imj_dirty(mut db: lealone.db.Database, level: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let su = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut su, "DELETE FROM t_dirty") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut su, "INSERT INTO t_dirty(id, v) VALUES(1, 10)") ?? lealone.sql.empty_result()
+    db.close_session(mut su)
+    let a = db.create_session()
+    let b = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut a, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "UPDATE t_dirty SET v = 20 WHERE id = 1") ?? lealone.sql.empty_result()
+    let r = lealone.sql.execute(mut db, mut a, "SELECT v FROM t_dirty WHERE id = 1") ?? lealone.sql.empty_result()
+    let out = imj_text(r, 0u64, 0u64)
+    let _ = lealone.sql.execute(mut db, mut b, "COMMIT") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "ROLLBACK") ?? lealone.sql.empty_result()
+    db.close_session(mut a)
+    db.close_session(mut b)
+    out
+}
+
+priv fn imj_nrr(mut db: lealone.db.Database, level: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let su = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut su, "DELETE FROM t_nrr") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut su, "INSERT INTO t_nrr(id, v) VALUES(1, 10)") ?? lealone.sql.empty_result()
+    db.close_session(mut su)
+    let a = db.create_session()
+    let b = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut a, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "BEGIN") ?? lealone.sql.empty_result()
+    let r1 = lealone.sql.execute(mut db, mut a, "SELECT v FROM t_nrr WHERE id = 1") ?? lealone.sql.empty_result()
+    assert imj_text(r1, 0u64, 0u64) == "10"
+    let _ = lealone.sql.execute(mut db, mut b, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "UPDATE t_nrr SET v = 20 WHERE id = 1") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "COMMIT") ?? lealone.sql.empty_result()
+    let r2 = lealone.sql.execute(mut db, mut a, "SELECT v FROM t_nrr WHERE id = 1") ?? lealone.sql.empty_result()
+    let out = imj_text(r2, 0u64, 0u64)
+    let _ = lealone.sql.execute(mut db, mut a, "ROLLBACK") ?? lealone.sql.empty_result()
+    db.close_session(mut a)
+    db.close_session(mut b)
+    out
+}
+
+priv fn imj_phantom(mut db: lealone.db.Database, level: str) -> (i64, i64) needs { std.sys.Clock,  std.sys.Fs } {
+    let su = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut su, "DELETE FROM t_phantom") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut su, "INSERT INTO t_phantom(id, v) VALUES(1, 10), (2, 20), (3, 30)") ?? lealone.sql.empty_result()
+    db.close_session(mut su)
+    let a = db.create_session()
+    let b = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut a, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "BEGIN") ?? lealone.sql.empty_result()
+    let c1 = lealone.sql.execute(mut db, mut a, "SELECT COUNT(*) FROM t_phantom") ?? lealone.sql.empty_result()
+    assert imj_text(c1, 0u64, 0u64) == "3"
+    let _ = lealone.sql.execute(mut db, mut b, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "INSERT INTO t_phantom(id, v) VALUES(4, 40)") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "COMMIT") ?? lealone.sql.empty_result()
+    let c2 = lealone.sql.execute(mut db, mut a, "SELECT COUNT(*) FROM t_phantom") ?? lealone.sql.empty_result()
+    let sc = lealone.sql.execute(mut db, mut a, "SELECT id FROM t_phantom") ?? lealone.sql.empty_result()
+    let c2n: i64 = try { std.num.parse_i64(imj_text(c2, 0u64, 0u64))? } catch { std.Malformed { .. } => -1i64, std.Overflow {} => -1i64 }
+    let out = (c2n, sc.rows.len().to_i64())
+    let _ = lealone.sql.execute(mut db, mut a, "ROLLBACK") ?? lealone.sql.empty_result()
+    db.close_session(mut a)
+    db.close_session(mut b)
+    out
+}
+
+priv fn imj_lost(mut db: lealone.db.Database, level: str) -> (i64, i64, i64, i32) needs { std.sys.Clock,  std.sys.Fs } {
+    let su = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut su, "DELETE FROM t_lost") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut su, "INSERT INTO t_lost(id, v) VALUES(1, 0)") ?? lealone.sql.empty_result()
+    db.close_session(mut su)
+    let a = db.create_session()
+    let b = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut a, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "SET LOCK_TIMEOUT 300") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "SET LOCK_TIMEOUT 300") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "BEGIN") ?? lealone.sql.empty_result()
+    let ar = lealone.sql.execute(mut db, mut a, "SELECT v FROM t_lost WHERE id = 1") ?? lealone.sql.empty_result()
+    let br = lealone.sql.execute(mut db, mut b, "SELECT v FROM t_lost WHERE id = 1") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "UPDATE t_lost SET v = v + 1 WHERE id = 1") ?? lealone.sql.empty_result()
+    let berr = try {
+        let _ = lealone.sql.execute(mut db, mut b, "UPDATE t_lost SET v = v + 1 WHERE id = 1")?;
+        0i32
+    } catch { e => lealone.common.DbError.error_code(e) }
+    let _ = lealone.sql.execute(mut db, mut b, "ROLLBACK") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut a, "COMMIT") ?? lealone.sql.empty_result()
+    let fin = lealone.sql.execute(mut db, mut a, "SELECT v FROM t_lost WHERE id = 1") ?? lealone.sql.empty_result()
+    let a0: i64 = 0i64
+    let b0: i64 = 0i64
+    let f0: i64 = 0i64
+    let a0 = try { std.num.parse_i64(imj_text(ar, 0u64, 0u64))? } catch { std.Malformed { .. } => -1i64, std.Overflow {} => -1i64 }
+    let b0 = try { std.num.parse_i64(imj_text(br, 0u64, 0u64))? } catch { std.Malformed { .. } => -1i64, std.Overflow {} => -1i64 }
+    let f0 = try { std.num.parse_i64(imj_text(fin, 0u64, 0u64))? } catch { std.Malformed { .. } => -1i64, std.Overflow {} => -1i64 }
+    let out = (a0, b0, f0, berr)
+    db.close_session(mut a)
+    db.close_session(mut b)
+    out
+}
+
+test "IsolationMatrixTest 4x4 dirty non-repeatable and phantom matrix" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("iso_java_1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_dirty (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_nrr (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_phantom (id INT PRIMARY KEY, v INT)")?
+        db.close_session(mut s)
+
+        assert imj_dirty(mut db, "READ UNCOMMITTED".clone()) == "20"
+        assert imj_dirty(mut db, "READ COMMITTED".clone()) == "10"
+        assert imj_dirty(mut db, "REPEATABLE READ".clone()) == "10"
+        assert imj_dirty(mut db, "SERIALIZABLE".clone()) == "10"
+
+        assert imj_nrr(mut db, "READ UNCOMMITTED".clone()) == "20"
+        assert imj_nrr(mut db, "READ COMMITTED".clone()) == "20"
+        assert imj_nrr(mut db, "REPEATABLE READ".clone()) == "10"
+        assert imj_nrr(mut db, "SERIALIZABLE".clone()) == "10"
+
+        let p_ru = imj_phantom(mut db, "READ UNCOMMITTED".clone())
+        assert p_ru.0 == 4i64 && p_ru.1 == 4i64
+        let p_rc = imj_phantom(mut db, "READ COMMITTED".clone())
+        assert p_rc.0 == 4i64 && p_rc.1 == 4i64
+        let p_rr = imj_phantom(mut db, "REPEATABLE READ".clone())
+        assert p_rr.1 == 3i64 && (p_rr.0 == 3i64 || p_rr.0 == 4i64)
+        let p_ser = imj_phantom(mut db, "SERIALIZABLE".clone())
+        assert p_ser.0 == 3i64 && p_ser.1 == 3i64
+
+        db.close()
+    }
+}
+
+test "IsolationMatrixTest 4x4 lost update and lock timeout" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("iso_java_2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_lost (id INT PRIMARY KEY, v INT)")?
+        db.close_session(mut s)
+
+        let levels = ["READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"]
+        for i in 0..levels.len() {
+            let lu = imj_lost(mut db, levels[i].clone())
+            assert lu.0 == 0i64 && lu.1 == 0i64
+            let lock_err = lu.3 == 50200 || lu.3 == 40001
+            assert lock_err
+            assert lu.2 == 2i64 || (lu.2 == 1i64 && lock_err)
+        }
+
+        // lockTimeout_blocksAtMostLockTimeout: second writer conflicts while holder's row lock is active.
+        let s1 = db.create_session()
+        lealone.sql.execute(mut db, mut s1, "DELETE FROM t_lost")?
+        lealone.sql.execute(mut db, mut s1, "INSERT INTO t_lost(id, v) VALUES(1, 0)")?
+        db.close_session(mut s1)
+        let holder = db.create_session()
+        let waiter = db.create_session()
+        let _ = lealone.sql.execute(mut db, mut holder, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut waiter, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut holder, "UPDATE t_lost SET v = v + 1 WHERE id = 1")?
+        let timer = std.time.Timer.start()
+        let err_msg = try {
+            let _ = lealone.sql.execute(mut db, mut waiter, "UPDATE t_lost SET v = v + 1 WHERE id = 1")?
+            "".clone()
+        } catch { e => lealone.common.DbError.message(e) }
+        let waited = timer.elapsed_ms()
+        assert err_msg.contains("Timeout trying to lock")
+        assert waited >= 1000u64 && waited < 15000u64
+        // Java INITIAL_LOCK_TIMEOUT is 2000ms; SET LOCK_TIMEOUT 0 fails immediately.
+        let defaults = db.create_session()
+        assert defaults.lock_timeout == 2000u64
+        db.close_session(mut defaults)
+        let waiter0 = db.create_session()
+        lealone.sql.execute(mut db, mut waiter0, "SET LOCK_TIMEOUT 0")?
+        lealone.sql.execute(mut db, mut waiter0, "SET AUTOCOMMIT false")?
+        let t0 = std.time.Timer.start()
+        let err0 = try {
+            let _ = lealone.sql.execute(mut db, mut waiter0, "UPDATE t_lost SET v = v + 1 WHERE id = 1")?
+            "".clone()
+        } catch { e => lealone.common.DbError.message(e) }
+        assert err0.contains("Timeout trying to lock")
+        assert t0.elapsed_ms() < 500u64
+        db.close_session(mut waiter0)
+        db.rollback_session(mut holder)
+        db.close_session(mut holder)
+        db.close_session(mut waiter)
+        db.close()
+    }
+}

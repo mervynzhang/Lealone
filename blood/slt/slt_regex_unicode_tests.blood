@@ -1,0 +1,581 @@
+namespace lealone.slt.tests;
+
+priv fn rxu_rule(regex: str) -> lealone.slt.Rule {
+    lealone.slt.Rule { id: "RXU".clone(), regex: regex.clone(), reason: "unicode test".clone() }
+}
+
+priv fn rxu_matches(pattern: str, text: str) -> bool {
+    lealone.slt.Rule.matches(rxu_rule(pattern.clone()), text.clone())
+}
+
+test "SLT regex unicode code point literals dot quantifiers classes and case folding" {
+    // UTF-8 literal matching including CJK and emoji code points.
+    assert rxu_matches("^中文$".clone(), "中文".clone())
+    assert !rxu_matches("^中文$".clone(), "中x".clone())
+    assert rxu_matches("^😀🚀+$".clone(), "😀🚀🚀".clone())
+    assert !rxu_matches("^😀🚀+$".clone(), "😀".clone())
+    assert rxu_matches("^a中b$".clone(), "a中b".clone())
+    assert !rxu_matches("^a中b$".clone(), "ab".clone())
+
+    // '.' consumes one Unicode code point, not one UTF-8 byte.
+    assert rxu_matches("^.$".clone(), "中".clone())
+    assert rxu_matches("^.$".clone(), "😀".clone())
+    assert rxu_matches("^.$".clone(), "é".clone())
+    assert !rxu_matches("^.$".clone(), "中文".clone())
+    assert !rxu_matches("^..$".clone(), "中".clone())
+    assert rxu_matches("^..$".clone(), "中文".clone())
+
+    // Quantifiers count code points and class ranges compare code points.
+    assert rxu_matches("^é{2}$".clone(), "éé".clone())
+    assert !rxu_matches("^é{2}$".clone(), "é".clone())
+    assert rxu_matches("^[α-ω]+$".clone(), "αβγ".clone())
+    assert !rxu_matches("^[α-ω]+$".clone(), "ΑΒΓ".clone())
+    assert rxu_matches("^[中-文]{2}$".clone(), "中文".clone())
+    assert rxu_matches("^[😀-🚀]+$".clone(), "😀🚀".clone())
+
+    // Unicode-aware case-insensitive matching (?i).
+    assert rxu_matches("(?i)^café$".clone(), "CAFÉ".clone())
+    assert rxu_matches("(?i)^привет$".clone(), "ПРИВЕТ".clone())
+    assert rxu_matches("(?i)^[α-ω]+$".clone(), "ΑΒΓ".clone())
+    assert !rxu_matches("(?i)^café$".clone(), "cafe".clone())
+
+    // Find semantics starts at code-point boundaries and does not split bytes.
+    assert rxu_matches("中".clone(), "a中文b".clone())
+    assert rxu_matches("🚀".clone(), "😀🚀😀".clone())
+    assert !rxu_matches("^x中$".clone(), "xx中".clone())
+}
+
+test "SLT regex unicode property escapes letters digits spaces punctuation and classes" {
+    // Letter properties use real Unicode alphabetic predicates.
+    assert rxu_matches("^\\p{L}+$".clone(), "中文".clone())
+    assert rxu_matches("^\\p{L}+$".clone(), "Привет".clone())
+    assert rxu_matches("^\\p{L}+$".clone(), "Αθήνα".clone())
+    assert rxu_matches("^\\p{Alpha}+$".clone(), "café".clone())
+    assert !rxu_matches("^\\p{L}+$".clone(), "A1".clone())
+
+    // Upper/lower case properties.
+    assert rxu_matches("^\\p{Lu}+$".clone(), "CAFÉ".clone())
+    assert rxu_matches("^\\p{Lu}+$".clone(), "ΑΒΓ".clone())
+    assert rxu_matches("^\\p{Lu}+$".clone(), "ПРИВЕТ".clone())
+    assert !rxu_matches("^\\p{Lu}+$".clone(), "café".clone())
+    assert !rxu_matches("^\\p{Lu}+$".clone(), "中文".clone())
+    assert rxu_matches("^\\p{Ll}+$".clone(), "café".clone())
+    assert rxu_matches("^\\p{Ll}+$".clone(), "привет".clone())
+    assert !rxu_matches("^\\p{Ll}+$".clone(), "CAFÉ".clone())
+
+    // Numeric properties cover Arabic-Indic and Devanagari digits.
+    assert rxu_matches("^\\p{N}+$".clone(), "١٢٣".clone())
+    assert rxu_matches("^\\p{N}+$".clone(), "१२३".clone())
+    assert rxu_matches("^\\p{Digit}+$".clone(), "١٢٣".clone())
+    assert rxu_matches("^\\p{Digit}+$".clone(), "१२३".clone())
+    assert !rxu_matches("^\\p{Digit}+$".clone(), "abc".clone())
+    assert rxu_matches("^\\p{Alnum}+$".clone(), "A中١".clone())
+
+    // Unicode whitespace (NBSP and ideographic space).
+    let nbsp = std.text.from_scalar(std.text.Char(0x00A0u32))
+    let ideo_space = std.text.from_scalar(std.text.Char(0x3000u32))
+    assert rxu_matches("^\\p{Space}+$".clone(), nbsp.clone())
+    assert rxu_matches("^\\p{Space}+$".clone(), ideo_space.clone())
+    assert !rxu_matches("^\\p{Space}+$".clone(), "A".clone())
+
+    // Properties inside bracket classes and negated properties.
+    assert rxu_matches("^[\\p{L}\\d]+$".clone(), "中1A".clone())
+    assert !rxu_matches("^[\\p{L}\\d]+$".clone(), "中!".clone())
+    assert rxu_matches("^\\P{L}+$".clone(), "123!".clone())
+    assert !rxu_matches("^\\P{L}+$".clone(), "中A".clone())
+    assert rxu_matches("^[^\\p{L}]+$".clone(), "123!".clone())
+    assert !rxu_matches("^[^\\p{L}]+$".clone(), "中A".clone())
+
+    // ASCII and punctuation properties.
+    assert rxu_matches("^\\p{ASCII}+$".clone(), "abc123".clone())
+    assert !rxu_matches("^\\p{ASCII}+$".clone(), "é".clone())
+    assert rxu_matches("^\\p{Punct}+$".clone(), "，。！".clone())
+    assert !rxu_matches("^\\p{Punct}+$".clone(), "中文".clone())
+}
+
+test "SLT regex unicode scripts blocks general categories and aliases" {
+    // Script properties (long names, short aliases, sc= and Is prefix).
+    assert rxu_matches("^\\p{Latin}+$".clone(), "Café".clone())
+    assert rxu_matches("^\\p{Greek}+$".clone(), "Αθήνα".clone())
+    assert rxu_matches("^\\p{IsGreek}+$".clone(), "Ωμέγα".clone())
+    assert rxu_matches("^\\p{sc=Cyrl}+$".clone(), "Привет".clone())
+    assert rxu_matches("^\\p{Arabic}+$".clone(), "مرحبا".clone())
+    assert rxu_matches("^\\p{Hebrew}+$".clone(), "שלום".clone())
+    assert rxu_matches("^\\p{Devanagari}+$".clone(), "नमस्ते".clone())
+    assert rxu_matches("^\\p{Han}+$".clone(), "中文".clone())
+    assert rxu_matches("^\\p{Hiragana}+$".clone(), "ひらがな".clone())
+    assert rxu_matches("^\\p{Katakana}+$".clone(), "カタカナ".clone())
+    assert rxu_matches("^\\p{Hangul}+$".clone(), "한글".clone())
+    assert !rxu_matches("^\\p{Greek}+$".clone(), "Latin".clone())
+    assert rxu_matches("^\\P{Greek}+$".clone(), "Latin".clone())
+    assert rxu_matches("^[\\p{Latin}\\p{Greek}]+$".clone(), "aΩ".clone())
+
+    // Unicode blocks (In<Block>, block=..., hyphen/space normalization).
+    assert rxu_matches("^\\p{InBasicLatin}+$".clone(), "abcXYZ09".clone())
+    assert !rxu_matches("^\\p{InBasicLatin}+$".clone(), "é".clone())
+    assert rxu_matches("^\\p{InGreekandCoptic}+$".clone(), "Ωμέγα".clone())
+    assert rxu_matches("^\\p{InCJKUnifiedIdeographs}+$".clone(), "中文漢字".clone())
+    assert rxu_matches("^\\p{InHiragana}+$".clone(), "ひらがな".clone())
+    assert rxu_matches("^\\p{InHangulSyllables}+$".clone(), "한글".clone())
+    assert rxu_matches("^\\p{block=Latin-1Supplement}+$".clone(), "é".clone())
+    assert rxu_matches("^\\p{InEmoticons}+$".clone(), "😀😃".clone())
+
+    // Full General_Category names, subcategories, gc= alias and marks/symbols.
+    assert rxu_matches("^\\p{Letter}+$".clone(), "Ab中".clone())
+    assert rxu_matches("^\\p{Uppercase_Letter}+$".clone(), "ABΩ".clone())
+    assert rxu_matches("^\\p{Lowercase_Letter}+$".clone(), "abω".clone())
+    let titlecase = std.text.from_scalar(std.text.Char(0x01C5u32))
+    assert rxu_matches("^\\p{Titlecase_Letter}$".clone(), titlecase.clone())
+    assert rxu_matches("^\\p{gc=Lu}$".clone(), "A".clone())
+    assert rxu_matches("^\\p{gc=Ll}$".clone(), "a".clone())
+    assert rxu_matches("^\\p{Decimal_Number}+$".clone(), "123".clone())
+    assert rxu_matches("^\\p{Letter_Number}+$".clone(), "Ⅳ".clone())
+    assert rxu_matches("^\\p{Other_Number}+$".clone(), "²".clone())
+    let combining_acute = std.text.from_scalar(std.text.Char(0x0301u32))
+    assert rxu_matches("^a\\p{Nonspacing_Mark}$".clone(), "a${combining_acute}".clone())
+    let enclosing_circle = std.text.from_scalar(std.text.Char(0x20DDu32))
+    assert rxu_matches("^a\\p{Enclosing_Mark}$".clone(), "a${enclosing_circle}".clone())
+    assert rxu_matches("^\\p{Connector_Punctuation}+$".clone(), "__".clone())
+    assert rxu_matches("^\\p{Dash_Punctuation}+$".clone(), "--".clone())
+    assert rxu_matches("^\\p{Open_Punctuation}$".clone(), "(".clone())
+    assert rxu_matches("^\\p{Close_Punctuation}$".clone(), ")".clone())
+    assert rxu_matches("^\\p{Initial_Punctuation}$".clone(), "«".clone())
+    assert rxu_matches("^\\p{Final_Punctuation}$".clone(), "»".clone())
+    let nbsp2 = std.text.from_scalar(std.text.Char(0x00A0u32))
+    assert rxu_matches("^\\p{Space_Separator}$".clone(), nbsp2.clone())
+    let line_sep = std.text.from_scalar(std.text.Char(0x2028u32))
+    assert rxu_matches("^\\p{Line_Separator}$".clone(), line_sep.clone())
+    assert rxu_matches("^\\p{Control}$".clone(), "\t".clone())
+    let zwsp = std.text.from_scalar(std.text.Char(0x200Bu32))
+    assert rxu_matches("^\\p{Format}$".clone(), zwsp.clone())
+    assert rxu_matches("^\\p{Currency_Symbol}$".clone(), "€".clone())
+    assert rxu_matches("^\\p{Math_Symbol}$".clone(), "+".clone())
+    assert rxu_matches("^\\p{Other_Symbol}$".clone(), "©".clone())
+    let pua = std.text.from_scalar(std.text.Char(0xE000u32))
+    assert rxu_matches("^\\p{Private_Use}$".clone(), pua.clone())
+    assert rxu_matches("^\\p{Graph}+$".clone(), "a中!".clone())
+    assert !rxu_matches("^\\p{Graph}+$".clone(), " ".clone())
+    assert rxu_matches("^\\p{Blank}$".clone(), "\t".clone())
+    assert rxu_matches("^\\p{JavaUpperCase}+$".clone(), "AZ".clone())
+}
+
+priv fn rxu_cp(c: u32) -> str {
+    std.text.from_scalar(std.text.Char(c))
+}
+
+priv fn rxu_cp_matches(pattern: str, c: u32) -> bool {
+    rxu_matches(pattern, rxu_cp(c))
+}
+
+test "SLT regex JDK21 unicode tables exhaustively partition all code points and boundaries" {
+    assert lealone.slt.rx_unicode_gc_count() == 30u64
+    assert lealone.slt.rx_unicode_script_count() == 164u64
+    assert lealone.slt.rx_unicode_block_count() == 327u64
+
+    // Every code point has one General_Category and one Unicode Script; every
+    // change of category/script/block occurs exactly at a table boundary where
+    // the old name matches cp-1 (not cp) and the new name matches cp (not cp-1).
+    let cp = 0u64
+    let prev_gc = lealone.slt.rx_unicode_gc_code(0u32)
+    let prev_sc = lealone.slt.rx_unicode_script_code(0u32)
+    let prev_blk = lealone.slt.rx_unicode_block_code(0u32)
+    while cp <= 0x10FFFFu64 {
+        let c = cp.to_u32()
+        let gc = lealone.slt.rx_unicode_gc_code(c)
+        assert gc < 30u64
+        let sc = lealone.slt.rx_unicode_script_code(c)
+        assert sc != u64.MAX && sc < 164u64
+        let fl = lealone.slt.rx_unicode_fold_len(c)
+        assert fl >= 1u64 && fl <= 3u64
+        let scx = lealone.slt.rx_unicode_scx_of(c)
+        if scx == u64.MAX {
+            assert lealone.slt.rx_unicode_scx_has(c, sc)
+        } else {
+            assert scx < lealone.slt.rx_unicode_scx_set_count()
+            let scnt = lealone.slt.rx_unicode_scx_set_script_count(scx)
+            assert scnt > 0u64
+            let si = 0u64
+            while si < scnt {
+                assert lealone.slt.rx_unicode_scx_has(c, lealone.slt.rx_unicode_scx_set_script(scx, si))
+                si += 1u64
+            }
+        }
+        let blk = lealone.slt.rx_unicode_block_code(c)
+        if cp > 0u64 {
+            let prev_cp = (cp - 1u64).to_u32()
+            if gc != prev_gc {
+                let pn = lealone.slt.rx_unicode_gc_name(prev_gc)
+                let cn = lealone.slt.rx_unicode_gc_name(gc)
+                match lealone.slt.rx_unicode_gc_match(pn.clone(), prev_cp) {
+                    Option.Some(v) => assert v,
+                    Option.None => assert false,
+                }
+                match lealone.slt.rx_unicode_gc_match(pn, c) {
+                    Option.Some(v) => assert !v,
+                    Option.None => assert false,
+                }
+                match lealone.slt.rx_unicode_gc_match(cn.clone(), c) {
+                    Option.Some(v) => assert v,
+                    Option.None => assert false,
+                }
+                match lealone.slt.rx_unicode_gc_match(cn, prev_cp) {
+                    Option.Some(v) => assert !v,
+                    Option.None => assert false,
+                }
+                prev_gc = gc
+            }
+            if sc != prev_sc {
+                let pn = lealone.slt.rx_unicode_script_name(prev_sc)
+                let cn = lealone.slt.rx_unicode_script_name(sc)
+                assert lealone.slt.rx_unicode_script_match(pn.clone(), prev_cp)
+                assert !lealone.slt.rx_unicode_script_match(pn, c)
+                assert lealone.slt.rx_unicode_script_match(cn.clone(), c)
+                assert !lealone.slt.rx_unicode_script_match(cn, prev_cp)
+                prev_sc = sc
+            }
+            if blk != prev_blk {
+                if prev_blk != u64.MAX {
+                    let pn = lealone.slt.rx_unicode_block_name(prev_blk)
+                    assert lealone.slt.rx_unicode_block_match(pn.clone(), prev_cp)
+                    assert !lealone.slt.rx_unicode_block_match(pn, c)
+                }
+                if blk != u64.MAX {
+                    let cn = lealone.slt.rx_unicode_block_name(blk)
+                    assert lealone.slt.rx_unicode_block_match(cn.clone(), c)
+                    assert !lealone.slt.rx_unicode_block_match(cn, prev_cp)
+                }
+                prev_blk = blk
+            }
+        }
+        cp += 1u64
+    }
+
+    // Every generated alias/name entry resolves to a real table.
+    let i = 0u64
+    while i < lealone.slt.rx_unicode_gc_alias_count() {
+        let nm = lealone.slt.rx_unicode_gc_alias_name(i)
+        assert lealone.slt.rx_unicode_gc_match(nm, 0x41u32).is_some()
+        i += 1u64
+    }
+    i = 0u64
+    while i < lealone.slt.rx_unicode_script_alias_count() {
+        let nm = lealone.slt.rx_unicode_script_alias_name(i)
+        let id = lealone.slt.rx_unicode_script_alias_id(i)
+        match lealone.slt.rx_unicode_script_code_of(nm) {
+            Option.Some(v) => assert v == id,
+            Option.None => assert false,
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < lealone.slt.rx_unicode_block_alias_count() {
+        let nm = lealone.slt.rx_unicode_block_alias_name(i)
+        let id = lealone.slt.rx_unicode_block_alias_id(i)
+        match lealone.slt.rx_unicode_block_code_of(nm) {
+            Option.Some(v) => assert v == id,
+            Option.None => assert false,
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < lealone.slt.rx_unicode_prop_alias_count() {
+        let nm = lealone.slt.rx_unicode_prop_alias_name(i)
+        assert lealone.slt.rx_unicode_binary_prop_opt(nm, 0x41u32).is_some()
+        i += 1u64
+    }
+
+    // Explicit Script_Extensions ranges: every code point in a range maps to that
+    // set, endpoints are exact boundaries, and the total explicit coverage is 600.
+    let scx_ranges = lealone.slt.rx_unicode_scx_explicit_range_count()
+    assert scx_ranges == 121u64
+    let scx_total = 0u64
+    i = 0u64
+    while i < scx_ranges {
+        let start = lealone.slt.rx_unicode_scx_range_start(i)
+        let end = lealone.slt.rx_unicode_scx_range_end(i)
+        let set = lealone.slt.rx_unicode_scx_range_set(i)
+        assert start <= end
+        assert lealone.slt.rx_unicode_scx_of(start) == set
+        assert lealone.slt.rx_unicode_scx_of(end) == set
+        if start > 0u32 {
+            assert lealone.slt.rx_unicode_scx_of(start - 1u32) != set
+        }
+        if end < 0x10FFFFu32 {
+            assert lealone.slt.rx_unicode_scx_of(end + 1u32) != set
+        }
+        let scnt = lealone.slt.rx_unicode_scx_set_script_count(set)
+        assert scnt > 0u64 && scnt <= 32u64
+        let si = 0u64
+        while si < scnt {
+            assert lealone.slt.rx_unicode_scx_has(start, lealone.slt.rx_unicode_scx_set_script(set, si))
+            si += 1u64
+        }
+        scx_total += end.to_u64() - start.to_u64() + 1u64
+        i += 1u64
+    }
+    assert scx_total == 600u64
+
+    // Full case folding entries: all 1530 non-identity mappings round-trip through
+    // fold_len/fold_cp_at, include exactly 104 multi-code-point mappings, and every
+    // fold target is already stable (folds to itself).
+    let fold_entries = lealone.slt.rx_unicode_fold_entry_count()
+    assert fold_entries == 1530u64
+    let multi_entries = 0u64
+    i = 0u64
+    while i < fold_entries {
+        let cp = lealone.slt.rx_unicode_fold_entry_cp(i)
+        let flen = lealone.slt.rx_unicode_fold_entry_len(i)
+        assert flen >= 1u64 && flen <= 3u64
+        if flen > 1u64 { multi_entries += 1u64 }
+        assert lealone.slt.rx_unicode_fold_len(cp) == flen
+        let j = 0u64
+        while j < flen {
+            let folded_cp = lealone.slt.rx_unicode_fold_entry_cp_at(i, j)
+            assert lealone.slt.rx_unicode_fold_cp_at(cp, j) == folded_cp
+            assert lealone.slt.rx_unicode_fold_len(folded_cp) == 1u64
+            assert lealone.slt.rx_unicode_fold_cp_at(folded_cp, 0u64) == folded_cp
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert multi_entries == 104u64
+}
+
+test "SLT regex unicode full script block and property tables cover rare and supplemental ranges" {
+    // Newly covered scripts: long names, short ISO aliases and sc=/script= forms.
+    assert rxu_cp_matches("^\\p{IsKawi}$".clone(), 0x11F00u32)
+    assert rxu_cp_matches("^\\p{Kawi}+$".clone(), 0x11F00u32)
+    assert !rxu_cp_matches("^\\p{IsKawi}$".clone(), 0x11EFFu32)
+    assert rxu_cp_matches("^\\p{IsNag_Mundari}$".clone(), 0x1E4D0u32)
+    assert rxu_cp_matches("^\\p{IsNagm}$".clone(), 0x1E4F9u32)
+    assert !rxu_cp_matches("^\\p{IsNagm}$".clone(), 0x1E4CFu32)
+    assert rxu_cp_matches("^\\p{IsTangsa}$".clone(), 0x16A70u32)
+    assert rxu_cp_matches("^\\p{IsTnsa}$".clone(), 0x16AC9u32)
+    assert rxu_cp_matches("^\\p{IsToto}$".clone(), 0x1E290u32)
+    assert rxu_cp_matches("^\\p{IsVithkuqi}$".clone(), 0x10570u32)
+    assert rxu_cp_matches("^\\p{IsVith}$".clone(), 0x105BCu32)
+    assert rxu_cp_matches("^\\p{IsOld_Uyghur}$".clone(), 0x10F70u32)
+    assert rxu_cp_matches("^\\p{IsOugr}$".clone(), 0x10F89u32)
+    assert rxu_cp_matches("^\\p{IsCypro_Minoan}$".clone(), 0x12F90u32)
+    assert rxu_cp_matches("^\\p{IsCpmn}$".clone(), 0x12FF2u32)
+    assert rxu_cp_matches("^\\p{IsZanabazar_Square}$".clone(), 0x11A00u32)
+    assert rxu_cp_matches("^\\p{IsZanb}$".clone(), 0x11A47u32)
+    assert rxu_cp_matches("^\\p{IsAdlam}$".clone(), 0x1E900u32)
+    assert rxu_cp_matches("^\\p{IsAdlm}$".clone(), 0x1E95Fu32)
+    assert rxu_cp_matches("^\\p{IsWarang_Citi}$".clone(), 0x118A0u32)
+    assert rxu_cp_matches("^\\p{IsWara}$".clone(), 0x118FFu32)
+    assert rxu_cp_matches("^\\p{IsMiao}$".clone(), 0x16F00u32)
+    assert rxu_cp_matches("^\\p{IsPlrd}$".clone(), 0x16F9Fu32)
+    assert rxu_cp_matches("^\\p{IsMedefaidrin}$".clone(), 0x16E40u32)
+    assert rxu_cp_matches("^\\p{IsMedf}$".clone(), 0x16E9Au32)
+    assert rxu_cp_matches("^\\p{IsKhitan_Small_Script}$".clone(), 0x18B00u32)
+    assert rxu_cp_matches("^\\p{IsKits}$".clone(), 0x18CD5u32)
+    assert rxu_cp_matches("^\\p{IsEgyptian_Hieroglyphs}$".clone(), 0x13000u32)
+    assert rxu_cp_matches("^\\p{IsEgyp}$".clone(), 0x13455u32)
+    assert rxu_cp_matches("^\\p{IsAnatolian_Hieroglyphs}$".clone(), 0x14400u32)
+    assert rxu_cp_matches("^\\p{IsHluw}$".clone(), 0x14646u32)
+    assert rxu_cp_matches("^\\p{IsBhaiksuki}$".clone(), 0x11C00u32)
+    assert rxu_cp_matches("^\\p{IsMasaram_Gondi}$".clone(), 0x11D00u32)
+    assert rxu_cp_matches("^\\p{IsGunjala_Gondi}$".clone(), 0x11D60u32)
+    assert rxu_cp_matches("^\\p{IsMakasar}$".clone(), 0x11EE0u32)
+    assert rxu_cp_matches("^\\p{IsNandinagari}$".clone(), 0x119A0u32)
+    assert rxu_cp_matches("^\\p{IsOld_Hungarian}$".clone(), 0x10C80u32)
+    assert rxu_cp_matches("^\\p{IsHung}$".clone(), 0x10CFFu32)
+    assert rxu_cp_matches("^\\p{IsOld_Sogdian}$".clone(), 0x10F00u32)
+    assert rxu_cp_matches("^\\p{IsSogdian}$".clone(), 0x10F30u32)
+    assert rxu_cp_matches("^\\p{IsSignWriting}$".clone(), 0x1D800u32)
+    assert rxu_cp_matches("^\\p{IsOsage}$".clone(), 0x104B0u32)
+    assert rxu_cp_matches("^\\p{IsNushu}$".clone(), 0x1B170u32)
+    assert rxu_cp_matches("^\\p{IsSoyombo}$".clone(), 0x11A50u32)
+    assert rxu_cp_matches("^\\p{IsHanifi_Rohingya}$".clone(), 0x10D00u32)
+    assert rxu_cp_matches("^\\p{IsRohg}$".clone(), 0x10D39u32)
+    assert rxu_cp_matches("^\\p{sc=Kawi}$".clone(), 0x11F00u32)
+    assert rxu_cp_matches("^\\p{script=Nag_Mundari}$".clone(), 0x1E4D0u32)
+    assert rxu_cp_matches("^\\p{IsKawi}$".clone(), 0x11F00u32)
+    assert !rxu_cp_matches("^\\p{IsKawi}$".clone(), 0x41u32)
+
+    // Supplemental blocks with normalized aliases and In/block=/blk= forms.
+    assert rxu_cp_matches("^\\p{InKawi}$".clone(), 0x11F00u32)
+    assert rxu_cp_matches("^\\p{InNag_Mundari}$".clone(), 0x1E4D0u32)
+    assert rxu_cp_matches("^\\p{InTangsa}$".clone(), 0x16A70u32)
+    assert rxu_cp_matches("^\\p{InToto}$".clone(), 0x1E290u32)
+    assert rxu_cp_matches("^\\p{InVithkuqi}$".clone(), 0x10570u32)
+    assert rxu_cp_matches("^\\p{InOld_Uyghur}$".clone(), 0x10F70u32)
+    assert rxu_cp_matches("^\\p{InCypro_Minoan}$".clone(), 0x12F90u32)
+    assert rxu_cp_matches("^\\p{InZanabazar_Square}$".clone(), 0x11A00u32)
+    assert rxu_cp_matches("^\\p{InCJK_Unified_Ideographs_Extension_H}$".clone(), 0x31350u32)
+    assert rxu_cp_matches("^\\p{InArabic_Extended_C}$".clone(), 0x10EC0u32)
+    assert rxu_cp_matches("^\\p{InCyrillic_Extended_D}$".clone(), 0x1E030u32)
+    assert rxu_cp_matches("^\\p{InDevanagari_Extended_A}$".clone(), 0x11B00u32)
+    assert rxu_cp_matches("^\\p{block=Old_Uyghur}$".clone(), 0x10F70u32)
+    assert rxu_cp_matches("^\\p{blk=Cypro-Minoan}$".clone(), 0x12F90u32)
+    assert !rxu_cp_matches("^\\p{InKawi}$".clone(), 0x11EFFu32)
+
+    // Full binary and Java property tables and aliases.
+    assert rxu_matches("^\\p{IsEmoji}+$".clone(), "😀😃".clone())
+    assert rxu_matches("^\\p{Emoji}+$".clone(), "😀".clone())
+    assert rxu_cp_matches("^\\p{IsEmoji_Presentation}$".clone(), 0x1F600u32)
+    assert rxu_cp_matches("^\\p{IsExtended_Pictographic}$".clone(), 0x1F600u32)
+    assert rxu_cp_matches("^\\p{IsEmoji_Modifier}$".clone(), 0x1F3FBu32)
+    assert rxu_cp_matches("^\\p{IsEmoji_Component}$".clone(), 0x200Du32)
+    assert rxu_cp_matches("^\\p{IsJoin_Control}$".clone(), 0x200Du32)
+    assert rxu_cp_matches("^\\p{IsJoin_Control}$".clone(), 0x200Cu32)
+    assert !rxu_cp_matches("^\\p{IsJoin_Control}$".clone(), 0x0041u32)
+    assert rxu_cp_matches("^\\p{IsNoncharacter_Code_Point}$".clone(), 0xFFFEu32)
+    assert rxu_cp_matches("^\\p{IsAssigned}$".clone(), 0x0041u32)
+    assert !rxu_cp_matches("^\\p{IsAssigned}$".clone(), 0x0378u32)
+    assert rxu_cp_matches("^\\p{Unassigned}$".clone(), 0x0378u32)
+    assert rxu_cp_matches("^\\p{Cn}$".clone(), 0x0378u32)
+    assert rxu_cp_matches("^\\p{C}$".clone(), 0x0378u32)
+    assert rxu_cp_matches("^\\p{IsIdeographic}$".clone(), 0x4E2Du32)
+    assert rxu_cp_matches("^\\p{IsHex_Digit}$".clone(), 0x46u32)
+    assert !rxu_cp_matches("^\\p{IsHex_Digit}$".clone(), 0x47u32)
+    assert rxu_cp_matches("^\\p{IsWhite_Space}$".clone(), 0x00A0u32)
+    assert rxu_cp_matches("^\\p{IsWhite_Space}$".clone(), 0x3000u32)
+    assert !rxu_cp_matches("^\\p{javaWhitespace}$".clone(), 0x00A0u32)
+    assert rxu_cp_matches("^\\p{javaSpaceChar}$".clone(), 0x00A0u32)
+    assert rxu_cp_matches("^\\p{IsTitlecase}$".clone(), 0x01C5u32)
+    assert !rxu_cp_matches("^\\p{IsLowercase}$".clone(), 0x01C5u32)
+    assert rxu_cp_matches("^\\p{IsLowercase}$".clone(), 0x00E9u32)
+    assert rxu_cp_matches("^\\p{IsUppercase}$".clone(), 0x00C9u32)
+    assert rxu_cp_matches("^\\p{IsWord}$".clone(), 0x4E2Du32)
+    assert rxu_cp_matches("^\\p{IsPunctuation}$".clone(), 0xFF0Cu32)
+    assert rxu_cp_matches("^\\p{IsLetter}$".clone(), 0x4E2Du32)
+    assert rxu_cp_matches("^\\p{javaMirrored}$".clone(), 0x0028u32)
+    assert rxu_cp_matches("^\\p{javaJavaIdentifierStart}$".clone(), 0x0041u32)
+    assert rxu_cp_matches("^\\p{javaLetterOrDigit}$".clone(), 0x0661u32)
+    assert rxu_cp_matches("^\\p{IsLu}$".clone(), 0x0041u32)
+    assert rxu_cp_matches("^\\p{IsPf}$".clone(), 0x00BBu32)
+    assert rxu_cp_matches("^\\p{IsPi}$".clone(), 0x00ABu32)
+    assert rxu_cp_matches("^\\p{IsLC}$".clone(), 0x0041u32)
+    assert !rxu_cp_matches("^\\p{IsLC}$".clone(), 0x4E2Du32)
+    assert rxu_cp_matches("^\\p{IsGraph}$".clone(), 0x4E2Du32)
+    assert rxu_cp_matches("^\\p{IsPrint}$".clone(), 0x20u32)
+    assert rxu_cp_matches("^\\p{IsLD}$".clone(), 0x0041u32)
+    assert rxu_cp_matches("^\\p{IsLD}$".clone(), 0x0031u32)
+    assert !rxu_cp_matches("^\\p{IsLD}$".clone(), 0x002Cu32)
+    assert rxu_cp_matches("^\\p{IsL1}$".clone(), 0x002Cu32)
+    assert !rxu_cp_matches("^\\p{IsL1}$".clone(), 0x4E2Du32)
+    assert rxu_cp_matches("^\\p{Isall}$".clone(), 0x0378u32)
+}
+
+test "SLT regex full multi-code-point Unicode case folding matches special expansions" {
+    // German sharp s: both 1->2 and 2->1 folding directions, including capital ẞ.
+    assert rxu_matches("(?i)^ß$".clone(), "ss".clone())
+    assert rxu_matches("(?i)^ß$".clone(), "SS".clone())
+    assert rxu_matches("(?i)^ß$".clone(), "ß".clone())
+    assert rxu_cp_matches("(?i)^ß$".clone(), 0x1E9Eu32)
+    assert rxu_cp_matches("(?i)^ẞ$".clone(), 0x00DFu32)
+    assert rxu_matches("(?i)^ss$".clone(), "ß".clone())
+    assert rxu_cp_matches("(?i)^ss$".clone(), 0x1E9Eu32)
+    assert !rxu_cp_matches("(?i)^ẞ$".clone(), 0x0073u32)
+    assert !rxu_matches("(?i)^ß$".clone(), "s".clone())
+    assert !rxu_matches("(?i)^ß$".clone(), "sss".clone())
+    assert rxu_matches("(?i)^straße$".clone(), "STRASSE".clone())
+    assert rxu_matches("(?i)^STRASSE$".clone(), "straße".clone())
+    assert rxu_matches("(?i)^MASSE$".clone(), "Maße".clone())
+    assert rxu_matches("(?i)^Maße$".clone(), "masse".clone())
+    assert !rxu_matches("(?i)^straße$".clone(), "strase".clone())
+
+    // Ligature and other multi-codepoint full foldings.
+    assert !rxu_cp_matches("(?i)^ﬁ$".clone(), 0x0066u32)
+    assert rxu_matches("(?i)^ﬁ$".clone(), "fi".clone())
+    assert rxu_matches("(?i)^ﬁ$".clone(), "FI".clone())
+    assert rxu_matches("(?i)^fi$".clone(), "ﬁ".clone())
+    assert rxu_matches("(?i)^ﬃ$".clone(), "ffi".clone())
+    assert rxu_matches("(?i)^ffi$".clone(), "ﬃ".clone())
+    assert rxu_matches("(?i)^ﬀ$".clone(), "FF".clone())
+    assert rxu_matches("(?i)^ŉ$".clone(), "ʼn".clone())
+    assert rxu_matches("(?i)^ʼN$".clone(), "ŉ".clone())
+    let caron = std.text.from_scalar(std.text.Char(0x030Cu32))
+    let upper_j_caron = "J${caron}"
+    let lower_j_caron = "j${caron}"
+    assert rxu_matches("(?i)^ǰ$".clone(), upper_j_caron.clone())
+    assert rxu_matches("(?i)^j${caron}$".clone(), "ǰ".clone())
+
+    // Dotted I, Greek iota subscript, sigma/final sigma, micro sign, long s and Kelvin.
+    let dot = std.text.from_scalar(std.text.Char(0x0307u32))
+    let i_dot = "i${dot}"
+    assert rxu_matches("(?i)^İ$".clone(), i_dot.clone())
+    assert rxu_matches("(?i)^i${dot}$".clone(), "İ".clone())
+    assert !rxu_matches("(?i)^İ$".clone(), "i".clone())
+    let greek_a = std.text.from_scalar(std.text.Char(0x1F08u32))
+    let greek_i = std.text.from_scalar(std.text.Char(0x0399u32))
+    let greek_ai = "${greek_a}${greek_i}"
+    assert rxu_cp_matches("(?i)^ᾀ$".clone(), 0x1F80u32)
+    assert rxu_matches("(?i)^ᾀ$".clone(), greek_ai.clone())
+    assert rxu_matches("(?i)^ἀι$".clone(), greek_ai.clone())
+    assert rxu_matches("(?i)^σ$".clone(), "Σ".clone())
+    assert rxu_matches("(?i)^σ$".clone(), "ς".clone())
+    assert rxu_matches("(?i)^ς$".clone(), "σ".clone())
+    assert rxu_matches("(?i)^µ$".clone(), "μ".clone())
+    assert rxu_matches("(?i)^ſ$".clone(), "s".clone())
+    assert rxu_matches("(?i)^ſ$".clone(), "S".clone())
+    assert rxu_cp_matches("(?i)^K$".clone(), 0x212Au32)
+
+    // Character classes expand multi-codepoint fold members and quantifiers repeat
+    // the whole folded atom.
+    assert rxu_matches("(?i)^[ß]$".clone(), "ss".clone())
+    assert rxu_matches("(?i)^[ß]$".clone(), "SS".clone())
+    assert rxu_matches("(?i)^[ß]$".clone(), "ß".clone())
+    assert rxu_cp_matches("(?i)^[ß]$".clone(), 0x1E9Eu32)
+    assert rxu_matches("(?i)^[ß]x$".clone(), "ssx".clone())
+    assert rxu_matches("(?i)^[ﬁ]$".clone(), "fi".clone())
+    assert rxu_matches("(?i)^ß+$".clone(), "ßß".clone())
+    assert rxu_matches("(?i)^ß+$".clone(), "ssss".clone())
+    assert !rxu_matches("(?i)^ß+$".clone(), "s".clone())
+    assert rxu_matches("(?i)^[σ]+$".clone(), "Σςσ".clone())
+
+    // Code-point constructs such as '.' still consume one original code point.
+    assert rxu_matches("(?i)^.$".clone(), "ß".clone())
+    assert !rxu_matches("(?i)^..$".clone(), "ß".clone())
+    assert rxu_matches("(?i)^..$".clone(), "ss".clone())
+    assert !rxu_matches("^ß$".clone(), "ss".clone())
+    assert !rxu_matches("^ss$".clone(), "ß".clone())
+}
+
+test "SLT regex Script_Extensions full table matches explicit extensions and falls back to Script" {
+    assert lealone.slt.rx_unicode_scx_set_count() == 62u64
+    // U+0363..036F is Script=Inherited but Script_Extensions=Latn.
+    assert rxu_cp_matches("^\\p{scx=Latn}$".clone(), 0x0363u32)
+    assert rxu_cp_matches("^\\p{Script_Extensions=Latin}$".clone(), 0x036Fu32)
+    assert !rxu_cp_matches("^\\p{script=Latn}$".clone(), 0x0363u32)
+    assert !rxu_cp_matches("^\\p{scx=Inherited}$".clone(), 0x0363u32)
+    assert rxu_cp_matches("^\\p{Inherited}$".clone(), 0x0363u32)
+    assert !rxu_cp_matches("^\\p{scx=Latn}$".clone(), 0x0362u32)
+
+    // Arabic-Indic digits have Script=Arabic and Scx={Arab,Thaa,Yezi}.
+    assert rxu_cp_matches("^\\p{scx=Arab}$".clone(), 0x0660u32)
+    assert rxu_cp_matches("^\\p{scx=Thaa}$".clone(), 0x0669u32)
+    assert rxu_cp_matches("^\\p{scx=Yezi}$".clone(), 0x0660u32)
+    assert rxu_cp_matches("^\\p{script=Arab}$".clone(), 0x0660u32)
+    assert !rxu_cp_matches("^\\p{script=Thaa}$".clone(), 0x0660u32)
+    assert !rxu_cp_matches("^\\p{scx=Deva}$".clone(), 0x0660u32)
+    assert !rxu_cp_matches("^\\p{scx=Arab}$".clone(), 0x0041u32)
+
+    // Arabic tatweel has a large extension set; Syriac is an extension, not Script.
+    assert rxu_cp_matches("^\\p{scx=Arab}$".clone(), 0x0640u32)
+    assert rxu_cp_matches("^\\p{scx=Syrc}$".clone(), 0x0640u32)
+    assert rxu_cp_matches("^\\p{Script_Extensions=Ougr}$".clone(), 0x0640u32)
+    assert rxu_cp_matches("^\\p{scx=Adlm}$".clone(), 0x0640u32)
+    assert !rxu_cp_matches("^\\p{script=Syrc}$".clone(), 0x0640u32)
+    assert !rxu_cp_matches("^\\p{scx=Latn}$".clone(), 0x0640u32)
+
+    // Hiragana/Katakana/Bopomofo/Han/Hangul/Yi shared punctuation and marks.
+    assert rxu_cp_matches("^\\p{scx=Hira}$".clone(), 0x3099u32)
+    assert rxu_cp_matches("^\\p{scx=Kana}$".clone(), 0x309Au32)
+    assert !rxu_cp_matches("^\\p{script=Hira}$".clone(), 0x3099u32)
+    assert rxu_cp_matches("^\\p{scx=Hang}$".clone(), 0x3003u32)
+    assert !rxu_cp_matches("^\\p{scx=Yiii}$".clone(), 0x3003u32)
+    assert rxu_cp_matches("^\\p{scx=Yiii}$".clone(), 0x3001u32)
+    assert rxu_cp_matches("^\\p{Script_Extensions=Hani}$".clone(), 0x3001u32)
+    assert rxu_cp_matches("^\\p{scx=Bopo}$".clone(), 0x3001u32)
+
+    // Unlisted code points fall back to their single Script value.
+    assert rxu_cp_matches("^\\p{scx=Latn}$".clone(), 0x0041u32)
+    assert rxu_cp_matches("^\\p{scx=Greek}$".clone(), 0x03A9u32)
+    assert rxu_cp_matches("^\\p{scx=Arab}$".clone(), 0x0645u32)
+    assert rxu_cp_matches("^\\p{scx=Hani}$".clone(), 0x4E2Du32)
+    assert !rxu_cp_matches("^\\p{scx=Grek}$".clone(), 0x0041u32)
+    assert !rxu_cp_matches("^\\p{scx=Latn}$".clone(), 0x03A9u32)
+}

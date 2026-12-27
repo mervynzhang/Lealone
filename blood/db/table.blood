@@ -1,0 +1,156 @@
+/// Table and index metadata, mirroring StandardTable / StandardPrimaryIndex / StandardSecondaryIndex.
+namespace lealone.db;
+
+pub struct Index {
+    pub id: u64,
+    pub name: str,
+    pub table_id: u64,
+    pub columns: Vec<u64>,
+    pub unique: bool,
+    pub map: lealone.aote.AOTransactionMap,
+    /// Java StandardSecondaryIndex building flag / lastIndexedRowKey: when
+    /// true the index is being backfilled asynchronously and scans combine the
+    /// built prefix with the primary-table tail.
+    pub building: bool = false,
+    pub build_last_key: Option<lealone.common.Value> = Option.None,
+}
+
+pub struct Table {
+    pub id: u64,
+    pub name: str,
+    pub row_type: RowType,
+    pub map: lealone.aote.AOTransactionMap,
+    pub indexes: Vec<Index>,
+    pub checks: Vec<str>,
+    pub dropped: bool,
+    pub referential_integrity: bool,
+    pub hidden: bool,
+}
+
+pub struct TableSnapshot {
+    pub id: u64,
+    pub name: str,
+    pub row_type: RowType,
+    pub map: lealone.aote.AOTransactionMap,
+    pub indexes: Vec<Index>,
+    pub checks: Vec<str>,
+    pub referential_integrity: bool,
+    pub hidden: bool,
+}
+
+fn snapshot_index(idx: Index) -> Index {
+    Index {
+        id: idx.id,
+        name: idx.name.clone(),
+        table_id: idx.table_id,
+        columns: idx.columns.clone(),
+        unique: idx.unique,
+        map: idx.map,
+        building: idx.building,
+        build_last_key: idx.build_last_key.clone(),
+    }
+}
+
+pub fn primary_key_value(rt: RowType, row: Row) -> lealone.common.Value fails { lealone.common.DbError } {
+    let pk_count = 0u64
+    let pk_idx = 0u64
+    for i in 0..rt.columns.len() {
+        if rt.columns[i].primary_key { pk_count += 1u64; pk_idx = i }
+    }
+    if pk_count == 0u64 {
+        if rt.hidden_pk {
+            let hidx = rt.column_count()
+            if hidx >= row.values.len() { fail lealone.common.constraint("row has no hidden key") }
+            let key = row.values[hidx].clone()
+            if key.is_null() { fail lealone.common.constraint("hidden key is null") }
+            return key
+        }
+        fail lealone.common.constraint("table has no primary key")
+    }
+    if pk_count == 1u64 {
+        if pk_idx >= row.values.len() { fail lealone.common.constraint("row has too few columns") }
+        let key = row.values[pk_idx].clone()
+        if key.is_null() { fail lealone.common.constraint("primary key is null") }
+        return key
+    }
+    let parts: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..rt.columns.len() {
+        if rt.columns[i].primary_key {
+            if i >= row.values.len() { fail lealone.common.constraint("row has too few columns") }
+            let v = row.values[i].clone()
+            if v.is_null() { fail lealone.common.constraint("primary key is null") }
+            parts.push(v)
+        }
+    }
+    lealone.common.Value.Array(parts)
+}
+
+pub fn Table.find_index(t: Table, name: str) -> Option<Index> {
+    let n = t.indexes.len()
+    for i in 0..n {
+        if t.indexes[i].name == name {
+            return .Some(t.indexes[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Table.index_count(t: Table) -> u64 {
+    t.indexes.len()
+}
+
+/// Composite key for an index: indexed columns followed by primary key for non-unique indexes.
+pub fn index_key(rt: RowType, idx: Index, row: Row, pk: lealone.common.Value) -> lealone.common.Value {
+    let parts: Vec<lealone.common.Value> = Vec.new()
+    let n = idx.columns.len()
+    let has_null = false
+    for i in 0..n {
+        let col = idx.columns[i]
+        if col < row.values.len() {
+            let v = row.values[col].clone()
+            if v.is_null() { has_null = true }
+            parts.push(v)
+        } else {
+            has_null = true
+            parts.push(lealone.common.Value.Null)
+        }
+    }
+    if !idx.unique || has_null {
+        parts.push(pk.clone())
+    }
+    lealone.common.Value.Array(parts)
+}
+
+
+@derive(std.Eq, std.Show)
+pub struct ColumnMeta {
+    pub name: str,
+    pub kind: str,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub has_default: bool,
+    pub auto_increment: bool,
+}
+
+pub fn RowType.describe(rt: RowType) -> Vec<ColumnMeta> {
+    let out: Vec<ColumnMeta> = Vec.new()
+    for i in 0..rt.columns.len() {
+        let c = rt.columns[i].clone()
+        let kind = match c.kind {
+            ColumnKind.Int => "INT",
+            ColumnKind.Real => "DOUBLE",
+            ColumnKind.Text => "TEXT",
+            ColumnKind.Bool => "BOOL",
+            ColumnKind.Bytes => "BLOB",
+        }
+        out.push(ColumnMeta {
+            name: c.name.clone(),
+            kind: kind.clone(),
+            nullable: c.nullable,
+            primary_key: c.primary_key,
+            has_default: match c.default_value { .Some(_) => true, .None => false },
+            auto_increment: c.auto_increment,
+        })
+    }
+    out
+}

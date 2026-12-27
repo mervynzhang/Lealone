@@ -1,0 +1,52 @@
+namespace lealone.client.tests;
+
+test "JdbcDriver URL parse async results and concurrent connections" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let url = "jdbc:lealone:embed:/tmp/opencode/blood-jdbc-driver/lealone;user=root;password="
+        let conn = lealone.client.JdbcDriver.open(url.clone())?
+        assert conn.db_name == "lealone" && conn.user == "root" && conn.password == ""
+        assert lealone.client.JdbcConnection.is_shared(conn.clone())
+        assert conn.max_shared_size == 10u64 && conn.slot == 0u64
+        assert !lealone.client.JdbcConnection.is_closed(conn.clone())
+        lealone.client.JdbcConnection.close(mut conn)
+        assert lealone.client.JdbcConnection.is_closed(conn)
+        // concurrent valid connection attempts
+        let both = scope {
+            let f1 = fork {
+                let ok = false
+                match lealone.client.JdbcDriver.try_open(url.clone()) {
+                    .Some(c) => {
+                        let mut_v = c
+                        lealone.client.JdbcConnection.close(mut mut_v)
+                        ok = mut_v.closed
+                    },
+                    .None => {},
+                }
+                ok
+            }
+            let f2 = fork {
+                let ok = false
+                match lealone.client.JdbcDriver.try_open(url.clone()) {
+                    .Some(c) => {
+                        let mut_v = c
+                        lealone.client.JdbcConnection.close(mut mut_v)
+                        ok = mut_v.closed
+                    },
+                    .None => {},
+                }
+                ok
+            }
+            let b1 = f1.join_ok()
+            let b2 = f2.join_ok()
+            b1 && b2
+        }
+        assert both
+        // async result success/failure shapes
+        let good = lealone.client.JdbcDriver.get_connection(url.clone())
+        assert lealone.common.AsyncResult.is_ok(good)
+        let bad = lealone.client.JdbcDriver.get_connection("invalid url".clone())
+        assert lealone.common.AsyncResult.is_error(bad)
+        let bad2 = lealone.client.JdbcDriver.get_connection("jdbc:lealone:embed:".clone())
+        assert lealone.common.AsyncResult.is_error(bad2)
+    }
+}

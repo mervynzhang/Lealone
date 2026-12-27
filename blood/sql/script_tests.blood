@@ -1,0 +1,227 @@
+namespace lealone.sql.tests;
+
+priv fn scr_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn scr_native_leaf_has_text(leaf: lealone.aose.NativeRowLeafPage, needle: str) -> bool {
+    for ri in 0..leaf.rows.len() {
+        let row = leaf.rows[ri].clone()
+        for ci in 0..row.len() {
+            match row[ci].clone() {
+                lealone.aose.NativeValue.Text(s) => if s.contains(needle.clone()) { return true },
+                lealone.aose.NativeValue.Bytes(b) => {
+                    if b.len() == needle.len() {
+                        let same = true
+                        for bi in 0..b.len() { if b[bi] != needle.byte(bi) { same = false } }
+                        if same { return true }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn scr_backup_meta_has(entries: Vec<lealone.sql.BackupZipEntry>, needle: str) -> bool {
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        if nm.starts_with("db_1/t_1_0/".clone()) {
+            match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                Option.Some(leaf) => if scr_native_leaf_has_text(leaf, needle.clone()) { return true },
+                Option.None => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn scr_backup_data_has(entries: Vec<lealone.sql.BackupZipEntry>, needle: str) -> bool {
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        if nm.starts_with("db_1/t_1_".clone()) && !nm.starts_with("db_1/t_1_0/".clone()) {
+            match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                Option.Some(leaf) => if scr_native_leaf_has_text(leaf, needle.clone()) { return true },
+                Option.None => {},
+            }
+        }
+    }
+    false
+}
+
+test "SCRIPT TO RUNSCRIPT FROM roundtrip and BACKUP TO" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-script-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let script_path = std.path.join(dir.clone(), "dump.sql".clone())
+        let backup1 = std.path.join(dir.clone(), "b1.zip".clone())
+        let backup2 = std.path.join(dir.clone(), "b2.zip".clone())
+        let db = lealone.db.Database.open("scr1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, qty INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'Ada', 10), (2, 'O''Brien', 20)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE b (id INT PRIMARY KEY, data BLOB)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO b VALUES (1, X'4869')")?
+        lealone.sql.execute(mut db, mut s, "SCRIPT TO '${script_path}'")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${backup1}'")?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "unused.txt".clone()), std.bytes.of_str("x").view_of())?
+        let z1 = lealone.sql.backup_zip_read(backup1.clone())?
+        let m1 = lealone.sql.backup_manifest_read(backup1.clone())?
+        assert m1.type == "FULL" && m1.entries.len() >= 3u64 && z1.len() >= 4u64
+        assert scr_backup_meta_has(z1.clone(), "CREATE CACHED TABLE PUBLIC.t".clone())
+        assert scr_backup_meta_has(z1.clone(), "CREATE CACHED TABLE PUBLIC.b".clone())
+        assert scr_backup_data_has(z1.clone(), "O'Brien".clone())
+        assert scr_backup_data_has(z1, "Hi".clone())
+        let db2 = lealone.db.Database.open("scr2", lealone.common.default_config())
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "RUNSCRIPT FROM '${script_path}'")?
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT id, name, qty FROM t ORDER BY id")?
+        assert r.rows.len() == 2u64
+        assert scr_text(r, 0u64, 1u64) == "Ada"
+        assert scr_text(r, 1u64, 1u64) == "O'Brien"
+        let r2 = lealone.sql.execute(mut db2, mut s2, "SELECT from_blob(data) FROM b WHERE id = 1")?
+        assert scr_text(r2, 0u64, 0u64) == "Hi"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (3, 'Cid', 30)")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${backup2}'")?
+        let b1raw = std.sys.Fs.read(backup1.clone())?
+        let b2raw = std.sys.Fs.read(backup2.clone())?
+        assert b2raw.len() > 0u64 && !std.bytes.eq(b1raw.view_of(), b2raw.view_of())
+        let m2 = lealone.sql.backup_manifest_read(backup2)?
+        assert m2.type == "FULL" && m2.entries.len() == m1.entries.len()
+        db2.close()
+        db.close()
+    }
+}
+
+test "encrypted SCRIPT RUNSCRIPT and INCREMENTAL BACKUP" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-script-enc-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let enc_path = std.path.join(dir.clone(), "enc.dat".clone())
+        let full = std.path.join(dir.clone(), "full.zip".clone())
+        let inc = std.path.join(dir.clone(), "inc.zip".clone())
+        let db = lealone.db.Database.open("scr3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'secret-value')")?
+        lealone.sql.execute(mut db, mut s, "SCRIPT TO '${enc_path}' CIPHER AES PASSWORD 'p1'")?
+        let raw = std.bytes.to_str(std.sys.Fs.read(enc_path.clone())?.view_of()) ?? ""
+        assert raw.starts_with("LealoneEncrypt") && !raw.contains("CREATE TABLE") && !raw.contains("secret-value")
+        let db2 = lealone.db.Database.open("scr4", lealone.common.default_config())
+        let s2 = db2.create_session()
+        let wrong = try {
+            lealone.sql.execute(mut db2, mut s2, "RUNSCRIPT FROM '${enc_path}' CIPHER AES PASSWORD 'bad'")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert wrong
+        lealone.sql.execute(mut db2, mut s2, "RUNSCRIPT FROM '${enc_path}' CIPHER AES PASSWORD 'p1'")?
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT name FROM t WHERE id = 1")?
+        assert scr_text(r, 0u64, 0u64) == "secret-value"
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${full}'")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'second')")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc}' INCREMENTAL FROM '${full}'")?
+        let fm = lealone.sql.backup_manifest_read(full.clone())?
+        let im = lealone.sql.backup_manifest_read(inc.clone())?
+        assert im.type == "INCREMENTAL" && im.base_id == Option.Some(fm.id.clone())
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc}' INCREMENTAL FROM '${dir}/missing.zip'")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+        db2.close()
+        db.close()
+    }
+}
+
+test "incremental backup diff restore roundtrip" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-script-inc-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let full = std.path.join(dir.clone(), "full.zip".clone())
+        let inc = std.path.join(dir.clone(), "inc.zip".clone())
+        let db = lealone.db.Database.open("scr5", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'one')")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${full}'")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'two')")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc}' INCREMENTAL FROM '${full}'")?
+        let fm = lealone.sql.backup_manifest_read(full.clone())?
+        let im = lealone.sql.backup_manifest_read(inc.clone())?
+        assert im.is_incremental() && im.base_id == Option.Some(fm.id.clone())
+        assert im.entries.len() < fm.entries.len()
+        let iso = std.path.join(dir.clone(), "restored".clone())
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${full}' TO '${iso}'")?
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${inc}' TO '${iso}'")?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(iso)
+        let db2 = lealone.db.Database.open_persistent("scr6r", cfg)?
+        let s2 = db2.create_session()
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT id, name FROM t ORDER BY id")?
+        assert r.rows.len() == 2u64
+        assert scr_text(r, 0u64, 1u64) == "one"
+        assert scr_text(r, 1u64, 1u64) == "two"
+        db2.close_session(mut s2)
+        db2.close()
+        db.close()
+    }
+}
+
+test "ScriptTest SCRIPT options TABLE filter and repeated RUNSCRIPT" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-script-java-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let path = std.path.join(dir.clone(), "my_script_test.sql".clone())
+        let db = lealone.db.Database.open("ScriptTestDB", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS ScriptTest(id int)")?
+        lealone.sql.execute(mut db, mut s, "SCRIPT SIMPLE NODATA NOPASSWORDS NOSETTINGS TO '${path}' TABLE ScriptTest")?
+        lealone.sql.execute(mut db, mut s, "drop table ScriptTest")?
+        lealone.sql.execute(mut db, mut s, "RUNSCRIPT FROM '${path}'")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ScriptTest")?
+        assert scr_text(r, 0u64, 0u64) == "0"
+        lealone.sql.execute(mut db, mut s, "drop table ScriptTest")?
+        lealone.sql.execute(mut db, mut s, "RUNSCRIPT FROM '${path}'")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ScriptTest")?
+        assert scr_text(r2, 0u64, 0u64) == "0"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "dml BackupTest table index backup and select rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-backup-java-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let path = std.path.join(dir.clone(), "myBackup.zip".clone())
+        let db = lealone.db.Database.open("backup_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "drop table IF EXISTS BackupTest")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS BackupTest(id int, name varchar(500), b boolean)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS BackupTestIndex ON BackupTest(name)")?
+        lealone.sql.execute(mut db, mut s, "insert into BackupTest(id, name, b) values(1, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into BackupTest(id, name, b) values(1, 'b1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into BackupTest(id, name, b) values(2, 'a2', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into BackupTest(id, name, b) values(2, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into BackupTest(id, name, b) values(3, 'a3', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into BackupTest(id, name, b) values(3, 'b3', true)")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${path}'")?
+        let raw = std.sys.Fs.read(path.clone())?
+        assert raw.len() > 4u64 && raw[0u64] == 0x50u8 && raw[1u64] == 0x4bu8
+        let m = lealone.sql.backup_manifest_read(path.clone())?
+        assert m.type == "FULL" && m.entries.len() > 0u64
+        let z = lealone.sql.backup_zip_read(path)?
+        assert scr_backup_meta_has(z.clone(), "CREATE CACHED TABLE PUBLIC.BackupTest".clone())
+        assert scr_backup_data_has(z, "a1".clone())
+        let r = lealone.sql.execute(mut db, mut s, "select * from BackupTest")?
+        assert r.rows.len() == 6u64
+        db.close_session(mut s)
+        db.close()
+    }
+}

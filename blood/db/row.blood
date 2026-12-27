@@ -1,0 +1,775 @@
+/// Column metadata, row type and owned row values, mirroring BD's Column/RowType/Row.
+namespace lealone.db;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ColumnKind {
+    Int,
+    Real,
+    Text,
+    Bool,
+    Bytes,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Column {
+    pub name: str,
+    pub kind: ColumnKind,
+    pub primary_key: bool,
+    pub nullable: bool,
+    pub default_value: Option<lealone.common.Value>,
+    pub default_sequence: Option<str>,
+    pub auto_increment: bool,
+    pub unique: bool,
+    pub check_expr: Option<str>,
+    pub ref_table: Option<str>,
+    pub ref_column: Option<str>,
+    pub type_spec: str,
+}
+
+pub fn Column.new(name: str, kind: ColumnKind, primary_key: bool, nullable: bool) -> Column {
+    Column {
+        name: name.clone(),
+        kind,
+        primary_key,
+        nullable,
+        default_value: Option.None,
+        default_sequence: Option.None,
+        auto_increment: false,
+        unique: false,
+        check_expr: Option.None,
+        ref_table: Option.None,
+        ref_column: Option.None,
+        type_spec: "".clone(),
+    }
+}
+
+pub fn Column.with_default(c: Column, v: lealone.common.Value) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: Option.Some(v.clone()),
+        default_sequence: Option.None,
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_default_sequence(c: Column, seq: str) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: Option.Some(seq.clone()),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_auto_increment(c: Column) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: true,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_unique(c: Column) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: true,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_check(c: Column, expr_sql: str) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: Option.Some(expr_sql.clone()),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_references(c: Column, table: str, column: Option<str>) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: Option.Some(table.clone()),
+        ref_column: column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.without_references(c: Column) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: Option.None,
+        ref_column: Option.None,
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_type_spec(c: Column, spec: str) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: spec.clone(),
+    }
+}
+
+pub fn Column.with_name(c: Column, name: str) -> Column {
+    Column {
+        name: name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.without_default(c: Column) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: Option.None,
+        default_sequence: Option.None,
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_nullable(c: Column, nullable: bool) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind: c.kind,
+        primary_key: c.primary_key,
+        nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment: c.auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: c.type_spec.clone(),
+    }
+}
+
+pub fn Column.with_kind_and_spec(c: Column, kind: ColumnKind, spec: str, auto_increment: bool) -> Column {
+    Column {
+        name: c.name.clone(),
+        kind,
+        primary_key: c.primary_key,
+        nullable: c.nullable,
+        default_value: c.default_value.clone(),
+        default_sequence: c.default_sequence.clone(),
+        auto_increment,
+        unique: c.unique,
+        check_expr: c.check_expr.clone(),
+        ref_table: c.ref_table.clone(),
+        ref_column: c.ref_column.clone(),
+        type_spec: spec.clone(),
+    }
+}
+
+/// Declared precision from a type spec such as `varchar(20)` or `decimal(10,2)`.
+pub fn Column.precision(c: Column) -> i64 {
+    let s = c.type_spec.clone()
+    let open = s.len()
+    for i in 0..s.len() {
+        if s.byte(i) == '(' { open = i; break }
+    }
+    if open >= s.len() { return 0i64 }
+    let start = open + 1u64
+    let end = start
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1u64 }
+    if end == start { return 0i64 }
+    let digits = rb_slice(s, start, end)
+    try { std.num.parse_i64(digits)? } catch { std.Malformed { .. } => 0i64, std.Overflow {} => 0i64 }
+}
+
+fn rb_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn rb_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    rb_slice(s.clone(), a, b)
+}
+
+fn rb_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn rb_starts(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn rb_parse_i64(s: str) -> Option<i64> {
+    let t = rb_trim(s)
+    try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+}
+
+fn rb_parse_f64(s: str) -> Option<f64> {
+    let t = rb_trim(s)
+    try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+}
+
+fn coerce_scalar_spec(spec: str, v: lealone.common.Value) -> lealone.common.Value fails { lealone.common.DbError } {
+    if v.is_null() { return v.clone() }
+    let low = rb_lower(rb_trim(spec))
+    if low == "int" || low == "integer" || low == "bigint" || low == "smallint" {
+        return match v.clone() {
+            lealone.common.Value.Int(_) => v.clone(),
+            lealone.common.Value.Text(s) => match rb_parse_i64(s) {
+                .Some(n) => lealone.common.Value.Int(n),
+                .None => fail lealone.common.constraint("type mismatch: expected int"),
+            },
+            _ => fail lealone.common.constraint("type mismatch: expected int"),
+        }
+    }
+    if low == "real" || low == "double" || low == "float" || low == "decimal" || low == "numeric" {
+        if low == "decimal" || low == "numeric" {
+            return match v.clone() {
+                lealone.common.Value.Decimal { .. } => v.clone(),
+                lealone.common.Value.Int(i) => lealone.common.decimal_from_int(i),
+                lealone.common.Value.Real(x) => match lealone.common.decimal_from_f64(x) {
+                    Option.Some(d) => d,
+                    Option.None => fail lealone.common.constraint("type mismatch: expected decimal"),
+                },
+                lealone.common.Value.Bool(b) => lealone.common.decimal_from_int(if b { 1i64 } else { 0i64 }),
+                lealone.common.Value.Text(s) => match lealone.common.decimal_from_text(s.clone()) {
+                    Option.Some(d) => d,
+                    Option.None => fail lealone.common.constraint("type mismatch: expected decimal"),
+                },
+                _ => fail lealone.common.constraint("type mismatch: expected decimal"),
+            }
+        }
+        return match v.clone() {
+            lealone.common.Value.Int(_) | lealone.common.Value.Real(_) => v.clone(),
+            lealone.common.Value.Decimal { .. } => lealone.common.Value.Real(lealone.common.decimal_to_f64(v.clone())),
+            lealone.common.Value.Text(s) => match rb_parse_f64(s) {
+                .Some(f) => lealone.common.Value.Real(f),
+                .None => fail lealone.common.constraint("type mismatch: expected real"),
+            },
+            _ => fail lealone.common.constraint("type mismatch: expected real"),
+        }
+    }
+    if low == "bool" || low == "boolean" {
+        return match v.clone() {
+            lealone.common.Value.Bool(_) => v.clone(),
+            lealone.common.Value.Int(i) => lealone.common.Value.Bool(i != 0i64),
+            lealone.common.Value.Text(s) => {
+                let ts = rb_lower(rb_trim(s))
+                if ts == "true" || ts == "1" { lealone.common.Value.Bool(true) }
+                else if ts == "false" || ts == "0" { lealone.common.Value.Bool(false) }
+                else { fail lealone.common.constraint("type mismatch: expected bool") }
+            },
+            _ => fail lealone.common.constraint("type mismatch: expected bool"),
+        }
+    }
+    if low == "varchar" || low == "char" || low == "character" || low == "text" || low == "clob" || low == "string" {
+        return match v.clone() {
+            lealone.common.Value.Array(_) => fail lealone.common.constraint("type mismatch: expected varchar"),
+            _ => lealone.common.Value.Text(lealone.common.Value.to_text(v)),
+        }
+    }
+    if low == "blob" || low == "bytes" || low == "bytea" || low == "binary" || low == "varbinary" {
+        return match v.clone() {
+            lealone.common.Value.Bytes(_) => v.clone(),
+            lealone.common.Value.Text(s) => lealone.common.Value.Bytes(std.bytes.of_str(s).clone()),
+            _ => fail lealone.common.constraint("type mismatch: expected blob"),
+        }
+    }
+    fail lealone.common.unsupported("unsupported collection member type: ${spec}")
+}
+
+fn rb_push_byte(mut out: str, b: u8) {
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(b)
+    std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+}
+
+fn rb_inc_digits(s: str) -> str {
+    let arr: Vec<u8> = Vec.new()
+    for i in 0..s.len() { arr.push(s.byte(i)) }
+    let i = arr.len()
+    let carry = true
+    while i > 0u64 && carry {
+        i -= 1u64
+        if arr[i] == '9' { arr[i] = '0' } else { arr[i] = arr[i] + 1u8; carry = false }
+    }
+    let out = ""
+    if carry { rb_push_byte(mut out, '1') }
+    for j in 0..arr.len() { rb_push_byte(mut out, arr[j]) }
+    out
+}
+
+fn rb_round_dec_text(raw: str, digits: i64) -> str {
+    let t = rb_trim(raw)
+    let neg = t.len() > 0u64 && t.byte(0u64) == '-'
+    let start = if neg { 1u64 } else { 0u64 }
+    let intlen = 0u64
+    let seen_dot = false
+    let digs = ""
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            if !seen_dot { intlen += 1u64 }
+            rb_push_byte(mut digs, b)
+        }
+    }
+    if digs.len() == 0u64 { return "0".clone() }
+    let d = if digits < 0i64 { 0u64 } else { digits.to_u64() }
+    let keep = intlen + d
+    let kept = ""
+    let dropped = ""
+    if keep >= digs.len() {
+        kept = digs.clone()
+        for _ in digs.len()..keep { rb_push_byte(mut kept, '0') }
+    } else {
+        kept = rb_slice(digs.clone(), 0u64, keep)
+        dropped = rb_slice(digs.clone(), keep, digs.len())
+    }
+    let mut_kept = if kept.len() == 0u64 { "0".clone() } else { kept.clone() }
+    if dropped.len() > 0u64 && dropped.byte(0u64) >= '5' { mut_kept = rb_inc_digits(mut_kept) }
+    let out_num = ""
+    let klen = mut_kept.len()
+    if klen <= d {
+        std.text.push(mut out_num, "0.".clone())
+        for _ in 0..(d - klen) { rb_push_byte(mut out_num, '0') }
+        std.text.push(mut out_num, mut_kept.clone())
+    } else {
+        let ilen = klen - d
+        std.text.push(mut out_num, rb_slice(mut_kept.clone(), 0u64, ilen))
+        if d > 0u64 {
+            std.text.push(mut out_num, ".".clone())
+            std.text.push(mut out_num, rb_slice(mut_kept.clone(), ilen, klen))
+        }
+    }
+    let all_zero = true
+    for i in 0..out_num.len() {
+        let b = out_num.byte(i)
+        if b != '0' && b != '.' { all_zero = false }
+    }
+    if neg && !all_zero { "-${out_num}" } else { out_num }
+}
+
+fn rb_dec_digit_count(s: str) -> i64 {
+    let started = false
+    let cnt = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            if !started && b == '0' { continue }
+            started = true
+            cnt += 1i64
+        }
+    }
+    cnt
+}
+
+pub fn enum_labels_from_spec(spec: str) -> Vec<str> {
+    let orig = rb_trim(spec)
+    let low = rb_lower(orig.clone())
+    let out: Vec<str> = Vec.new()
+    if !rb_starts(low, "enum:") { return out }
+    let labels_text = rb_slice(orig.clone(), 5u64, orig.len())
+    let start = 0u64
+    for i in 0..=labels_text.len() {
+        if i == labels_text.len() || labels_text.byte(i) == ',' {
+            out.push(rb_trim(rb_slice(labels_text.clone(), start, i)))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn coerce_type_value(spec: str, v: lealone.common.Value) -> lealone.common.Value fails { lealone.common.DbError } {
+    if spec.len() == 0u64 || v.is_null() { return v.clone() }
+    // Fast path for common exact scalar types already matching the stored variant.
+    if spec == "INT" || spec == "INTEGER" || spec == "BIGINT" || spec == "SMALLINT" || spec == "TINYINT" {
+        if v is lealone.common.Value.Int(_) { return v.clone() }
+    } else if spec == "VARCHAR" || spec == "TEXT" || spec == "STRING" || spec == "CLOB" {
+        if v is lealone.common.Value.Text(_) { return v.clone() }
+    } else if spec == "REAL" || spec == "DOUBLE" || spec == "FLOAT" {
+        if v is lealone.common.Value.Real(_) { return v.clone() }
+    } else if spec == "BOOLEAN" || spec == "BOOL" {
+        if v is lealone.common.Value.Bool(_) { return v.clone() }
+    }
+    let low = rb_lower(rb_trim(spec))
+    if rb_starts(low.clone(), "enum:") {
+        match v.clone() {
+            lealone.common.Value.Enum { .. } => return v.clone(),
+            _ => {},
+        }
+        let orig = rb_trim(spec)
+        let labels_text = rb_slice(orig.clone(), 5u64, orig.len())
+        let labels: Vec<str> = Vec.new()
+        let start = 0u64
+        for i in 0..=labels_text.len() {
+            if i == labels_text.len() || labels_text.byte(i) == ',' {
+                labels.push(rb_trim(rb_slice(labels_text.clone(), start, i)))
+                start = i + 1u64
+            }
+        }
+        let pick_ord: Option<i64> = match v.clone() {
+            lealone.common.Value.Int(n) => if n >= 1i64 && n.to_u64() <= labels.len() { Option.Some(n) } else { Option.None },
+            lealone.common.Value.Text(s) => {
+                let mut_ord = 0i64
+                let has = false
+                for li in 0..labels.len() {
+                    if labels[li] == s { mut_ord = li.to_i64() + 1i64; has = true }
+                }
+                if has { Option.Some(mut_ord) } else {
+                    match rb_parse_i64(s) {
+                        .Some(n) => if n >= 1i64 && n.to_u64() <= labels.len() { Option.Some(n) } else { Option.None },
+                        .None => Option.None,
+                    }
+                }
+            },
+            _ => Option.None,
+        }
+        return match pick_ord {
+            .Some(ord) => lealone.common.Value.Enum { ordinal: ord, label: labels[(ord - 1i64).to_u64()].clone() },
+            .None => fail lealone.common.constraint("invalid enum value"),
+        }
+    }
+    if low == "array" {
+        return match v.clone() {
+            lealone.common.Value.Null => v.clone(),
+            lealone.common.Value.Array(_) => v.clone(),
+            _ => fail lealone.common.constraint("array value must be array"),
+        }
+    }
+    if rb_starts(low.clone(), "list<") || rb_starts(low.clone(), "set<") {
+        let start = if rb_starts(low.clone(), "list<") { 5u64 } else { 4u64 }
+        let inner = rb_trim(rb_slice(low.clone(), start, low.len() - 1u64))
+        return match v.clone() {
+            lealone.common.Value.Array(items) => {
+                let out: Vec<lealone.common.Value> = Vec.new()
+                for i in 0..items.len() {
+                    out.push(coerce_scalar_spec(inner.clone(), items[i].clone())?)
+                }
+                lealone.common.Value.Array(out)
+            },
+            _ => fail lealone.common.constraint("collection value must be array"),
+        }
+    }
+    if rb_starts(low.clone(), "map<") {
+        let inner = rb_trim(rb_slice(low.clone(), 4u64, low.len() - 1u64))
+        let comma = 0u64
+        let found = false
+        for i in 0..inner.len() {
+            if !found && inner.byte(i) == ',' { comma = i; found = true }
+        }
+        if !found { fail lealone.common.corrupt("invalid map type spec") }
+        let kt = rb_trim(rb_slice(inner.clone(), 0u64, comma))
+        let vt = rb_trim(rb_slice(inner.clone(), comma + 1u64, inner.len()))
+        return match v.clone() {
+            lealone.common.Value.Array(entries) => {
+                let out: Vec<lealone.common.Value> = Vec.new()
+                for i in 0..entries.len() {
+                    match entries[i].clone() {
+                        lealone.common.Value.Array(pair) => {
+                            if pair.len() != 2u64 { fail lealone.common.constraint("map entry must be key:value pair") }
+                            let kv = coerce_scalar_spec(kt.clone(), pair[0].clone())?
+                            let vv = coerce_scalar_spec(vt.clone(), pair[1].clone())?
+                            let np: Vec<lealone.common.Value> = Vec.new()
+                            np.push(kv); np.push(vv)
+                            out.push(lealone.common.Value.Array(np))
+                        },
+                        _ => fail lealone.common.constraint("map entry must be key:value pair"),
+                    }
+                }
+                lealone.common.Value.Array(out)
+            },
+            _ => fail lealone.common.constraint("map value must be array of pairs"),
+        }
+    }
+    let base = if rb_find_open(low.clone()) is .Some(op) { rb_slice(low.clone(), 0u64, op) } else { low.clone() }
+    if base == "decimal" || base == "numeric" {
+        let p = rb_type_precision(low.clone())
+        let sc = rb_type_scale(low.clone())
+        let dec = match v.clone() {
+            lealone.common.Value.Decimal { .. } => v.clone(),
+            lealone.common.Value.Int(i) => lealone.common.decimal_from_int(i),
+            lealone.common.Value.Real(x) => match lealone.common.decimal_from_f64(x) {
+                Option.Some(d) => d,
+                Option.None => fail lealone.common.constraint("type mismatch: expected decimal"),
+            },
+            lealone.common.Value.Text(t) => match lealone.common.decimal_from_text(t.clone()) {
+                Option.Some(d) => d,
+                Option.None => fail lealone.common.constraint("type mismatch: expected decimal"),
+            },
+            lealone.common.Value.Bool(b) => lealone.common.decimal_from_int(if b { 1i64 } else { 0i64 }),
+            lealone.common.Value.Enum { ordinal, .. } => lealone.common.decimal_from_int(ordinal),
+            _ => fail lealone.common.constraint("type mismatch: expected decimal"),
+        }
+        if p > 0i64 {
+            let rounded = lealone.common.decimal_round(dec, sc, false)
+            if lealone.common.decimal_precision(rounded.clone()) > p {
+                fail lealone.common.value_too_long("value too long for column")
+            }
+            return rounded
+        }
+        return dec
+    }
+    v.clone()
+}
+
+fn rb_find_open(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == '(' { return .Some(i) }
+    }
+    Option.None
+}
+
+fn rb_type_precision(spec: str) -> i64 {
+    let open = match rb_find_open(spec.clone()) { .Some(i) => i, .None => return 0i64 }
+    let start = open + 1u64
+    let end = start
+    while end < spec.len() && spec.byte(end) >= '0' && spec.byte(end) <= '9' { end += 1u64 }
+    if end == start { return 0i64 }
+    match rb_parse_i64(rb_slice(spec, start, end)) { .Some(n) => n, .None => 0i64 }
+}
+
+fn rb_type_scale(spec: str) -> i64 {
+    let open = match rb_find_open(spec.clone()) { .Some(i) => i, .None => return 0i64 }
+    let comma = 0u64
+    let has = false
+    for i in (open + 1u64)..spec.len() {
+        if !has && spec.byte(i) == ',' { comma = i; has = true }
+    }
+    if !has { return 0i64 }
+    let start = comma + 1u64
+    let end = start
+    while end < spec.len() && spec.byte(end) >= '0' && spec.byte(end) <= '9' { end += 1u64 }
+    if end == start { return 0i64 }
+    match rb_parse_i64(rb_slice(spec, start, end)) { .Some(n) => n, .None => 0i64 }
+}
+
+pub struct RowType {
+    pub columns: Vec<Column>,
+    pub hidden_pk: bool,
+}
+
+pub fn RowType.new(columns: Vec<Column>) -> RowType {
+    RowType { columns: columns.clone(), hidden_pk: false }
+}
+
+pub fn RowType.with_hidden_pk(columns: Vec<Column>) -> RowType {
+    RowType { columns: columns.clone(), hidden_pk: true }
+}
+
+pub fn RowType.has_enum_columns(rt: RowType) -> bool {
+    for i in 0..rt.columns.len() {
+        let spec = rt.columns[i].type_spec
+        if spec.len() > 5u64
+            && spec.byte(0u64) == 'e' && spec.byte(1u64) == 'n' && spec.byte(2u64) == 'u'
+            && spec.byte(3u64) == 'm' && spec.byte(4u64) == ':' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RowType.column_count(rt: RowType) -> u64 {
+    rt.columns.len()
+}
+
+pub fn RowType.column_index(rt: RowType, name: str) -> Option<u64> {
+    let n = rt.columns.len()
+    for i in 0..n {
+        if rt.columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    let low = rb_lower(name)
+    for i in 0..n {
+        if rb_lower(rt.columns[i].name.clone()) == low {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn RowType.primary_key_indices(rt: RowType) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..rt.columns.len() {
+        if rt.columns[i].primary_key { out.push(i) }
+    }
+    out
+}
+
+pub fn RowType.primary_key_index(rt: RowType) -> Option<u64> {
+    let n = rt.columns.len()
+    for i in 0..n {
+        if rt.columns[i].primary_key {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn RowType.column(rt: RowType, idx: u64) -> Option<Column> {
+    if idx >= rt.columns.len() { return .None }
+    .Some(rt.columns[idx].clone())
+}
+
+pub struct Row {
+    pub values: Vec<lealone.common.Value>,
+}
+
+pub fn Row.new(values: Vec<lealone.common.Value>) -> Row {
+    Row { values: values.clone() }
+}
+
+pub fn Row.new_move(move values: Vec<lealone.common.Value>) -> Row {
+    Row { values }
+}
+
+pub fn Row.len(r: Row) -> u64 {
+    r.values.len()
+}
+
+pub fn Row.get_cloned(r: Row, idx: u64) -> Option<lealone.common.Value> {
+    if idx >= r.values.len() { return .None }
+    .Some(r.values[idx].clone())
+}
+
+pub fn Row.to_value(r: Row) -> lealone.common.Value {
+    lealone.common.Value.Array(r.values.clone())
+}
+
+pub fn Row.from_value(v: lealone.common.Value) -> Option<Row> {
+    match v {
+        lealone.common.Value.Array(values) => .Some(Row { values: values.clone() }),
+        _ => .None,
+    }
+}
+
+pub fn Row.from_value_owned(move v: lealone.common.Value) -> Option<Row> {
+    match move v {
+        lealone.common.Value.Array(values) => .Some(Row { values: move values }),
+        _ => .None,
+    }
+}
+
+pub fn Row.resolve_enum_labels(r: Row, rt: RowType) -> Row {
+    let out = Row { values: r.values.clone() }
+    let n = out.values.len()
+    for i in 0..n {
+        if i < rt.columns.len() {
+            let spec = rt.columns[i].type_spec.clone()
+            if spec.len() > 5u64 && spec.starts_with("enum:".clone()) {
+                let labels = enum_labels_from_spec(spec)
+                match out.values[i].clone() {
+                    lealone.common.Value.Enum { ordinal, .. } => {
+                        if ordinal >= 1i64 && ordinal.to_u64() <= labels.len() {
+                            out.values[i] = lealone.common.Value.Enum {
+                                ordinal,
+                                label: labels[(ordinal - 1i64).to_u64()].clone(),
+                            }
+                        } else {
+                            out.values[i] = lealone.common.Value.Enum { ordinal, label: "".clone() }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    out
+}

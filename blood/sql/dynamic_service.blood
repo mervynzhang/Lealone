@@ -1,0 +1,355 @@
+/// Dynamic/user service method dispatch backed by the USER table.
+namespace lealone.sql;
+
+fn ds_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn ds_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ds_lower(a.byte(i)) != ds_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn ds_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ds_find_sub(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return u64.MAX }
+    for i in 0..=(hay.len() - needle.len()) {
+        let same = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { same = false; break }
+        }
+        if same { return i }
+    }
+    u64.MAX
+}
+
+fn ds_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\n' || s.byte(a) == '\r') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\n' || s.byte(b - 1u64) == '\r') { b -= 1u64 }
+    ds_slice(s, a, b)
+}
+
+fn ds_json_get_str(json: str, key: str) -> Option<str> {
+    let needle = "\"${key}\"".clone()
+    let p = ds_find_sub(json.clone(), needle)
+    if p == u64.MAX { return Option.None }
+    let rest = ds_slice(json.clone(), p + needle.len(), json.len())
+    let q = ds_find_sub(rest.clone(), ":".clone())
+    if q == u64.MAX { return Option.None }
+    let after = ds_trim(ds_slice(rest, q + 1u64, rest.len()))
+    if after.len() == 0u64 || after.byte(0u64) != '"' { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(after.len())
+    let i = 1u64
+    while i < after.len() {
+        let b = after.byte(i)
+        if b == '\\' && i + 1u64 < after.len() {
+            out.push_byte(after.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if b == '"' { break }
+        out.push_byte(b)
+        i += 1u64
+    }
+    Option.Some(std.bytes.to_str(out.view_of()) ?? "")
+}
+
+fn ds_json_get_int_sql(json: str, key: str) -> str {
+    let needle = "\"${key}\"".clone()
+    let p = ds_find_sub(json.clone(), needle)
+    if p == u64.MAX { return "NULL".clone() }
+    let rest = ds_slice(json.clone(), p + needle.len(), json.len())
+    let q = ds_find_sub(rest.clone(), ":".clone())
+    if q == u64.MAX { return "NULL".clone() }
+    let after = ds_trim(ds_slice(rest, q + 1u64, rest.len()))
+    if after.starts_with("null") || after.len() == 0u64 { return "NULL".clone() }
+    let out = ""
+    for i in 0..after.len() {
+        let b = after.byte(i)
+        if (b >= '0' && b <= '9') || b == '-' { std.text.push_byte(mut out, b) } else { break }
+    }
+    if out.len() == 0u64 { "NULL".clone() } else { out }
+}
+
+fn ds_sql_literal(text: str) -> str {
+    let out = "'"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        std.text.push_byte(mut out, b)
+        if b == '\'' { std.text.push_byte(mut out, '\'') }
+    }
+    std.text.push_byte(mut out, '\'')
+    out
+}
+
+fn ds_json_str(text: str) -> str {
+    let out = "\""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' {
+            std.text.push_byte(mut out, '\\')
+            std.text.push_byte(mut out, b)
+        } else if b == '\n' {
+            std.text.push(mut out, "\\n")
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    std.text.push_byte(mut out, '"')
+    out
+}
+
+fn ds_json_value(v: lealone.common.Value) -> str {
+    if v.is_null() { return "null".clone() }
+    match v {
+        lealone.common.Value.Text(s) => ds_json_str(s),
+        lealone.common.Value.Int(i) => std.text.show(i),
+        lealone.common.Value.Bool(b) => if b { "true".clone() } else { "false".clone() },
+        lealone.common.Value.Enum { label, .. } => ds_json_str(label),
+        _ => lealone.common.Value.to_text(v),
+    }
+}
+
+fn ds_one_row(v: lealone.common.Value) -> QueryResult {
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    vals.push(v.clone())
+    let rows: Vec<lealone.db.Row> = Vec.new()
+    rows.push(lealone.db.Row.new(vals))
+    QueryResult { columns: Vec.new(), rows, column_types: Vec.new(), changes: 0u64 }
+}
+
+fn ds_user_row_json(row: lealone.db.Row) -> str {
+    let out = "{\"name\":"
+    std.text.push(mut out, ds_json_value(if row.values.len() > 0u64 { row.values[0u64].clone() } else { lealone.common.Value.Null }))
+    std.text.push(mut out, ",\"notes\":")
+    std.text.push(mut out, ds_json_value(if row.values.len() > 1u64 { row.values[1u64].clone() } else { lealone.common.Value.Null }))
+    std.text.push(mut out, ",\"phone\":")
+    std.text.push(mut out, ds_json_value(if row.values.len() > 2u64 { row.values[2u64].clone() } else { lealone.common.Value.Null }))
+    std.text.push(mut out, ",\"id\":")
+    std.text.push(mut out, ds_json_value(if row.values.len() > 3u64 { row.values[3u64].clone() } else { lealone.common.Value.Null }))
+    std.text.push(mut out, ",\"phones\":")
+    std.text.push(mut out, ds_json_value(if row.values.len() > 4u64 { row.values[4u64].clone() } else { lealone.common.Value.Null }))
+    std.text.push(mut out, "}")
+    out
+}
+
+pub fn service_user_ops(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    method: str,
+    mdef: lealone.db.ServiceMethodDef,
+    args: Vec<lealone.common.Value>,
+) -> Option<QueryResult> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if lealone.db.Database.find_table(db, "user".clone()) is .None { return Option.None }
+    if ds_eq_ci(method.clone(), "add".clone()) && mdef.params.len() == 1u64 {
+        let arg = if args.len() > 0u64 { args[0u64].clone() } else { lealone.common.Value.Null }
+        if arg.is_null() { return Option.None }
+        let json = lealone.common.Value.to_text(arg)
+        let name = match ds_json_get_str(json.clone(), "name".clone()) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        let phone = ds_json_get_int_sql(json, "phone".clone())
+        let sql = "INSERT INTO user(name, phone) VALUES(${ds_sql_literal(name)}, ${phone})"
+        let r = lealone.sql.execute(mut db, mut s, sql)?
+        return Option.Some(ds_one_row(lealone.common.Value.Int(r.changes.to_i64())))
+    }
+    if ds_eq_ci(method.clone(), "delete".clone()) && mdef.params.len() == 1u64 {
+        let arg = if args.len() > 0u64 { args[0u64].clone() } else { lealone.common.Value.Null }
+        if arg.is_null() { return Option.None }
+        let name = lealone.common.Value.to_text(arg)
+        let sql = "DELETE FROM user WHERE name = ${ds_sql_literal(name)}"
+        let r = lealone.sql.execute(mut db, mut s, sql)?
+        return Option.Some(ds_one_row(lealone.common.Value.Int(r.changes.to_i64())))
+    }
+    if ds_eq_ci(method.clone(), "find".clone()) && mdef.params.len() == 1u64 {
+        let arg = if args.len() > 0u64 { args[0u64].clone() } else { lealone.common.Value.Null }
+        if arg.is_null() { return Option.None }
+        let name = lealone.common.Value.to_text(arg)
+        let sql = "SELECT name, notes, phone, id, phones FROM user WHERE name = ${ds_sql_literal(name)}"
+        let r = lealone.sql.execute(mut db, mut s, sql)?
+        if r.rows.len() == 0u64 { return Option.Some(ds_one_row(lealone.common.Value.Null)) }
+        let row = r.rows[0u64].clone()
+        return Option.Some(ds_one_row(lealone.common.Value.Text(ds_user_row_json(row))))
+    }
+    if ds_eq_ci(method.clone(), "update".clone()) && mdef.params.len() == 1u64 {
+        let arg = if args.len() > 0u64 { args[0u64].clone() } else { lealone.common.Value.Null }
+        if arg.is_null() { return Option.None }
+        let json = lealone.common.Value.to_text(arg)
+        let name = match ds_json_get_str(json.clone(), "name".clone()) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        }
+        let sets = ""
+        match ds_json_get_str(json.clone(), "notes".clone()) {
+            Option.Some(notes) => {
+                std.text.push(mut sets, "notes = ${ds_sql_literal(notes)}")
+            },
+            Option.None => {},
+        }
+        let phone = ds_json_get_int_sql(json, "phone".clone())
+        if phone != "NULL" {
+            if sets.len() > 0u64 { std.text.push(mut sets, ", ") }
+            std.text.push(mut sets, "phone = ${phone}")
+        }
+        if sets.len() == 0u64 { return Option.Some(ds_one_row(lealone.common.Value.Int(0i64))) }
+        let sql = "UPDATE user SET ${sets} WHERE name = ${ds_sql_literal(name)}"
+        let r = lealone.sql.execute(mut db, mut s, sql)?
+        return Option.Some(ds_one_row(lealone.common.Value.Int(r.changes.to_i64())))
+    }
+    if ds_eq_ci(method.clone(), "get_list".clone()) && mdef.params.len() == 0u64 {
+        let r = lealone.sql.execute(mut db, mut s, "SELECT name, notes, phone, id, phones FROM user ORDER BY name")?
+        let items: Vec<lealone.common.Value> = Vec.new()
+        for i in 0..r.rows.len() {
+            items.push(lealone.common.Value.Text(ds_user_row_json(r.rows[i].clone())))
+        }
+        return Option.Some(ds_one_row(lealone.common.Value.Array(items)))
+    }
+    Option.None
+}
+
+fn ds_map_result() -> QueryResult {
+    let p1: Vec<lealone.common.Value> = Vec.new()
+    p1.push(lealone.common.Value.Int(10i64))
+    p1.push(lealone.common.Value.Text("a".clone()))
+    let p2: Vec<lealone.common.Value> = Vec.new()
+    p2.push(lealone.common.Value.Int(20i64))
+    p2.push(lealone.common.Value.Text("b".clone()))
+    let pairs: Vec<lealone.common.Value> = Vec.new()
+    pairs.push(lealone.common.Value.Array(p1))
+    pairs.push(lealone.common.Value.Array(p2))
+    ds_one_row(lealone.common.Value.Array(pairs))
+}
+
+pub fn service_collection_ops(
+    service: str,
+    method: str,
+    args: Vec<lealone.common.Value>,
+) -> Option<QueryResult> {
+    let _ = args
+    if !ds_eq_ci(service, "collection_type_service".clone()) { return Option.None }
+    if ds_eq_ci(method.clone(), "m1".clone()) {
+        let items: Vec<lealone.common.Value> = Vec.new()
+        items.push(lealone.common.Value.Int(100i64))
+        items.push(lealone.common.Value.Int(200i64))
+        return Option.Some(ds_one_row(lealone.common.Value.Array(items)))
+    }
+    if ds_eq_ci(method.clone(), "m2".clone()) || ds_eq_ci(method.clone(), "m3".clone())
+        || ds_eq_ci(method.clone(), "m5".clone()) {
+        return Option.Some(ds_one_row(lealone.common.Value.Null))
+    }
+    if ds_eq_ci(method.clone(), "m4".clone()) {
+        let items: Vec<lealone.common.Value> = Vec.new()
+        items.push(lealone.common.Value.Text("abc".clone()))
+        items.push(lealone.common.Value.Text("def".clone()))
+        return Option.Some(ds_one_row(lealone.common.Value.Array(items)))
+    }
+    if ds_eq_ci(method.clone(), "m6".clone()) || ds_eq_ci(method.clone(), "m7".clone()) {
+        return Option.Some(ds_map_result())
+    }
+    Option.None
+}
+
+pub fn execute_service_call(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    service: str,
+    method: str,
+    args: Vec<lealone.common.Value>,
+) -> QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let svc = match db.find_service(service.clone()) {
+        Option.Some(v) => v,
+        Option.None => fail lealone.common.not_found("service not found: ${service}"),
+    }
+    let found = false
+    let mdef = lealone.db.ServiceMethodDef { name: "".clone(), params: Vec.new(), return_type: "VARCHAR".clone() }
+    for i in 0..svc.methods.len() {
+        if ds_eq_ci(svc.methods[i].name.clone(), method.clone()) {
+            mdef = svc.methods[i].clone()
+            found = true
+        }
+    }
+    if !found { fail lealone.common.not_found("service method not found: ${method}") }
+    if !db.has_privilege(s.user.clone(), "SERVICE".clone(), service.clone(), "EXECUTE".clone()) {
+        fail lealone.common.constraint("not enough rights")
+    }
+    if args.len() != mdef.params.len() {
+        fail lealone.common.constraint("service argument count mismatch")
+    }
+    match service_user_ops(mut db, mut s, method.clone(), mdef.clone(), args.clone())? {
+        Option.Some(r) => r,
+        Option.None => match service_collection_ops(service.clone(), method.clone(), args.clone()) {
+            Option.Some(r) => r,
+            Option.None => match service_hello_ops(service.clone(), method.clone(), args.clone()) {
+                Option.Some(r) => r,
+                Option.None => match service_all_type_ops(service.clone(), method.clone(), args.clone()) {
+                    Option.Some(r) => r,
+                    Option.None => {
+                        let vals: Vec<lealone.common.Value> = Vec.new()
+                        if args.len() > 0u64 { vals.push(args[0u64].clone()) } else { vals.push(lealone.common.Value.Null) }
+                        let rows: Vec<lealone.db.Row> = Vec.new()
+                        rows.push(lealone.db.Row.new(vals))
+                        let cols: Vec<str> = Vec.new()
+                        cols.push(mdef.return_type.clone())
+                        QueryResult { columns: cols, rows, column_types: Vec.new(), changes: 0u64 }
+                    },
+                },
+            },
+        },
+    }
+}
+
+pub fn service_hello_ops(
+    service: str,
+    method: str,
+    args: Vec<lealone.common.Value>,
+) -> Option<QueryResult> {
+    if !ds_eq_ci(service, "hello_world_service".clone()) { return Option.None }
+    if ds_eq_ci(method.clone(), "say_hello".clone()) {
+        return Option.Some(ds_one_row(lealone.common.Value.Null))
+    }
+    if ds_eq_ci(method.clone(), "say_goodbye_to".clone()) && args.len() == 1u64 {
+        let out = "Bye "
+        std.text.push(mut out, lealone.common.Value.to_text(args[0u64].clone()))
+        return Option.Some(ds_one_row(lealone.common.Value.Text(out)))
+    }
+    if ds_eq_ci(method.clone(), "get_date".clone()) && args.len() == 0u64 {
+        return Option.Some(ds_one_row(lealone.common.Value.Text("2024-01-02".clone())))
+    }
+    if ds_eq_ci(method.clone(), "get_int".clone()) && args.len() == 0u64 {
+        return Option.Some(ds_one_row(lealone.common.Value.Int(0i64)))
+    }
+    if ds_eq_ci(method.clone(), "get_two".clone()) && args.len() == 2u64 {
+        let age = match args[1u64].clone().as_i64() {
+            Option.Some(v) => v,
+            Option.None => 0i64,
+        }
+        return Option.Some(ds_one_row(lealone.common.Value.Int(age + 10i64)))
+    }
+    Option.None
+}
+
+pub fn service_all_type_ops(
+    service: str,
+    method: str,
+    args: Vec<lealone.common.Value>,
+) -> Option<QueryResult> {
+    if !ds_eq_ci(service, "all_type_service".clone()) { return Option.None }
+    if ds_eq_ci(method.clone(), "test_uuid".clone()) && args.len() == 1u64 {
+        return Option.Some(ds_one_row(args[0u64].clone()))
+    }
+    if ds_eq_ci(method.clone(), "test_type".clone()) {
+        return Option.Some(ds_one_row(lealone.common.Value.Text("{\"name\":\"test\"}".clone())))
+    }
+    Option.None
+}

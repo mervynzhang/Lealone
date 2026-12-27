@@ -1,0 +1,179 @@
+namespace lealone.sql.tests;
+
+priv fn pl_eval(mut db: lealone.db.Database, mut s: lealone.db.Session, expr: str) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, "SELECT ${expr}")?
+    if r.rows.len() > 0u64 && r.rows[0].values.len() > 0u64 {
+        r.rows[0].values[0].clone()
+    } else {
+        lealone.common.Value.Null
+    }
+}
+
+priv fn pl_true(v: lealone.common.Value) -> bool {
+    match lealone.common.Value.as_bool(v) { .Some(b) => b, .None => false }
+}
+
+priv fn pl_false(v: lealone.common.Value) -> bool {
+    match lealone.common.Value.as_bool(v) { .Some(b) => !b, .None => false }
+}
+
+priv fn pl_null(v: lealone.common.Value) -> bool {
+    lealone.common.Value.is_null(v)
+}
+
+test "PredicateLogic row value IN IS NULL and comparison three-valued logic" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("pred1", lealone.common.default_config())
+        let s = db.create_session()
+        assert pl_null(pl_eval(mut db, mut s, "(1, NULL) IN ((1, 2), (3, 4))")?)
+        assert pl_null(pl_eval(mut db, mut s, "(1, 2) IN ((1, NULL), (3, 4))")?)
+        assert pl_null(pl_eval(mut db, mut s, "(NULL, NULL) IN ((1, 2))")?)
+        assert pl_null(pl_eval(mut db, mut s, "(1, NULL) NOT IN ((1, 2), (3, 4))")?)
+        assert pl_true(pl_eval(mut db, mut s, "(1, 2) IN ((1, 2), (3, 4))")?)
+        assert pl_null(pl_eval(mut db, mut s, "(1, NULL) IN ((1, NULL))")?)
+        assert pl_false(pl_eval(mut db, mut s, "(1, 2) IN ((1, 3), (3, 4))")?)
+        assert pl_false(pl_eval(mut db, mut s, "(1, 2) NOT IN ((1, 2), (3, 4))")?)
+
+        assert pl_true(pl_eval(mut db, mut s, "(NULL, NULL) IS NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "(NULL, NULL, NULL) IS NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "(NULL, NULL) IS NOT NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "(1, NULL) IS NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "(1, NULL) = (1, NULL)")?)
+        assert pl_null(pl_eval(mut db, mut s, "(NULL, 2) = (1, 2)")?)
+        assert pl_null(pl_eval(mut db, mut s, "(NULL, 2) IN ((1, 2))")?)
+        assert pl_true(pl_eval(mut db, mut s, "(1, 2) = (1, 2)")?)
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "PredicateLogic truth tables WHERE filtering IN lists CASE and BETWEEN" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("pred2", lealone.common.default_config())
+        let s = db.create_session()
+        // AND / OR / NOT truth tables (true/false/null)
+        let vals: Vec<str> = Vec.new()
+        vals.push("TRUE".clone()); vals.push("FALSE".clone()); vals.push("NULL".clone())
+        // spot check full combinations via direct expressions
+        assert pl_true(pl_eval(mut db, mut s, "TRUE AND TRUE")?)
+        assert pl_false(pl_eval(mut db, mut s, "TRUE AND FALSE")?)
+        assert pl_null(pl_eval(mut db, mut s, "TRUE AND NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "FALSE AND TRUE")?)
+        assert pl_false(pl_eval(mut db, mut s, "FALSE AND FALSE")?)
+        assert pl_false(pl_eval(mut db, mut s, "FALSE AND NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL AND TRUE")?)
+        assert pl_false(pl_eval(mut db, mut s, "NULL AND FALSE")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL AND NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "TRUE OR TRUE")?)
+        assert pl_true(pl_eval(mut db, mut s, "TRUE OR FALSE")?)
+        assert pl_true(pl_eval(mut db, mut s, "TRUE OR NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "FALSE OR TRUE")?)
+        assert pl_false(pl_eval(mut db, mut s, "FALSE OR FALSE")?)
+        assert pl_null(pl_eval(mut db, mut s, "FALSE OR NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "NULL OR TRUE")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL OR FALSE")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL OR NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "NOT TRUE")?)
+        assert pl_true(pl_eval(mut db, mut s, "NOT FALSE")?)
+        assert pl_null(pl_eval(mut db, mut s, "NOT NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL = NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "TRUE = NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "TRUE = TRUE")?)
+        assert pl_false(pl_eval(mut db, mut s, "NULL AND FALSE")?)
+        assert pl_true(pl_eval(mut db, mut s, "(NULL AND FALSE) = FALSE")?)
+        assert pl_true(pl_eval(mut db, mut s, "NOT (NULL AND FALSE)")?)
+
+        // WHERE filters UNKNOWN
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS pl_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE pl_t(id int primary key, flag boolean)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO pl_t VALUES(1, TRUE)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO pl_t VALUES(2, FALSE)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO pl_t VALUES(3, NULL)")?
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "COUNT(*) FROM pl_t WHERE flag")?) == Option.Some(1i64)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "COUNT(*) FROM pl_t WHERE NOT flag")?) == Option.Some(1i64)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "COUNT(*) FROM pl_t WHERE NULL")?) == Option.Some(0i64)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "COUNT(*) FROM pl_t WHERE NOT NULL")?) == Option.Some(0i64)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "COUNT(*) FROM pl_t WHERE flag OR TRUE")?) == Option.Some(3i64)
+
+        // IS NULL and IN NULL semantics
+        assert pl_true(pl_eval(mut db, mut s, "NULL IS NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "NULL IS NOT NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "1 IS NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 IS NOT NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "'' IS NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "0 IS NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 IN (1, NULL)")?)
+        assert pl_null(pl_eval(mut db, mut s, "2 IN (1, NULL)")?)
+        assert pl_null(pl_eval(mut db, mut s, "2 NOT IN (1, NULL)")?)
+        assert pl_null(pl_eval(mut db, mut s, "1 NOT IN (2, NULL)")?)
+        assert pl_false(pl_eval(mut db, mut s, "1 NOT IN (1, NULL)")?)
+
+        // empty IN lists and empty subqueries
+        assert pl_false(pl_eval(mut db, mut s, "1 IN ()")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 NOT IN ()")?)
+        assert pl_false(pl_eval(mut db, mut s, "NULL IN ()")?)
+        assert pl_false(pl_eval(mut db, mut s, "1 IN (SELECT 1 WHERE 1=0)")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 NOT IN (SELECT 1 WHERE 1=0)")?)
+        assert pl_false(pl_eval(mut db, mut s, "EXISTS(SELECT 1 WHERE 1=0)")?)
+        assert pl_true(pl_eval(mut db, mut s, "EXISTS(SELECT 1)")?)
+
+        // CASE
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "CASE WHEN NULL THEN 1 ELSE 2 END")?) == Option.Some(2i64)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "CASE WHEN TRUE THEN 1 ELSE 2 END")?) == Option.Some(1i64)
+        assert pl_null(pl_eval(mut db, mut s, "CASE WHEN FALSE THEN 1 END")?)
+        assert lealone.common.Value.to_text(pl_eval(mut db, mut s, "CASE NULL WHEN NULL THEN 'eq' ELSE 'ne' END")?) == "ne"
+        assert lealone.common.Value.to_text(pl_eval(mut db, mut s, "CASE 1 WHEN 1 THEN 'a' WHEN 1 THEN 'b' END")?) == "a"
+        assert lealone.common.Value.to_text(pl_eval(mut db, mut s, "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END")?) == "b"
+        assert pl_null(pl_eval(mut db, mut s, "CASE WHEN 1=1 THEN NULL ELSE 1 END")?)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "COALESCE(NULL, NULL, 3)")?) == Option.Some(3i64)
+        assert pl_null(pl_eval(mut db, mut s, "NULLIF(1, 1)")?)
+        assert lealone.common.Value.as_i64(pl_eval(mut db, mut s, "NULLIF(1, 2)")?) == Option.Some(1i64)
+
+        // IS [NOT] DISTINCT FROM
+        assert pl_false(pl_eval(mut db, mut s, "NULL IS DISTINCT FROM NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 IS DISTINCT FROM NULL")?)
+        assert pl_false(pl_eval(mut db, mut s, "1 IS DISTINCT FROM 1")?)
+        assert pl_true(pl_eval(mut db, mut s, "NULL IS NOT DISTINCT FROM NULL")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 IS NOT DISTINCT FROM 1")?)
+        assert pl_false(pl_eval(mut db, mut s, "1 IS NOT DISTINCT FROM NULL")?)
+
+        // BETWEEN with NULL
+        assert pl_null(pl_eval(mut db, mut s, "1 BETWEEN NULL AND 2")?)
+        assert pl_null(pl_eval(mut db, mut s, "2 BETWEEN 1 AND NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "0 BETWEEN NULL AND 2")?)
+        assert pl_true(pl_eval(mut db, mut s, "1 BETWEEN 1 AND 2")?)
+        assert pl_false(pl_eval(mut db, mut s, "3 BETWEEN 1 AND 2")?)
+        let _ = vals
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "PredicateLogic null short-circuit and grouped projection evaluation match Java" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("pred_null_short", lealone.common.default_config())
+        let s = db.create_session()
+        let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE sc(a INTEGER, b INTEGER)")?
+        let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO sc VALUES(0, NULL)")?
+        let _ = lealone.sql.execute(mut db, mut s, "INSERT INTO sc VALUES(1, 1)")?
+        assert pl_null(pl_eval(mut db, mut s, "NULL = 1 / 0")?)
+        assert pl_null(pl_eval(mut db, mut s, "1 / 0 = NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL NOT BETWEEN 1 / 0 AND 2")?)
+        assert pl_null(pl_eval(mut db, mut s, "1 / 0 BETWEEN NULL AND NULL")?)
+        assert pl_null(pl_eval(mut db, mut s, "NULL IN (1 / 0)")?)
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT a FROM sc WHERE b = 1 / a")?
+        assert r1.rows.len() == 1u64 && lealone.common.Value.as_i64(r1.rows[0].values[0].clone()) == Option.Some(1i64)
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT a FROM sc WHERE b IN (1 / a)")?
+        assert r2.rows.len() == 1u64 && lealone.common.Value.as_i64(r2.rows[0].values[0].clone()) == Option.Some(1i64)
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT a FROM sc WHERE a BETWEEN 2 AND 1 / a")?
+        assert r3.rows.len() == 0u64
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT a FROM sc WHERE a NOT BETWEEN 2 AND 1 / a")?
+        assert r4.rows.len() == 2u64
+        let bad_between = try { let _ = lealone.sql.execute(mut db, mut s, "SELECT a FROM sc WHERE a BETWEEN -1 AND 1 / a")?; false } catch { _ => true }
+        assert bad_between
+        let bad_group = try { let _ = lealone.sql.execute(mut db, mut s, "SELECT 1 / a FROM sc GROUP BY a HAVING NULL IS NOT NULL")?; false } catch { _ => true }
+        assert bad_group
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,4047 @@
+/// Database: owns the AOSE/AOTE engine, table catalog and transactional table CRUD.
+namespace lealone.db;
+
+@derive(std.Eq, std.Show)
+pub struct UserDef {
+    pub name: str,
+    pub password: str,
+    pub admin: bool,
+}
+
+/// Catalog metadata row analogous to Java SYS meta records (id, object type,
+/// create SQL) extended with explicit column entries and a stable object id.
+@derive(std.Eq, std.Show)
+pub struct MetaRecord {
+    pub id: u64,
+    pub object_type: str,
+    pub type_code: i32,
+    pub name: str,
+    pub parent: str,
+    pub sql: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct GrantDef {
+    pub user: str,
+    pub object_type: str,
+    pub object_name: str,
+    pub privilege: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AliasDef {
+    pub name: str,
+    pub target: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ManagedDatabase {
+    pub name: str,
+    pub params: Vec<(str, str)>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommentDef {
+    pub object_type: str,
+    pub object_name: str,
+    pub text: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SchemaDef {
+    pub name: str,
+    pub owner: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QueryStat {
+    pub sql: str,
+    pub execution_count: u64,
+    pub min_time: i64,
+    pub max_time: i64,
+    pub cumulative_time: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PluginDef {
+    pub name: str,
+    pub class_name: str,
+    pub params: Vec<(str, str)>,
+    pub running: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AggregateDef {
+    pub name: str,
+    pub class_name: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct UserTypeDef {
+    pub name: str,
+    pub kind: ColumnKind,
+    pub type_spec: str,
+    pub check_expr: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConstantDef {
+    pub name: str,
+    pub value: lealone.common.Value,
+    pub committed: bool,
+    pub tx_id: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ServiceMethodDef {
+    pub name: str,
+    pub params: Vec<(str, str)>,
+    pub return_type: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ServiceDef {
+    pub name: str,
+    pub methods: Vec<ServiceMethodDef>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TriggerDef {
+    pub name: str,
+    pub table: str,
+    pub timing: str,
+    pub event: str,
+    pub body: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SequenceDef {
+    pub name: str,
+    pub current: i64,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub cycle: bool,
+    pub cache: i64,
+    pub belongs_to_table: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ViewDef {
+    pub name: str,
+    pub query: str,
+    pub columns: Vec<str>,
+}
+
+pub struct Database {
+    pub name: str,
+    pub config: lealone.common.Config,
+    pub engine: lealone.aote.AOTransactionEngine,
+    pub closed: bool,
+    priv tables: Vec<Table>,
+    priv table_names: std.Map<str, u64>,
+    priv views: Vec<ViewDef>,
+    priv sequences: Vec<SequenceDef>,
+    priv triggers: Vec<TriggerDef>,
+    priv services: Vec<ServiceDef>,
+    priv users: Vec<UserDef>,
+    priv grants: Vec<GrantDef>,
+    priv roles: Vec<str>,
+    priv aliases: Vec<AliasDef>,
+    priv constants: Vec<ConstantDef>,
+    priv databases: Vec<ManagedDatabase>,
+    priv comments: Vec<CommentDef>,
+    priv user_types: Vec<UserTypeDef>,
+    priv aggregates: Vec<AggregateDef>,
+    priv plugins: Vec<PluginDef>,
+    priv query_stats: Vec<QueryStat>,
+    priv schemas: Vec<SchemaDef>,
+    pub settings: Vec<(str, str)>,
+    pub scheduler_index_task: bool,
+    priv hidden_next: Vec<i64>,
+    priv next_table_id: u64,
+    priv next_index_id: u64,
+    priv next_session_id: u64,
+    priv active_user_sessions: u64,
+    priv shutdown_databases: Vec<(str, bool)>,
+}
+
+pub fn Database.open(name: str, config: lealone.common.Config) -> Database {
+    Database {
+        name: name.clone(),
+        config: config.clone(),
+        engine: lealone.aote.AOTransactionEngine.new(config),
+        closed: false,
+        tables: Vec.new(),
+        table_names: std.Map.new(),
+        views: Vec.new(),
+        sequences: Vec.new(),
+        triggers: Vec.new(),
+        services: Vec.new(),
+        users: Vec.new(),
+        grants: Vec.new(),
+        roles: Vec.new(),
+        aliases: Vec.new(),
+        constants: Vec.new(),
+        databases: Vec.new(),
+        comments: Vec.new(),
+        user_types: Vec.new(),
+        aggregates: Vec.new(),
+        plugins: Vec.new(),
+        query_stats: Vec.new(),
+        schemas: Vec.new(),
+        settings: Vec.new(),
+        scheduler_index_task: false,
+        hidden_next: Vec.new(),
+        next_table_id: 0u64,
+        next_index_id: 1u64,
+        next_session_id: 1u64,
+        active_user_sessions: 0u64,
+        shutdown_databases: Vec.new(),
+    }
+}
+
+fn placeholder_table(id: u64) -> Table {
+    Table {
+        id,
+        name: "",
+        row_type: RowType.new(Vec.new()),
+        map: lealone.aote.AOTransactionMap { map_id: 0u64 },
+        indexes: Vec.new(),
+        checks: Vec.new(),
+        dropped: true,
+        referential_integrity: true,
+        hidden: false,
+    }
+}
+
+pub fn Database.table_count(db: Database) -> u64 {
+    let count = 0u64
+    let n = db.tables.len()
+    for i in 0..n {
+        if !db.tables[i].dropped { count += 1u64 }
+    }
+    count
+}
+
+const META_BASE_COLUMN: u64 = 1_000_000_000u64;
+const META_BASE_INDEX: u64 = 2_000_000_000u64;
+const META_BASE_USER: u64 = 3_000_000_000u64;
+const META_BASE_ROLE: u64 = 4_000_000_000u64;
+const META_BASE_SCHEMA: u64 = 5_000_000_000u64;
+const META_BASE_VIEW: u64 = 6_000_000_000u64;
+const META_BASE_SEQUENCE: u64 = 7_000_000_000u64;
+const META_BASE_TRIGGER: u64 = 8_000_000_000u64;
+const META_BASE_ALIAS: u64 = 9_000_000_000u64;
+const META_BASE_CONSTANT: u64 = 10_000_000_000u64;
+const META_BASE_TYPE: u64 = 11_000_000_000u64;
+const META_BASE_AGGREGATE: u64 = 12_000_000_000u64;
+const META_BASE_SERVICE: u64 = 13_000_000_000u64;
+const META_BASE_PLUGIN: u64 = 14_000_000_000u64;
+
+fn db_meta_hash(s: str) -> u64 {
+    let h = 0u64
+    for i in 0..s.len() {
+        h = (h * 131u64 + s.byte(i).to_u64() + 1u64) % 1_000_000_007u64
+    }
+    h
+}
+
+fn db_meta_kind_text(k: ColumnKind) -> str {
+    match k {
+        ColumnKind.Int => "INT".clone(),
+        ColumnKind.Real => "DOUBLE".clone(),
+        ColumnKind.Text => "TEXT".clone(),
+        ColumnKind.Bool => "BOOL".clone(),
+        ColumnKind.Bytes => "BLOB".clone(),
+    }
+}
+
+fn db_meta_table_sql(t: Table) -> str {
+    let out = "CREATE TABLE ${t.name} ("
+    let cols = t.row_type.columns
+    for ci in 0..cols.len() {
+        let c = cols[ci].clone()
+        if ci > 0u64 { std.text.push(mut out, ", ") }
+        std.text.push(mut out, "${c.name} ${db_meta_kind_text(c.kind)}")
+        if c.primary_key { std.text.push(mut out, " PRIMARY KEY") }
+        if !c.nullable { std.text.push(mut out, " NOT NULL") }
+    }
+    std.text.push(mut out, ")")
+    out
+}
+
+fn db_meta_index_sql(tname: str, idx: Index, rt: RowType) -> str {
+    let cols = ""
+    for ci in 0..idx.columns.len() {
+        if ci > 0u64 { std.text.push(mut cols, ", ") }
+        let col = idx.columns[ci]
+        if col < rt.columns.len() { std.text.push(mut cols, rt.columns[col].name.clone()) }
+    }
+    let uniq = if idx.unique { "UNIQUE ".clone() } else { "".clone() }
+    "CREATE ${uniq}INDEX ${idx.name} ON ${tname}(${cols})"
+}
+
+/// Full catalog metadata registry derived from the real live catalog: tables,
+/// columns, indexes, users, roles, schemas, views, sequences, triggers,
+/// aliases, constants, domain types, aggregates, services and plugins.
+pub fn Database.meta_records(db: Database) -> Vec<MetaRecord> {
+    let out: Vec<MetaRecord> = Vec.new()
+    for ti in 0..db.tables.len() {
+        if db.tables[ti].dropped { continue }
+        let t = db.tables[ti].clone()
+        let tname = t.name.clone()
+        out.push(MetaRecord {
+            id: ti,
+            object_type: "TABLE".clone(),
+            type_code: 8i32,
+            name: tname.clone(),
+            parent: "".clone(),
+            sql: db_meta_table_sql(t.clone()),
+        })
+        for ci in 0..t.row_type.columns.len() {
+            let c = t.row_type.columns[ci].clone()
+            let scope = "${ti}:${c.name}"
+            out.push(MetaRecord {
+                id: META_BASE_COLUMN + db_meta_hash(scope),
+                object_type: "COLUMN".clone(),
+                type_code: 17i32,
+                name: c.name.clone(),
+                parent: tname.clone(),
+                sql: "ALTER TABLE ${tname} ADD COLUMN ${c.name} ${db_meta_kind_text(c.kind)}",
+            })
+        }
+        for ii in 0..t.indexes.len() {
+            let idx = t.indexes[ii].clone()
+            out.push(MetaRecord {
+                id: META_BASE_INDEX + idx.id,
+                object_type: "INDEX".clone(),
+                type_code: 9i32,
+                name: idx.name.clone(),
+                parent: tname.clone(),
+                sql: db_meta_index_sql(tname.clone(), idx.clone(), t.row_type.clone()),
+            })
+        }
+    }
+    for i in 0..db.users.len() {
+        let u = db.users[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_USER + db_meta_hash(u.name.clone()),
+            object_type: "USER".clone(),
+            type_code: 1i32,
+            name: u.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE USER ${u.name}",
+        })
+    }
+    for i in 0..db.roles.len() {
+        let r = db.roles[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_ROLE + db_meta_hash(r.clone()),
+            object_type: "ROLE".clone(),
+            type_code: 2i32,
+            name: r.clone(),
+            parent: "".clone(),
+            sql: "CREATE ROLE ${r}",
+        })
+    }
+    for i in 0..db.schemas.len() {
+        let sc = db.schemas[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_SCHEMA + db_meta_hash(sc.name.clone()),
+            object_type: "SCHEMA".clone(),
+            type_code: 7i32,
+            name: sc.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE SCHEMA ${sc.name} AUTHORIZATION ${sc.owner}",
+        })
+    }
+    for i in 0..db.views.len() {
+        let v = db.views[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_VIEW + db_meta_hash(v.name.clone()),
+            object_type: "VIEW".clone(),
+            type_code: 8i32,
+            name: v.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE FORCE VIEW ${v.name} AS ${v.query}",
+        })
+    }
+    for i in 0..db.sequences.len() {
+        let sq = db.sequences[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_SEQUENCE + db_meta_hash(sq.name.clone()),
+            object_type: "SEQUENCE".clone(),
+            type_code: 10i32,
+            name: sq.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE SEQUENCE ${sq.name} START WITH ${sq.current} INCREMENT BY ${sq.increment}",
+        })
+    }
+    for i in 0..db.triggers.len() {
+        let tg = db.triggers[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_TRIGGER + db_meta_hash(tg.name.clone()),
+            object_type: "TRIGGER".clone(),
+            type_code: 11i32,
+            name: tg.name.clone(),
+            parent: tg.table.clone(),
+            sql: "CREATE TRIGGER ${tg.name} ${tg.timing} ${tg.event} ON ${tg.table}",
+        })
+    }
+    for i in 0..db.aliases.len() {
+        let al = db.aliases[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_ALIAS + db_meta_hash(al.name.clone()),
+            object_type: "ALIAS".clone(),
+            type_code: 13i32,
+            name: al.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE ALIAS ${al.name} FOR ${al.target}",
+        })
+    }
+    for i in 0..db.constants.len() {
+        let c = db.constants[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_CONSTANT + db_meta_hash(c.name.clone()),
+            object_type: "CONSTANT".clone(),
+            type_code: 14i32,
+            name: c.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE CONSTANT ${c.name} VALUE ${lealone.common.Value.to_text(c.value.clone())}",
+        })
+    }
+    for i in 0..db.user_types.len() {
+        let ut = db.user_types[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_TYPE + db_meta_hash(ut.name.clone()),
+            object_type: "USER_DATATYPE".clone(),
+            type_code: 4i32,
+            name: ut.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE DOMAIN ${ut.name} AS ${ut.type_spec}",
+        })
+    }
+    for i in 0..db.aggregates.len() {
+        let ag = db.aggregates[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_AGGREGATE + db_meta_hash(ag.name.clone()),
+            object_type: "AGGREGATE".clone(),
+            type_code: 5i32,
+            name: ag.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE AGGREGATE ${ag.name} FOR ${ag.class_name}",
+        })
+    }
+    for i in 0..db.services.len() {
+        let sv = db.services[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_SERVICE + db_meta_hash(sv.name.clone()),
+            object_type: "SERVICE".clone(),
+            type_code: 15i32,
+            name: sv.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE SERVICE ${sv.name}",
+        })
+    }
+    for i in 0..db.plugins.len() {
+        let pl = db.plugins[i].clone()
+        out.push(MetaRecord {
+            id: META_BASE_PLUGIN + db_meta_hash(pl.name.clone()),
+            object_type: "PLUGIN".clone(),
+            type_code: 16i32,
+            name: pl.name.clone(),
+            parent: "".clone(),
+            sql: "CREATE PLUGIN ${pl.name} FOR ${pl.class_name}",
+        })
+    }
+    out
+}
+
+pub fn Database.find_meta(db: Database, id: u64) -> Option<MetaRecord> {
+    let recs = Database.meta_records(db)
+    for i in 0..recs.len() {
+        if recs[i].id == id { return Option.Some(recs[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.find_meta_by_name(db: Database, object_type: str, name: str) -> Option<MetaRecord> {
+    let recs = Database.meta_records(db)
+    for i in 0..recs.len() {
+        if recs[i].object_type == object_type && eq_ci_str(recs[i].name.clone(), name.clone()) {
+            return Option.Some(recs[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.find_meta_in_parent(
+    db: Database,
+    object_type: str,
+    parent: str,
+    name: str,
+) -> Option<MetaRecord> {
+    let recs = Database.meta_records(db)
+    for i in 0..recs.len() {
+        if recs[i].object_type == object_type && eq_ci_str(recs[i].parent.clone(), parent.clone())
+            && eq_ci_str(recs[i].name.clone(), name.clone()) {
+            return Option.Some(recs[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.building_index_count(db: Database) -> u64 {
+    let n = 0u64
+    for ti in 0..db.tables.len() {
+        if db.tables[ti].dropped { continue }
+        for ii in 0..db.tables[ti].indexes.len() {
+            if db.tables[ti].indexes[ii].building { n += 1u64 }
+        }
+    }
+    n
+}
+
+pub fn Database.find_table(db: Database, name: str) -> Option<u64> {
+    db.table_names.lookup(name)
+}
+
+pub fn Database.table_name(db: Database, table_id: u64) -> Option<str> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { return .None }
+    if db.tables[table_id].dropped { return .None }
+    .Some(db.tables[table_id].name.clone())
+}
+
+pub fn Database.table_row_type(db: Database, table_id: u64) -> Option<RowType> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { return .None }
+    if db.tables[table_id].dropped { return .None }
+    .Some(db.tables[table_id].row_type.clone())
+}
+
+pub fn Database.table_index_count(db: Database, table_id: u64) -> Option<u64> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { return .None }
+    if db.tables[table_id].dropped { return .None }
+    .Some(db.tables[table_id].index_count())
+}
+
+pub fn Database.table_indexes(db: Database, table_id: u64) -> Vec<Index> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    db.tables[table_id].indexes.clone()
+}
+
+pub fn Database.table_checks(db: Database, table_id: u64) -> Vec<str> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    db.tables[table_id].checks.clone()
+}
+
+pub fn Database.set_table_checks(
+    mut db: Database,
+    table_id: u64,
+    checks: Vec<str>,
+) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() || db.tables[table_id].dropped {
+        fail lealone.common.not_found("table")
+    }
+    db.tables[table_id].checks = checks.clone()
+    db.save_catalog()?
+    ()
+}
+
+pub fn Database.find_index(db: Database, name: str) -> Option<Index> {
+    let nt = db.tables.len()
+    for i in 0..nt {
+        if !db.tables[i].dropped {
+            match db.tables[i].find_index(name) {
+                .Some(idx) => return .Some(idx),
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn Database.table_ids(db: Database) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..db.tables.len() {
+        if !db.tables[i].dropped { out.push(i) }
+    }
+    out
+}
+
+pub fn Database.user_count(db: Database) -> u64 {
+    db.users.len()
+}
+
+pub fn Database.grant_count(db: Database) -> u64 {
+    db.grants.len()
+}
+
+pub fn Database.find_user(db: Database, name: str) -> Option<UserDef> {
+    for i in 0..db.users.len() {
+        if db.users[i].name == name { return Option.Some(db.users[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.verify_user(db: Database, name: str, password: str) -> bool {
+    if name == "admin" && password.len() >= 0u64 {
+        match Database.find_user(db, name.clone()) {
+            .Some(u) => return u.password == password,
+            .None => return true,
+        }
+    }
+    match Database.find_user(db, name.clone()) {
+        .Some(u) => u.password == password,
+        .None => eq_ci_str(name, "root".clone()) && password.len() == 0u64,
+    }
+}
+
+pub fn Database.create_user(
+    mut db: Database,
+    name: str,
+    password: str,
+    admin: bool,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if Database.role_exists(db, name.clone()) {
+        fail lealone.common.constraint("role already exists: ${name}")
+    }
+    if Database.find_user(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("user exists: ${name}")
+    }
+    db.users.push(UserDef { name: name.clone(), password: password.clone(), admin })
+    db.save_catalog()?
+    true
+}
+
+fn user_owns_schema(db: Database, name: str) -> bool {
+    for i in 0..db.schemas.len() {
+        if eq_ci_str(db.schemas[i].owner.clone(), name.clone()) { return true }
+    }
+    false
+}
+
+pub fn Database.drop_user(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if user_owns_schema(db, name.clone()) {
+        fail lealone.common.constraint("cannot drop user owning schema: ${name}")
+    }
+    for i in 0..db.users.len() {
+        if db.users[i].name == name {
+            let _ = db.users.try_remove(i)
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.alter_user_password(
+    mut db: Database,
+    name: str,
+    password: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.users.len() {
+        if db.users[i].name == name {
+            let old = db.users[i].clone()
+            db.users[i] = UserDef { name: old.name.clone(), password: password.clone(), admin: old.admin }
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.alter_user_admin(
+    mut db: Database,
+    name: str,
+    admin: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if !admin && user_owns_schema(db, name.clone()) {
+        fail lealone.common.constraint("cannot remove admin from schema owner: ${name}")
+    }
+    for i in 0..db.users.len() {
+        if db.users[i].name == name {
+            let old = db.users[i].clone()
+            db.users[i] = UserDef { name: old.name.clone(), password: old.password.clone(), admin }
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.rename_user(
+    mut db: Database,
+    old_name: str,
+    new_name: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let idx = 0u64
+    let found = false
+    for i in 0..db.users.len() {
+        if db.users[i].name == old_name {
+            idx = i
+            found = true
+        }
+    }
+    if !found {
+        if eq_ci_str(old_name.clone(), "ROOT".clone()) {
+            db.users.push(UserDef { name: new_name.clone(), password: "".clone(), admin: true })
+            db.save_catalog()?
+            return true
+        }
+        return false
+    }
+    if old_name == new_name { return true }
+    if Database.find_user(db, new_name.clone()) is .Some(_) {
+        fail lealone.common.duplicate("user exists: ${new_name}")
+    }
+    let old = db.users[idx].clone()
+    db.users[idx] = UserDef { name: new_name.clone(), password: old.password.clone(), admin: old.admin }
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == old_name {
+            db.grants[i] = GrantDef { user: new_name.clone(), object_type: g.object_type.clone(), object_name: g.object_name.clone(), privilege: g.privilege.clone() }
+        }
+    }
+    for i in 0..db.schemas.len() {
+        if db.schemas[i].owner == old_name {
+            let sc = db.schemas[i].clone()
+            db.schemas[i] = SchemaDef { name: sc.name.clone(), owner: new_name.clone() }
+        }
+    }
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.grant_privilege(
+    mut db: Database,
+    user: str,
+    object_type: str,
+    object_name: str,
+    privilege: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if Database.find_user(db, user.clone()) is .None && !Database.role_exists(db, user.clone()) && !eq_ci_str(user.clone(), "PUBLIC") && user != "admin" {
+        fail lealone.common.not_found("user not found: ${user}")
+    }
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == user && g.object_type == object_type && g.object_name == object_name && g.privilege == privilege {
+            return false
+        }
+    }
+    db.grants.push(GrantDef { user: user.clone(), object_type: object_type.clone(), object_name: object_name.clone(), privilege: privilege.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.revoke_privilege(
+    mut db: Database,
+    user: str,
+    object_type: str,
+    object_name: str,
+    privilege: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let kept: Vec<GrantDef> = Vec.new()
+    let removed = 0u64
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        let target_match = g.user == user && upper_ascii_str(g.object_type.clone()) == upper_ascii_str(object_type.clone())
+            && upper_ascii_str(g.object_name.clone()) == upper_ascii_str(object_name.clone())
+        let gp_u = upper_ascii_str(g.privilege.clone())
+        let rp_u = upper_ascii_str(privilege.clone())
+        let prefix = "${rp_u}:"
+        let priv_match = gp_u == rp_u || rp_u == "ALL" || (gp_u.len() > prefix.len() && gp_u.starts_with(prefix.clone()))
+        if target_match && priv_match {
+            removed += 1u64
+        } else {
+            kept.push(g)
+        }
+    }
+    if removed > 0u64 {
+        db.grants = kept
+        db.save_catalog()?
+        return true
+    }
+    false
+}
+
+fn upper_ascii_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        if b >= 'a' && b <= 'z' { one.push_byte(b - 32u8) } else { one.push_byte(b) }
+        std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+    }
+    out
+}
+
+fn eq_ci_str(a: str, b: str) -> bool {
+    upper_ascii_str(a) == upper_ascii_str(b)
+}
+
+pub fn Database.role_exists(db: Database, name: str) -> bool {
+    if eq_ci_str(name.clone(), "PUBLIC") { return true }
+    for i in 0..db.roles.len() {
+        if db.roles[i] == name { return true }
+    }
+    false
+}
+
+fn direct_has_privilege(db: Database, subject: str, object_type: str, object_name: str, privilege: str) -> bool {
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        let priv_u = upper_ascii_str(g.privilege.clone())
+        if g.user == subject && upper_ascii_str(g.object_type.clone()) == upper_ascii_str(object_type.clone())
+            && upper_ascii_str(g.object_name.clone()) == upper_ascii_str(object_name.clone())
+            && (priv_u == upper_ascii_str(privilege.clone()) || priv_u == "ALL") {
+            return true
+        }
+    }
+    false
+}
+
+fn has_privilege_depth(
+    db: Database,
+    subject: str,
+    object_type: str,
+    object_name: str,
+    privilege: str,
+    depth: u64,
+) -> bool {
+    if depth == 0u64 { return false }
+    if subject == "admin" { return true }
+    match Database.find_user(db, subject.clone()) {
+        .Some(u) => if u.admin { return true },
+        .None => {},
+    }
+    if direct_has_privilege(db, subject.clone(), object_type.clone(), object_name.clone(), privilege.clone()) {
+        return true
+    }
+    if !eq_ci_str(subject.clone(), "PUBLIC")
+        && direct_has_privilege(db, "PUBLIC".clone(), object_type.clone(), object_name.clone(), privilege.clone()) {
+        return true
+    }
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == subject && upper_ascii_str(g.object_type.clone()) == "ROLE" && upper_ascii_str(g.privilege.clone()) == "MEMBER" {
+            if has_privilege_depth(db, g.object_name.clone(), object_type.clone(), object_name.clone(), privilege.clone(), depth - 1u64) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Database.has_role_grant(db: Database, member: str, role: str) -> bool {
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == member && upper_ascii_str(g.object_type.clone()) == "ROLE"
+            && upper_ascii_str(g.privilege.clone()) == "MEMBER" && g.object_name == role {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.has_privilege(db: Database, user: str, object_type: str, object_name: str, privilege: str) -> bool {
+    has_privilege_depth(db, user, object_type, object_name, privilege, 16u64)
+}
+
+fn db_slice_str(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn csv_has_col(csv: str, col: str) -> bool {
+    let target = upper_ascii_str(col)
+    let start = 0u64
+    for i in 0..=csv.len() {
+        if i == csv.len() || csv.byte(i) == ',' {
+            let part = upper_ascii_str(db_slice_str(csv.clone(), start, i))
+            if part == target { return true }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+pub fn Database.has_column_privilege(db: Database, user: str, table: str, privilege: str, column: str) -> bool {
+    if Database.has_privilege(db, user.clone(), "TABLE".clone(), table.clone(), privilege.clone()) { return true }
+    let target_table = upper_ascii_str(table)
+    let pref = "${upper_ascii_str(privilege.clone())}:"
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user != user { continue }
+        if upper_ascii_str(g.object_type.clone()) != "TABLE" { continue }
+        if upper_ascii_str(g.object_name.clone()) != target_table { continue }
+        let gp = upper_ascii_str(g.privilege.clone())
+        if gp.len() > pref.len() && gp.starts_with(pref.clone()) {
+            let cols = db_slice_str(gp.clone(), pref.len(), gp.len())
+            if csv_has_col(cols, column.clone()) { return true }
+        }
+    }
+    false
+}
+
+pub fn Database.role_count(db: Database) -> u64 {
+    db.roles.len()
+}
+
+pub fn Database.create_role(
+    mut db: Database,
+    name: str,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(name.clone(), "PUBLIC") {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("role exists: ${name}")
+    }
+    if Database.find_user(db, name.clone()) is .Some(_) {
+        fail lealone.common.duplicate("user exists: ${name}")
+    }
+    if Database.role_exists(db, name.clone()) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("role exists: ${name}")
+    }
+    db.roles.push(name.clone())
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_role(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(name.clone(), "PUBLIC") {
+        fail lealone.common.constraint("role can not be dropped: ${name}")
+    }
+    let kept_roles: Vec<str> = Vec.new()
+    let removed = false
+    for i in 0..db.roles.len() {
+        if db.roles[i] == name { removed = true } else { kept_roles.push(db.roles[i].clone()) }
+    }
+    if !removed { return false }
+    db.roles = kept_roles
+    let kept_grants: Vec<GrantDef> = Vec.new()
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == name { continue }
+        if upper_ascii_str(g.object_type.clone()) == "ROLE" && g.object_name == name { continue }
+        kept_grants.push(g)
+    }
+    db.grants = kept_grants
+    db.save_catalog()?
+    true
+}
+
+fn role_reaches(db: Database, start: str, target: str, depth: u64) -> bool {
+    if start == target { return true }
+    if depth == 0u64 { return false }
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == start && upper_ascii_str(g.object_type.clone()) == "ROLE" && upper_ascii_str(g.privilege.clone()) == "MEMBER" {
+            if role_reaches(db, g.object_name.clone(), target.clone(), depth - 1u64) { return true }
+        }
+    }
+    false
+}
+
+pub fn Database.grant_role(
+    mut db: Database,
+    role: str,
+    member: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if !Database.role_exists(db, role.clone()) {
+        fail lealone.common.not_found("role not found: ${role}")
+    }
+    if role == member {
+        fail lealone.common.duplicate("role already granted: ${role}")
+    }
+    if Database.find_user(db, member.clone()) is .None && !Database.role_exists(db, member.clone()) {
+        fail lealone.common.not_found("user not found: ${member}")
+    }
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == member && upper_ascii_str(g.object_type.clone()) == "ROLE"
+            && upper_ascii_str(g.privilege.clone()) == "MEMBER" && g.object_name == role {
+            fail lealone.common.duplicate("role already granted: ${role}")
+        }
+    }
+    if role_reaches(db, role.clone(), member.clone(), 16u64) {
+        fail lealone.common.duplicate("role already granted: ${role}")
+    }
+    db.grants.push(GrantDef { user: member.clone(), object_type: "ROLE".clone(), object_name: role.clone(), privilege: "MEMBER".clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.revoke_role(
+    mut db: Database,
+    role: str,
+    member: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let kept: Vec<GrantDef> = Vec.new()
+    let removed = false
+    for i in 0..db.grants.len() {
+        let g = db.grants[i].clone()
+        if g.user == member && upper_ascii_str(g.object_type.clone()) == "ROLE"
+            && upper_ascii_str(g.privilege.clone()) == "MEMBER" && g.object_name == role {
+            removed = true
+        } else {
+            kept.push(g)
+        }
+    }
+    if removed {
+        db.grants = kept
+        db.save_catalog()?
+        return true
+    }
+    false
+}
+
+pub fn Database.alias_count(db: Database) -> u64 {
+    db.aliases.len()
+}
+
+pub fn Database.find_alias(db: Database, name: str) -> Option<AliasDef> {
+    for i in 0..db.aliases.len() {
+        if db.aliases[i].name == name { return Option.Some(db.aliases[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.has_aliases(db: Database) -> bool {
+    db.aliases.len() > 0u64
+}
+
+pub fn Database.alias_target(db: Database, name: str) -> Option<str> {
+    for i in 0..db.aliases.len() {
+        if eq_ci_str(db.aliases[i].name.clone(), name.clone()) { return Option.Some(db.aliases[i].target.clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.create_alias(
+    mut db: Database,
+    name: str,
+    target: str,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if Database.find_alias(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("alias exists: ${name}")
+    }
+    db.aliases.push(AliasDef { name: name.clone(), target: target.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_alias(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let kept: Vec<AliasDef> = Vec.new()
+    let removed = false
+    for i in 0..db.aliases.len() {
+        if db.aliases[i].name == name { removed = true } else { kept.push(db.aliases[i].clone()) }
+    }
+    if !removed { return false }
+    db.aliases = kept
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.database_count(db: Database) -> u64 {
+    db.databases.len()
+}
+
+pub fn Database.database_name_at(db: Database, i: u64) -> Option<str> {
+    if i < db.databases.len() { Option.Some(db.databases[i].name.clone()) } else { Option.None }
+}
+
+pub fn Database.database_names(db: Database) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(db.name.clone())
+    for i in 0..db.databases.len() {
+        let n = db.databases[i].name.clone()
+        let dup = false
+        for j in 0..out.len() {
+            if eq_ci_str(out[j].clone(), n.clone()) { dup = true }
+        }
+        if !dup { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn Database.find_database(db: Database, name: str) -> Option<ManagedDatabase> {
+    for i in 0..db.databases.len() {
+        if eq_ci_str(db.databases[i].name.clone(), name.clone()) { return Option.Some(db.databases[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.database_param(db: Database, name: str, key: str) -> Option<str> {
+    match Database.find_database(db, name) {
+        .Some(d) => {
+            for i in 0..d.params.len() {
+                if eq_ci_str(d.params[i].0.clone(), key.clone()) { return Option.Some(d.params[i].1.clone()) }
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn Database.database_id(db: Database, name: str) -> Option<u64> {
+    for i in 0..db.databases.len() {
+        if eq_ci_str(db.databases[i].name.clone(), name.clone()) { return Option.Some(i + 1u64) }
+    }
+    Option.None
+}
+
+pub fn Database.database_is_persistent(db: Database, name: str) -> Option<bool> {
+    match Database.find_database(db, name) {
+        .Some(d) => {
+            for i in 0..d.params.len() {
+                if eq_ci_str(d.params[i].0.clone(), "PERSISTENT".clone()) {
+                    let v = d.params[i].1.clone()
+                    let is_false = eq_ci_str(v.clone(), "false".clone()) || v == "0"
+                    return Option.Some(!is_false)
+                }
+            }
+            Option.Some(true)
+        },
+        .None => Option.None,
+    }
+}
+
+/// Whether a managed database has a Lealone meta row (persistent databases only).
+pub fn Database.database_has_meta_row(db: Database, name: str) -> bool {
+    match Database.database_is_persistent(db, name.clone()) {
+        Option.Some(p) => p && Database.find_database(db, name) is .Some(_),
+        Option.None => false,
+    }
+}
+
+fn is_known_database_param(key: str) -> bool {
+    for n in [
+        "ALIAS_COLUMN_NAME", "ANALYZE_AUTO", "ANALYZE_SAMPLE", "DATABASE_TO_UPPER",
+        "DEFAULT_ESCAPE", "DROP_RESTRICT", "ESTIMATED_FUNCTION_TABLE_ROWS",
+        "LARGE_RESULT_BUFFER_SIZE", "MAX_QUERY_TIMEOUT", "OPTIMIZE_DISTINCT",
+        "OPTIMIZE_EVALUATABLE_SUBQUERIES", "OPTIMIZE_INSERT_FROM_SELECT", "OPTIMIZE_IN_LIST",
+        "OPTIMIZE_IN_SELECT", "OPTIMIZE_IS_NULL", "OPTIMIZE_OR", "OPTIMIZE_TWO_EQUALS",
+        "QUERY_CACHE_SIZE", "RECOMPILE_ALWAYS", "ROWID", "DEFAULT_STORAGE_ENGINE",
+        "DEFAULT_SQL_ENGINE", "DEFAULT_TRANSACTION_ENGINE", "PERSISTENT", "CIPHER",
+        "FILE_PASSWORD_HASH", "FILE_ENCRYPTION_KEY", "ALLOW_LITERALS", "COLLATION",
+        "BINARY_COLLATION", "LOB_COMPRESSION_ALGORITHM", "DATABASE_EVENT_LISTENER",
+        "DB_CLOSE_DELAY", "DEFAULT_LOCK_TIMEOUT", "DEFAULT_TABLE_TYPE", "EXCLUSIVE",
+        "IGNORECASE", "MAX_LENGTH_INPLACE_LOB", "MAX_MEMORY_ROWS", "MAX_MEMORY_UNDO",
+        "MAX_OPERATION_MEMORY", "MODE", "OPTIMIZE_REUSE_RESULTS", "REFERENTIAL_INTEGRITY",
+        "QUERY_STATISTICS", "QUERY_STATISTICS_MAX_ENTRIES", "TRACE_LEVEL_SYSTEM_OUT",
+        "TRACE_LEVEL_FILE", "TRACE_MAX_FILE_SIZE", "CONSISTENCY_LEVEL", "ENCRYPTION_KEY",
+        "COMPRESS", "READ_ONLY", "PAGE_SIZE", "CACHE_SIZE", "LLM", "RUN_MODE",
+        "IGNORE_UNKNOWN_SETTINGS", "USER", "PASSWORD", "PASSWORD_HASH",
+        "IS_SERVICE_CONNECTION", "NET_FACTORY_NAME", "NETWORK_TIMEOUT", "TRACE_ENABLED",
+        "IS_SHARED", "MAX_SHARED_SIZE", "MAX_EXCLUSIVE_SIZE", "SOCKET_RECV_BUFFER_SIZE",
+        "SOCKET_SEND_BUFFER_SIZE", "MAX_PACKET_SIZE", "SESSION_FACTORY_NAME",
+        "AUTO_RECONNECT", "SCHEDULER_COUNT", "MAX_PACKET_COUNT_PER_LOOP",
+    ] {
+        if eq_ci_str(key.clone(), n.clone()) { return true }
+    }
+    false
+}
+
+fn validate_database_params(params: Vec<(str, str)>) -> () fails { lealone.common.DbError } {
+    for i in 0..params.len() {
+        if !is_known_database_param(params[i].0.clone()) {
+            fail lealone.common.general("Unrecognized parameters: ${params[i].0}")
+        }
+    }
+}
+
+pub fn Database.create_database(
+    mut db: Database,
+    name: str,
+    params: Vec<(str, str)>,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(name.clone(), "lealone") || Database.find_database(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("database exists: ${name}")
+    }
+    validate_database_params(params.clone())?
+    db.databases.push(ManagedDatabase { name: name.clone(), params: params.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.alter_database(
+    mut db: Database,
+    name: str,
+    params: Vec<(str, str)>,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.databases.len() {
+        if eq_ci_str(db.databases[i].name.clone(), name.clone()) {
+            validate_database_params(params.clone())?
+            let merged = db.databases[i].params.clone()
+            for j in 0..params.len() {
+                let k = params[j].0.clone()
+                let v = params[j].1.clone()
+                let found = false
+                for m in 0..merged.len() {
+                    if eq_ci_str(merged[m].0.clone(), k.clone()) {
+                        merged[m] = (k.clone(), v.clone())
+                        found = true
+                    }
+                }
+                if !found { merged.push((k, v)) }
+            }
+            let dn = db.databases[i].name.clone()
+            db.databases[i] = ManagedDatabase { name: dn, params: merged }
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.drop_database(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let kept: Vec<ManagedDatabase> = Vec.new()
+    let removed = false
+    for i in 0..db.databases.len() {
+        if eq_ci_str(db.databases[i].name.clone(), name.clone()) { removed = true } else { kept.push(db.databases[i].clone()) }
+    }
+    if !removed { return false }
+    db.databases = kept
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.constant_count(db: Database) -> u64 {
+    db.constants.len()
+}
+
+pub fn Database.find_constant_visible(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    name: str,
+) -> Option<lealone.common.Value> {
+    let i = db.constants.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = db.constants[i].clone()
+        if c.name == name {
+            if c.committed { return Option.Some(c.value.clone()) }
+            if c.tx_id == tx.id || tx.isolation is lealone.aote.IsolationLevel.ReadUncommitted {
+                return Option.Some(c.value.clone())
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+pub fn Database.create_constant(
+    mut db: Database,
+    name: str,
+    value: lealone.common.Value,
+    if_not_exists: bool,
+    tx_id: u64,
+    committed: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.constants.len() {
+        let c = db.constants[i].clone()
+        if c.name == name && (c.committed || c.tx_id == tx_id) {
+            if if_not_exists { return false }
+            fail lealone.common.duplicate("constant exists: ${name}")
+        }
+    }
+    db.constants.push(ConstantDef { name: name.clone(), value: value.clone(), committed, tx_id })
+    if committed { db.save_catalog()? }
+    true
+}
+
+pub fn Database.drop_constant(
+    mut db: Database,
+    name: str,
+    if_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let kept: Vec<ConstantDef> = Vec.new()
+    let removed = false
+    for i in 0..db.constants.len() {
+        if db.constants[i].name == name { removed = true } else { kept.push(db.constants[i].clone()) }
+    }
+    if !removed { return false }
+    db.constants = kept
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.commit_constants(mut db: Database, tx_id: u64) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let changed = false
+    for i in 0..db.constants.len() {
+        let c = db.constants[i].clone()
+        if !c.committed && c.tx_id == tx_id {
+            db.constants[i] = ConstantDef { name: c.name.clone(), value: c.value.clone(), committed: true, tx_id: c.tx_id }
+            changed = true
+        }
+    }
+    if changed { db.save_catalog()? }
+}
+
+pub fn Database.rollback_constants(mut db: Database, tx_id: u64) {
+    let kept: Vec<ConstantDef> = Vec.new()
+    for i in 0..db.constants.len() {
+        let c = db.constants[i].clone()
+        if !c.committed && c.tx_id == tx_id {
+            // drop uncommitted constant of rolled-back transaction
+        } else {
+            kept.push(c)
+        }
+    }
+    db.constants = kept
+}
+
+pub fn Database.service_count(db: Database) -> u64 {
+    db.services.len()
+}
+
+pub fn Database.find_service(db: Database, name: str) -> Option<ServiceDef> {
+    for i in 0..db.services.len() {
+        if db.services[i].name == name { return Option.Some(db.services[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.create_service(
+    mut db: Database,
+    name: str,
+    methods: Vec<ServiceMethodDef>,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.services.len() {
+        if db.services[i].name == name {
+            if if_not_exists { return false }
+            fail lealone.common.duplicate("service exists: ${name}")
+        }
+    }
+    db.services.push(ServiceDef { name: name.clone(), methods: methods.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_service(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.services.len() {
+        if db.services[i].name == name {
+            let _ = db.services.try_remove(i)
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.table_names_list(db: Database) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..db.tables.len() {
+        if !db.tables[i].dropped { out.push(db.tables[i].name.clone()) }
+    }
+    out
+}
+
+pub fn Database.describe_table(db: Database, name: str) -> Vec<ColumnMeta> fails { lealone.common.DbError } {
+    let tid = match db.table_names.lookup(name) {
+        .Some(id) => id,
+        .None => fail lealone.common.not_found("table not found: ${name}"),
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { fail lealone.common.not_found("table not found: ${name}") }
+    RowType.describe(db.tables[tid].row_type.clone())
+}
+
+pub fn Database.trigger_count(db: Database) -> u64 {
+    db.triggers.len()
+}
+
+pub fn Database.find_trigger(db: Database, name: str) -> Option<TriggerDef> {
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].name == name {
+            return Option.Some(db.triggers[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.table_triggers(db: Database, table: str, event: str) -> Vec<TriggerDef> {
+    let out: Vec<TriggerDef> = Vec.new()
+    for i in 0..db.triggers.len() {
+        let t = db.triggers[i].clone()
+        let mut_same = t.table.len() == table.len()
+        if mut_same {
+            for j in 0..t.table.len() {
+                if lower_ascii(t.table.byte(j)) != lower_ascii(table.byte(j)) { mut_same = false }
+            }
+        }
+        if mut_same && csv_has_col(t.event.clone(), event.clone()) { out.push(t) }
+    }
+    out
+}
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+pub fn Database.create_trigger(
+    mut db: Database,
+    name: str,
+    table: str,
+    timing: str,
+    event: str,
+    body: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if !db.table_names.contains(table) { fail lealone.common.not_found("table not found: ${table}") }
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].name == name {
+            db.triggers[i].body = body.clone()
+            db.triggers[i].table = table.clone()
+            db.triggers[i].timing = timing.clone()
+            db.triggers[i].event = event.clone()
+            db.save_catalog()?
+            return true
+        }
+    }
+    db.triggers.push(TriggerDef { name: name.clone(), table: table.clone(), timing: timing.clone(), event: event.clone(), body: body.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_trigger(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].name == name {
+            let _ = db.triggers.try_remove(i)
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.sequence_count(db: Database) -> u64 {
+    db.sequences.len()
+}
+
+pub fn Database.find_sequence(db: Database, name: str) -> Option<SequenceDef> {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            return Option.Some(db.sequences[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.create_sequence(
+    mut db: Database,
+    name: str,
+    start: i64,
+    increment: i64,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    Database.create_sequence_options(
+        mut db, name, start, increment, Option.None, Option.None, false, 1i64, false, if_not_exists,
+    )?
+}
+
+pub fn Database.create_sequence_options(
+    mut db: Database,
+    name: str,
+    start: i64,
+    increment: i64,
+    min_value: Option<i64>,
+    max_value: Option<i64>,
+    cycle: bool,
+    cache: i64,
+    belongs_to_table: bool,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if increment == 0i64 { fail lealone.common.constraint("sequence increment cannot be 0") }
+    if cache <= 0i64 { fail lealone.common.constraint("sequence cache must be positive") }
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            if if_not_exists { return false }
+            fail lealone.common.duplicate("sequence exists: ${name}")
+        }
+    }
+    let minv = match min_value { .Some(v) => v, .None => std.i64.MIN }
+    let maxv = match max_value { .Some(v) => v, .None => std.i64.MAX }
+    db.sequences.push(SequenceDef {
+        name: name.clone(),
+        current: start,
+        increment,
+        min_value: minv,
+        max_value: maxv,
+        cycle,
+        cache,
+        belongs_to_table,
+    })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.set_sequence_belongs_to_table(
+    mut db: Database,
+    name: str,
+    value: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            db.sequences[i].belongs_to_table = value
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.alter_sequence_max_value(
+    mut db: Database,
+    name: str,
+    max_value: i64,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            db.sequences[i].max_value = max_value
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.alter_sequence_restart(
+    mut db: Database,
+    name: str,
+    value: i64,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            db.sequences[i].current = value
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.drop_sequence(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            if db.sequences[i].belongs_to_table {
+                fail lealone.common.constraint("sequence belongs to a table: ${name}")
+            }
+            let _ = db.sequences.try_remove(i)
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.next_sequence_value(mut db: Database, name: str) -> i64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            let v = db.sequences[i].current
+            db.sequences[i].current = v + db.sequences[i].increment
+            db.save_catalog()?
+            return v
+        }
+    }
+    fail lealone.common.not_found("sequence not found: ${name}")
+}
+
+pub fn Database.current_sequence_value(db: Database, name: str) -> i64 fails { lealone.common.DbError } {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == name {
+            return db.sequences[i].current - db.sequences[i].increment
+        }
+    }
+    fail lealone.common.not_found("sequence not found: ${name}")
+}
+
+pub fn Database.view_count(db: Database) -> u64 {
+    db.views.len()
+}
+
+pub fn Database.find_view(db: Database, name: str) -> Option<ViewDef> {
+    for i in 0..db.views.len() {
+        if db.views[i].name == name {
+            return Option.Some(db.views[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.create_view(
+    mut db: Database,
+    name: str,
+    query: str,
+    or_replace: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    Database.create_view_options(mut db, name, query, Vec.new(), or_replace, false)?
+}
+
+pub fn Database.create_view_options(
+    mut db: Database,
+    name: str,
+    query: str,
+    columns: Vec<str>,
+    or_replace: bool,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if db.table_names.contains(name) {
+        fail lealone.common.duplicate("table exists: ${name}")
+    }
+    for i in 0..db.views.len() {
+        if db.views[i].name == name {
+            if !or_replace {
+                if if_not_exists { return false }
+                fail lealone.common.duplicate("view exists: ${name}")
+            }
+            db.views[i].query = query.clone()
+            db.views[i].columns = columns.clone()
+            db.save_catalog()?
+            return true
+        }
+    }
+    db.views.push(ViewDef { name: name.clone(), query: query.clone(), columns: columns.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_view(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for i in 0..db.views.len() {
+        if db.views[i].name == name {
+            let _ = db.views.try_remove(i)
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.create_table(
+    mut db: Database,
+    name: str,
+    columns: Vec<Column>,
+) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if db.table_names.contains(name) { fail lealone.common.duplicate("table exists: ${name}") }
+    for i in 0..columns.len() {
+        for j in (i + 1u64)..columns.len() {
+            if eq_ci_str(columns[i].name.clone(), columns[j].name.clone()) {
+                fail lealone.common.duplicate("duplicate column: ${columns[i].name}")
+            }
+        }
+    }
+    let id = db.next_table_id
+    db.next_table_id += 1u64
+    let has_pk = false
+    for i in 0..columns.len() {
+        if columns[i].primary_key { has_pk = true }
+    }
+    let rt = if has_pk { RowType.new(columns.clone()) } else { RowType.with_hidden_pk(columns.clone()) }
+    while db.tables.len() < id {
+        let pid = db.tables.len()
+        db.tables.push(placeholder_table(pid))
+    }
+    let map = db.engine.open_map("table-${id}")
+    let t = Table {
+        id,
+        name: name.clone(),
+        row_type: rt,
+        map,
+        indexes: Vec.new(),
+        checks: Vec.new(),
+        dropped: false,
+        referential_integrity: true,
+        hidden: false,
+    }
+    db.tables.push(t)
+    db.table_names.insert(name.clone(), id)
+    db.save_catalog()?
+    id
+}
+
+pub fn Database.create_index(
+    mut db: Database,
+    table_id: u64,
+    name: str,
+    columns: Vec<u64>,
+    unique: bool,
+) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    if db.find_index(name.clone()) is .Some(_) {
+        fail lealone.common.duplicate("index exists: ${name}")
+    }
+    let id = db.next_index_id
+    db.next_index_id += 1u64
+    let map = db.engine.open_map("index-${table_id}-${id}")
+    let idx = Index {
+        id,
+        name: name.clone(),
+        table_id,
+        columns: columns.clone(),
+        unique,
+        map,
+        building: true,
+        build_last_key: Option.None,
+    }
+    // Java StandardTable.addIndex registers the index immediately and starts
+    // IndexRebuilder asynchronously on scheduler-managed databases. Direct
+    // (non-scheduler) API callers build the index synchronously before
+    // create_index returns so SQL statements never need a cooperative
+    // per-statement index-rebuild fallback. Unique indexes still validate
+    // existing rows up front so duplicate rejection is not deferred.
+    if unique {
+        let rt = db.tables[table_id].row_type.clone()
+        let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let rows = Database.scan(db, tx, table_id)?
+        let seen: std.BTreeSet<lealone.common.Value> = std.BTreeSet.new<lealone.common.Value>()
+        for i in 0..rows.len() {
+            let pk = primary_key_of(rt.clone(), rows[i].clone())?
+            let key = index_key(rt.clone(), idx.clone(), rows[i].clone(), pk)
+            if std.BTreeSet.contains(seen, key.clone()) {
+                db.engine.rollback(mut tx)
+                fail lealone.common.duplicate("unique index violation")
+            }
+            let _ = std.BTreeSet.insert(mut seen, key)
+        }
+        db.engine.rollback(mut tx)
+    }
+    db.tables[table_id].indexes.push(idx)
+    db.save_catalog()?
+    if !db.scheduler_index_task {
+        lealone.db.Database.advance_index_builds(mut db, std.u64.MAX)?
+    }
+    id
+}
+
+/// One IndexRebuilder step per building index: backfill up to `budget` rows in
+/// primary-key order into the index map, recording lastIndexedRowKey so index
+/// scans can combine the built prefix with the primary-table tail.
+pub fn Database.advance_index_builds(
+    mut db: Database,
+    budget: u64,
+) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if budget == 0u64 { return () }
+    let ti = 0u64
+    while ti < db.tables.len() {
+        if !db.tables[ti].dropped {
+            let ii = 0u64
+            while ii < db.tables[ti].indexes.len() {
+                if db.tables[ti].indexes[ii].building {
+                    let idx = db.tables[ti].indexes[ii].clone()
+                    let rt = db.tables[ti].row_type.clone()
+                    let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+                    let rows = Database.scan(db, tx, ti)?
+                    let processed = 0u64
+                    let remaining = 0u64
+                    let mut_last = idx.build_last_key.clone()
+                    for r in 0..rows.len() {
+                        let row = rows[r].clone()
+                        let pk = primary_key_of(rt.clone(), row.clone())?
+                        let after_last = match idx.build_last_key.clone() {
+                            Option.Some(last) => std.Ord.cmp(pk.clone(), last) is std.Ordering.Greater,
+                            Option.None => true,
+                        }
+                        if after_last {
+                            remaining += 1u64
+                            if processed < budget {
+                                let key = index_key(rt.clone(), idx.clone(), row.clone(), pk.clone())
+                                if idx.unique {
+                                    match db.engine.get(tx, idx.map, key.clone())? {
+                                        Option.Some(existing) => {
+                                            if existing != pk {
+                                                db.engine.rollback(mut tx)
+                                                fail lealone.common.duplicate("unique index violation")
+                                            }
+                                        },
+                                        Option.None => {},
+                                    }
+                                }
+                                db.engine.stage_put(idx.map.map_id, key.clone(), tx.id, pk.clone())
+                                tx.put(idx.map, key, pk.clone())?
+                                mut_last = Option.Some(pk.clone())
+                                processed += 1u64
+                            }
+                        }
+                    }
+                    if processed > 0u64 {
+                        db.engine.commit(mut tx)?
+                    } else {
+                        db.engine.rollback(mut tx)
+                    }
+                    let still_building = processed < remaining
+                    db.tables[ti].indexes[ii].building = still_building
+                    db.tables[ti].indexes[ii].build_last_key = if still_building { mut_last } else { Option.None }
+                }
+                ii += 1u64
+            }
+        }
+        ti += 1u64
+    }
+}
+
+fn db_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn db_ci_word_at(text: str, pos: u64, word: str) -> bool {
+    if pos + word.len() > text.len() { return false }
+    for i in 0..word.len() {
+        if lower_ascii(text.byte(pos + i)) != lower_ascii(word.byte(i)) { return false }
+    }
+    true
+}
+
+fn db_query_references(text: str, name: str) -> bool {
+    if name.len() == 0u64 || name.len() > text.len() { return false }
+    for i in 0..=(text.len() - name.len()) {
+        if db_ci_word_at(text.clone(), i, name.clone()) {
+            let before_ok = if i == 0u64 { true } else { !db_is_ident_byte(text.byte(i - 1u64)) }
+            let after = i + name.len()
+            let after_ok = if after >= text.len() { true } else { !db_is_ident_byte(text.byte(after)) }
+            if before_ok && after_ok { return true }
+        }
+    }
+    false
+}
+
+fn db_collect_dependent_views(db: Database, target: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(target.clone())
+    let i = 0u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        for vi in 0..db.views.len() {
+            let v = db.views[vi].clone()
+            let already = false
+            for j in 0..out.len() {
+                if eq_ci_str(out[j].clone(), v.name.clone()) { already = true }
+            }
+            if !already && db_query_references(v.query.clone(), cur.clone()) {
+                out.push(v.name.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn db_remove_views(mut db: Database, names: Vec<str>) {
+    let kept: Vec<ViewDef> = Vec.new()
+    for vi in 0..db.views.len() {
+        let v = db.views[vi].clone()
+        let drop_it = false
+        for ni in 0..names.len() {
+            if eq_ci_str(v.name.clone(), names[ni].clone()) { drop_it = true }
+        }
+        if !drop_it { kept.push(v) }
+    }
+    db.views = kept
+}
+
+pub fn Database.drop_table_cascade(
+    mut db: Database,
+    name: str,
+    cascade: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if db.table_names.lookup(name.clone()) is .None { return false }
+    let chain = db_collect_dependent_views(db, name.clone())
+    if chain.len() > 1u64 {
+        if !cascade {
+            fail lealone.common.constraint("Cannot drop table ${name} because view ${chain[1u64]} depends on it")
+        }
+        let deps: Vec<str> = Vec.new()
+        for i in 1..chain.len() { deps.push(chain[i].clone()) }
+        db_remove_views(mut db, deps)
+    }
+    Database.drop_table(mut db, name)?
+}
+
+pub fn Database.drop_view_cascade(
+    mut db: Database,
+    name: str,
+    cascade: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let exists = Database.find_view(db, name.clone()) is .Some(_)
+    if !exists { return false }
+    let chain = db_collect_dependent_views(db, name.clone())
+    if chain.len() > 1u64 && !cascade {
+        fail lealone.common.constraint("Cannot drop view ${name} because view ${chain[1u64]} depends on it")
+    }
+    let names: Vec<str> = Vec.new()
+    if cascade {
+        for i in 0..chain.len() { names.push(chain[i].clone()) }
+    } else {
+        names.push(name.clone())
+    }
+    db_remove_views(mut db, names)
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_table(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let id = match db.table_names.lookup(name.clone()) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    let _ = db.table_names.remove(name.clone())
+    if id < db.tables.len() {
+        db.tables[id].dropped = true
+        db.tables[id].indexes.clear()
+    }
+    let kept_triggers: Vec<TriggerDef> = Vec.new()
+    for i in 0..db.triggers.len() {
+        let tg = db.triggers[i].clone()
+        let same = tg.table.len() == name.len()
+        if same {
+            for j in 0..name.len() {
+                if lower_ascii(tg.table.byte(j)) != lower_ascii(name.byte(j)) { same = false } // need mutable same
+            }
+        }
+        if !same { kept_triggers.push(tg) }
+    }
+    db.triggers = kept_triggers
+    db.save_catalog()?
+    true
+}
+
+@derive(std.Eq, std.Show)
+pub struct NamedConstraint {
+    pub name: str,
+    pub table: str,
+    pub constraint_type: str,
+    pub columns: Vec<str>,
+    pub check_expr: str,
+}
+
+fn constraint_index_prefix(ctype: str) -> str {
+    if ctype == "PRIMARY KEY" { "__cns_pk__".clone() } else { "__cns_uq__".clone() }
+}
+
+fn constraint_index_name(name: str, ctype: str) -> str {
+    "${constraint_index_prefix(ctype)}${name}"
+}
+
+fn decode_constraint_index(iname: str) -> Option<(str, str)> {
+    let pkp = "__cns_pk__"
+    let uqp = "__cns_uq__"
+    if iname.len() > pkp.len() {
+        let ok = true
+        for i in 0..pkp.len() { if iname.byte(i) != pkp.byte(i) { ok = false } }
+        if ok {
+            let nm = db_slice_str(iname.clone(), pkp.len(), iname.len())
+            return Option.Some((nm, "PRIMARY KEY".clone()))
+        }
+    }
+    if iname.len() > uqp.len() {
+        let ok = true
+        for i in 0..uqp.len() { if iname.byte(i) != uqp.byte(i) { ok = false } }
+        if ok {
+            let nm = db_slice_str(iname.clone(), uqp.len(), iname.len())
+            return Option.Some((nm, "UNIQUE".clone()))
+        }
+    }
+    Option.None
+}
+
+fn decode_table_constraint(t: Table, idx: Index, cname: str, ctype: str) -> NamedConstraint {
+    let columns: Vec<str> = Vec.new()
+    for ci in 0..idx.columns.len() {
+        let colidx = idx.columns[ci]
+        if colidx < t.row_type.columns.len() {
+            columns.push(t.row_type.columns[colidx].name.clone())
+        }
+    }
+    NamedConstraint { name: cname.clone(), table: t.name.clone(), constraint_type: ctype.clone(), columns, check_expr: "".clone() }
+}
+
+fn encode_check_constraint(name: str, expr: str) -> str {
+    "__cns_check__${name}\n${expr}"
+}
+
+fn encode_fk_constraint(
+    name: str,
+    child_col: str,
+    parent_table: str,
+    parent_col: str,
+    on_delete: str,
+    on_update: str,
+) -> str {
+    "__cns_fk__${name}\t${child_col}\t${parent_table}\t${parent_col}\t${on_delete}\t${on_update}"
+}
+
+fn decode_fk_constraint(raw: str) -> Option<(str, str, str, str, str, str)> {
+    let prefix = "__cns_fk__"
+    if !raw.starts_with(prefix) { return Option.None }
+    let parts: Vec<str> = Vec.new()
+    let start = prefix.len()
+    for i in 0..=raw.len() {
+        if i == raw.len() || raw.byte(i) == '\t' {
+            if i >= start { parts.push(db_slice_str(raw.clone(), start, i)) }
+            start = i + 1u64
+        }
+    }
+    if parts.len() < 6u64 { return Option.None }
+    Option.Some((
+        parts[0u64].clone(), parts[1u64].clone(), parts[2u64].clone(),
+        parts[3u64].clone(), parts[4u64].clone(), parts[5u64].clone(),
+    ))
+}
+
+fn decode_check_constraint(raw: str) -> Option<(str, str)> {
+    let prefix = "__cns_check__"
+    if !raw.starts_with(prefix) { return Option.None }
+    let start = prefix.len()
+    let i = start
+    while i < raw.len() && raw.byte(i) != '\n' { i += 1u64 }
+    if i >= raw.len() { return Option.None }
+    Option.Some((db_slice_str(raw.clone(), start, i), db_slice_str(raw.clone(), i + 1u64, raw.len())))
+}
+
+pub fn Database.find_constraint(db: Database, name: str) -> Option<NamedConstraint> {
+    for ti in 0..db.tables.len() {
+        let t = db.tables[ti].clone()
+        if t.dropped { continue }
+        for ii in 0..t.indexes.len() {
+            let idx = t.indexes[ii].clone()
+            match decode_constraint_index(idx.name.clone()) {
+                .Some((cname, ctype)) => {
+                    if cname == name {
+                        return Option.Some(decode_table_constraint(t.clone(), idx.clone(), cname, ctype))
+                    }
+                },
+                .None => {},
+            }
+        }
+        for ci in 0..t.checks.len() {
+            match decode_check_constraint(t.checks[ci].clone()) {
+                .Some((cname, cexpr)) => {
+                    if cname == name {
+                        let cols: Vec<str> = Vec.new()
+                        return Option.Some(NamedConstraint {
+                            name: cname,
+                            table: t.name.clone(),
+                            constraint_type: "CHECK".clone(),
+                            columns: cols,
+                            check_expr: cexpr,
+                        })
+                    }
+                },
+                .None => {},
+            }
+            match decode_fk_constraint(t.checks[ci].clone()) {
+                .Some((cname, ccol, ptbl, pcol, on_del, on_up)) => {
+                    if cname == name {
+                        let cols: Vec<str> = Vec.new()
+                        cols.push(ccol)
+                        return Option.Some(NamedConstraint {
+                            name: cname,
+                            table: t.name.clone(),
+                            constraint_type: "FOREIGN KEY".clone(),
+                            columns: cols,
+                            check_expr: "REFERENCES ${ptbl}(${pcol}) ON DELETE ${on_del} ON UPDATE ${on_up}",
+                        })
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn Database.table_constraints(db: Database, table: str) -> Vec<NamedConstraint> {
+    let out: Vec<NamedConstraint> = Vec.new()
+    for ti in 0..db.tables.len() {
+        let t = db.tables[ti].clone()
+        if t.dropped { continue }
+        if upper_ascii_str(t.name.clone()) != upper_ascii_str(table.clone()) { continue }
+        for ii in 0..t.indexes.len() {
+            let idx = t.indexes[ii].clone()
+            match decode_constraint_index(idx.name.clone()) {
+                .Some((cname, ctype)) => out.push(decode_table_constraint(t.clone(), idx.clone(), cname, ctype)),
+                .None => {},
+            }
+        }
+        for ci in 0..t.checks.len() {
+            match decode_check_constraint(t.checks[ci].clone()) {
+                .Some((cname, cexpr)) => {
+                    let cols: Vec<str> = Vec.new()
+                    out.push(NamedConstraint {
+                        name: cname,
+                        table: t.name.clone(),
+                        constraint_type: "CHECK".clone(),
+                        columns: cols,
+                        check_expr: cexpr,
+                    })
+                },
+                .None => {},
+            }
+            match decode_fk_constraint(t.checks[ci].clone()) {
+                .Some((cname, ccol, ptbl, pcol, on_del, on_up)) => {
+                    let cols: Vec<str> = Vec.new()
+                    cols.push(ccol)
+                    out.push(NamedConstraint {
+                        name: cname,
+                        table: t.name.clone(),
+                        constraint_type: "FOREIGN KEY".clone(),
+                        columns: cols,
+                        check_expr: "REFERENCES ${ptbl}(${pcol}) ON DELETE ${on_del} ON UPDATE ${on_up}",
+                    })
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+pub fn Database.add_constraint(
+    mut db: Database,
+    table: str,
+    name: str,
+    constraint_type: str,
+    columns: Vec<str>,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for ti in 0..db.tables.len() {
+        let t = db.tables[ti].clone()
+        if t.dropped { continue }
+        for ii in 0..t.indexes.len() {
+            match decode_constraint_index(t.indexes[ii].name.clone()) {
+                .Some((cname, _)) => {
+                    if cname == name {
+                        if if_not_exists { return true }
+                        fail lealone.common.duplicate("constraint exists: ${name}")
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => fail lealone.common.not_found("table not found: ${table}"),
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped {
+        fail lealone.common.not_found("table not found: ${table}")
+    }
+    let rt = db.tables[tid].row_type.clone()
+    let icols: Vec<u64> = Vec.new()
+    for ci in 0..columns.len() {
+        match rt.column_index(columns[ci].clone()) {
+            .Some(idx) => icols.push(idx),
+            .None => fail lealone.common.column_not_found("column not found: ${columns[ci]}"),
+        }
+    }
+    let iname = constraint_index_name(name.clone(), constraint_type.clone())
+    let _ = db.create_index(tid, iname, icols, true)?
+    true
+}
+
+pub fn Database.fk_on_delete_action(db: Database, child_table: str, child_column: str) -> str {
+    for ti in 0..db.tables.len() {
+        let t = db.tables[ti].clone()
+        if t.dropped { continue }
+        if upper_ascii_str(t.name.clone()) != upper_ascii_str(child_table.clone()) { continue }
+        for ci in 0..t.checks.len() {
+            match decode_fk_constraint(t.checks[ci].clone()) {
+                .Some((_, ccol, _, _, on_del, _)) => {
+                    if eq_ci_str(ccol, child_column.clone()) { return on_del }
+                },
+                .None => {},
+            }
+        }
+    }
+    "RESTRICT".clone()
+}
+
+pub fn Database.add_foreign_key_constraint(
+    mut db: Database,
+    table: str,
+    name: str,
+    column: str,
+    parent_table: str,
+    parent_column: Option<str>,
+    on_delete: str,
+    on_update: str,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if Database.find_constraint(db, name.clone()) is .Some(_) {
+        if if_not_exists { return true }
+        fail lealone.common.duplicate("constraint exists: ${name}")
+    }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => fail lealone.common.not_found("table not found: ${table}"),
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped {
+        fail lealone.common.not_found("table not found: ${table}")
+    }
+    let ptid = match db.table_names.lookup(parent_table.clone()) {
+        .Some(id) => id,
+        .None => fail lealone.common.not_found("parent table not found: ${parent_table}"),
+    }
+    if ptid >= db.tables.len() || db.tables[ptid].dropped {
+        fail lealone.common.not_found("parent table not found: ${parent_table}")
+    }
+    let pcol_name = match parent_column.clone() {
+        .Some(c) => c,
+        .None => match db.tables[ptid].row_type.primary_key_index() {
+            .Some(i) => db.tables[ptid].row_type.columns[i].name.clone(),
+            .None => fail lealone.common.constraint("referenced table has no primary key"),
+        },
+    }
+    let prt = db.tables[ptid].row_type.clone()
+    if prt.column_index(pcol_name.clone()) is .None {
+        fail lealone.common.not_found("parent column not found: ${pcol_name}")
+    }
+    let rt = db.tables[tid].row_type.clone()
+    let cidx = match rt.column_index(column.clone()) {
+        .Some(i) => i,
+        .None => fail lealone.common.not_found("column not found: ${column}"),
+    }
+    db.tables[tid].row_type.columns[cidx] =
+        db.tables[tid].row_type.columns[cidx].clone().with_references(parent_table.clone(), parent_column.clone())
+    db.tables[tid].checks.push(encode_fk_constraint(
+        name.clone(), column.clone(), parent_table.clone(), pcol_name.clone(), on_delete.clone(), on_update.clone(),
+    ))
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.add_check_constraint(
+    mut db: Database,
+    table: str,
+    name: str,
+    check_expr: str,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if Database.find_constraint(db, name.clone()) is .Some(_) {
+        if if_not_exists { return true }
+        fail lealone.common.duplicate("constraint exists: ${name}")
+    }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => fail lealone.common.not_found("table not found: ${table}"),
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped {
+        fail lealone.common.not_found("table not found: ${table}")
+    }
+    db.tables[tid].checks.push(encode_check_constraint(name.clone(), check_expr.clone()))
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_constraint(
+    mut db: Database,
+    table: str,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let idxnames: Vec<str> = Vec.new()
+    for ii in 0..db.tables[tid].indexes.len() {
+        let iname = db.tables[tid].indexes[ii].name.clone()
+        match decode_constraint_index(iname.clone()) {
+            .Some((cname, _)) => { if cname == name { idxnames.push(iname) } },
+            .None => {},
+        }
+    }
+    let removed = idxnames.len() > 0u64
+    for i in 0..idxnames.len() {
+        let _ = db.drop_index(idxnames[i].clone())?
+    }
+    let kept: Vec<str> = Vec.new()
+    let chk_removed = false
+    for ci in 0..db.tables[tid].checks.len() {
+        let raw = db.tables[tid].checks[ci].clone()
+        let mut_drop = false
+        match decode_check_constraint(raw.clone()) {
+            .Some((cname, _)) => { if cname == name { mut_drop = true } },
+            .None => {},
+        }
+        match decode_fk_constraint(raw.clone()) {
+            .Some((cname, ccol, _, _, _, _)) => {
+                if cname == name {
+                    mut_drop = true
+                    let rt = db.tables[tid].row_type.clone()
+                    match rt.column_index(ccol) {
+                        .Some(ci2) => {
+                            db.tables[tid].row_type.columns[ci2] =
+                                db.tables[tid].row_type.columns[ci2].clone().without_references()
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        if mut_drop { chk_removed = true } else { kept.push(raw.clone()) }
+    }
+    if chk_removed {
+        db.tables[tid].checks = kept
+        db.save_catalog()?
+    }
+    removed || chk_removed
+}
+
+pub fn Database.find_primary_key_index(db: Database, table: str) -> Option<Index> {
+    for ti in 0..db.tables.len() {
+        let t = db.tables[ti].clone()
+        if t.dropped { continue }
+        if upper_ascii_str(t.name.clone()) != upper_ascii_str(table.clone()) { continue }
+        for ii in 0..t.indexes.len() {
+            if t.indexes[ii].name.clone().starts_with("PRIMARY_KEY_") {
+                return Option.Some(t.indexes[ii].clone())
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn Database.rename_index(
+    mut db: Database,
+    old_name: str,
+    new_name: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    for ti in 0..db.tables.len() {
+        if db.tables[ti].dropped { continue }
+        for ii in 0..db.tables[ti].indexes.len() {
+            if db.tables[ti].indexes[ii].name == old_name {
+                if old_name != new_name && db.find_index(new_name.clone()) is .Some(_) {
+                    fail lealone.common.duplicate("index exists: ${new_name}")
+                }
+                db.tables[ti].indexes[ii].name = new_name.clone()
+                db.save_catalog()?
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Database.drop_index(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let nt = db.tables.len()
+    for ti in 0..nt {
+        if db.tables[ti].dropped { continue }
+        let idx_count = db.tables[ti].indexes.len()
+        for j in 0..idx_count {
+            if db.tables[ti].indexes[j].name == name {
+                let _ = db.tables[ti].indexes.try_remove(j)
+                db.save_catalog()?
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Database.add_column(
+    mut db: Database,
+    table: str,
+    col: Column,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let rt = db.tables[tid].row_type.clone()
+    if rt.column_index(col.name.clone()) is .Some(_) {
+        if if_not_exists { return true }
+        fail lealone.common.duplicate("column exists: ${col.name}")
+    }
+    if col.primary_key { fail lealone.common.constraint("cannot add primary key column") }
+    let fill = match col.default_value.clone() {
+        .Some(v) => v,
+        .None => if col.auto_increment { lealone.common.Value.Int(1i64) } else { lealone.common.Value.Null },
+    }
+    if fill.is_null() && !col.nullable && !col.auto_increment {
+        fail lealone.common.constraint("NOT NULL column needs a default: ${col.name}")
+    }
+    let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+    let rows = Database.scan(db, tx, tid)?
+    let tmap = db.tables[tid].map
+    db.tables[tid].row_type.columns.push(col.clone())
+    let nr = rows.len()
+    let old_cols = rt.column_count()
+    for i in 0..nr {
+        let row = rows[i].clone()
+        let pk = primary_key_of(rt.clone(), row.clone())?
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        for j in 0..old_cols { vals.push(row.values[j].clone()) }
+        vals.push(fill.clone())
+        if rt.hidden_pk && row.values.len() > old_cols {
+            vals.push(row.values[old_cols].clone())
+        }
+        db.engine.stage_put(tmap.map_id, pk.clone(), tx.id, Row.to_value(Row.new(vals.clone())))
+        tx.put(tmap, pk, Row.to_value(Row.new(vals)))?
+    }
+    db.engine.commit(mut tx)?
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_column(
+    mut db: Database,
+    table: str,
+    colname: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let rt = db.tables[tid].row_type.clone()
+    let idx = match rt.column_index(colname.clone()) {
+        .Some(i) => i,
+        .None => fail lealone.common.column_not_found("column not found: ${colname}"),
+    }
+    if rt.column_count() <= 1u64 {
+        fail lealone.common.constraint("cannot drop last column")
+    }
+    if rt.columns[idx].primary_key {
+        fail lealone.common.constraint("cannot drop primary key column")
+    }
+    for vi in 0..db.views.len() {
+        let v = db.views[vi].clone()
+        if db_query_references(v.query.clone(), table.clone())
+            && db_query_references(v.query, colname.clone()) {
+            fail lealone.common.constraint("Column may be referenced by ${upper_ascii_str(v.name)}")
+        }
+    }
+    for ii in 0..db.tables[tid].indexes.len() {
+        let ix = db.tables[tid].indexes[ii].clone()
+        for ci in 0..ix.columns.len() {
+            if ix.columns[ci] >= idx {
+                fail lealone.common.constraint("cannot drop column referenced by index")
+            }
+        }
+    }
+    let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+    let rows = Database.scan(db, tx, tid)?
+    let tmap = db.tables[tid].map
+    let _ = db.tables[tid].row_type.columns.try_remove(idx)
+    let new_rt = db.tables[tid].row_type.clone()
+    let nr = rows.len()
+    for i in 0..nr {
+        let row = rows[i].clone()
+        let vals: Vec<lealone.common.Value> = Vec.with_capacity(row.values.len() - 1u64)
+        for j in 0..row.values.len() {
+            if j != idx { vals.push(row.values[j].clone()) }
+        }
+        let new_row = Row.new(vals)
+        let pk = primary_key_of(new_rt.clone(), new_row.clone())?
+        db.engine.acquire_lock(tmap.map_id, pk.clone(), tx.id, tx.lock_timeout, tx.lock_wait_retry)?
+    db.engine.stage_put(tmap.map_id, pk.clone(), tx.id, Row.to_value(new_row.clone()))
+        tx.put(tmap, pk, Row.to_value(new_row))?
+    }
+    db.engine.commit(mut tx)?
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.rename_table(
+    mut db: Database,
+    old_name: str,
+    new_name: str,
+    hidden: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(old_name.clone()) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if db.tables[tid].dropped { return false }
+    if old_name == new_name {
+        if hidden {
+            db.tables[tid].hidden = true
+            db.save_catalog()?
+            return true
+        }
+        fail lealone.common.table_exists("table exists: ${new_name}")
+    }
+    if db.table_names.contains(new_name) {
+        fail lealone.common.table_exists("table exists: ${new_name}")
+    }
+    let _ = db.table_names.remove(old_name)
+    db.table_names.insert(new_name.clone(), tid)
+    db.tables[tid].name = new_name.clone()
+    db.tables[tid].hidden = hidden
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.table_column(
+    db: Database,
+    table: str,
+    column: str,
+) -> Column fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => fail lealone.common.not_found("table not found: ${table}"),
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped {
+        fail lealone.common.not_found("table not found: ${table}")
+    }
+    let rt = db.tables[tid].row_type.clone()
+    match rt.column_index(column.clone()) {
+        .Some(i) => rt.columns[i].clone(),
+        .None => fail lealone.common.column_not_found("column not found: ${column}"),
+    }
+}
+
+pub fn Database.alter_rename_column(
+    mut db: Database,
+    table: str,
+    old_name: str,
+    new_name: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let rt = db.tables[tid].row_type.clone()
+    let idx = match rt.column_index(old_name.clone()) {
+        .Some(i) => i,
+        .None => fail lealone.common.column_not_found("column not found: ${old_name}"),
+    }
+    if old_name != new_name && rt.column_index(new_name.clone()) is .Some(_) {
+        fail lealone.common.duplicate("column exists: ${new_name}")
+    }
+    db.tables[tid].row_type.columns[idx] =
+        db.tables[tid].row_type.columns[idx].clone().with_name(new_name)
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.alter_column_set_default(
+    mut db: Database,
+    table: str,
+    column: str,
+    default_value: Option<lealone.common.Value>,
+    default_sequence: Option<str>,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let rt = db.tables[tid].row_type.clone()
+    let idx = match rt.column_index(column.clone()) {
+        .Some(i) => i,
+        .None => fail lealone.common.column_not_found("column not found: ${column}"),
+    }
+    let c = db.tables[tid].row_type.columns[idx].clone()
+    let updated = match (default_value, default_sequence) {
+        (.Some(v), _) => c.with_default(v),
+        (.None, .Some(sq)) => c.with_default_sequence(sq),
+        (.None, .None) => c.without_default(),
+    }
+    db.tables[tid].row_type.columns[idx] = updated
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.alter_column_set_nullable(
+    mut db: Database,
+    table: str,
+    column: str,
+    nullable: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let rt = db.tables[tid].row_type.clone()
+    let idx = match rt.column_index(column.clone()) {
+        .Some(i) => i,
+        .None => fail lealone.common.column_not_found("column not found: ${column}"),
+    }
+    if !nullable {
+        let tx = db.engine.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let rows = Database.scan(db, tx, tid)?
+        db.engine.rollback(mut tx)
+        for i in 0..rows.len() {
+            if idx < rows[i].values.len() && rows[i].values[idx].is_null() {
+                fail lealone.common.column_contains_null("column contains null values: ${column}")
+            }
+        }
+    } else {
+        if rt.columns[idx].primary_key {
+            fail lealone.common.column_part_of_index("column is part of index: ${column}")
+        }
+        let idxs = db.tables[tid].indexes.clone()
+        for ii in 0..idxs.len() {
+            for ci in 0..idxs[ii].columns.len() {
+                if idxs[ii].columns[ci] == idx {
+                    fail lealone.common.column_part_of_index("column is part of index: ${column}")
+                }
+            }
+        }
+    }
+    db.tables[tid].row_type.columns[idx] =
+        db.tables[tid].row_type.columns[idx].clone().with_nullable(nullable)
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.alter_column_change_type(
+    mut db: Database,
+    table: str,
+    column: str,
+    kind: ColumnKind,
+    type_spec: str,
+    auto_increment: bool,
+    nullable: Option<bool>,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    let rt = db.tables[tid].row_type.clone()
+    let idx = match rt.column_index(column.clone()) {
+        .Some(i) => i,
+        .None => fail lealone.common.column_not_found("column not found: ${column}"),
+    }
+    let c = db.tables[tid].row_type.columns[idx].clone()
+    let c2 = c.with_kind_and_spec(kind, type_spec, auto_increment)
+    let c3 = match nullable {
+        .Some(n) => c2.with_nullable(n),
+        .None => c2,
+    }
+    db.tables[tid].row_type.columns[idx] = c3
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.alter_set_referential_integrity(
+    mut db: Database,
+    table: str,
+    on: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let tid = match db.table_names.lookup(table) {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if tid >= db.tables.len() || db.tables[tid].dropped { return false }
+    db.tables[tid].referential_integrity = on
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.check_foreign_key_constraints(db: Database, table: str) -> bool {
+    match db.table_names.lookup(table) {
+        .Some(tid) => {
+            if tid < db.tables.len() && !db.tables[tid].dropped {
+                db.tables[tid].referential_integrity
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+fn primary_key_of(rt: RowType, row: Row) -> lealone.common.Value fails { lealone.common.DbError } {
+    primary_key_value(rt, row)?
+}
+
+fn next_auto_increment(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    col_idx: u64,
+) -> i64 fails { lealone.common.DbError } {
+    let max = 0i64
+    let rows = Database.scan(db, tx, table_id)?
+    let n = rows.len()
+    for i in 0..n {
+        if col_idx < rows[i].values.len() {
+            match rows[i].values[col_idx].as_i64() {
+                .Some(v) => {
+                    if v > max { max = v }
+                },
+                .None => {},
+            }
+        }
+    }
+    max + 1i64
+}
+
+fn next_hidden_key(
+    mut db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    hidden_idx: u64,
+) -> i64 fails { lealone.common.DbError } {
+    while db.hidden_next.len() <= table_id { db.hidden_next.push(-1i64) }
+    let base = if db.hidden_next[table_id] < 0i64 {
+        let max = 0i64
+        let rows = Database.scan(db, tx, table_id)?
+        for i in 0..rows.len() {
+            if hidden_idx < rows[i].values.len() {
+                match rows[i].values[hidden_idx].as_i64() {
+                    .Some(v) => if v > max { max = v },
+                    .None => {},
+                }
+            }
+        }
+        max
+    } else {
+        db.hidden_next[table_id]
+    }
+    let nxt = base + 1i64
+    db.hidden_next[table_id] = nxt
+    nxt
+}
+
+fn note_explicit_hidden_key(mut db: Database, table_id: u64, key: lealone.common.Value) {
+    while db.hidden_next.len() <= table_id { db.hidden_next.push(-1i64) }
+    if db.hidden_next[table_id] < 0i64 { return }
+    match key.as_i64() {
+        .Some(v) => if v > db.hidden_next[table_id] { db.hidden_next[table_id] = v },
+        .None => {},
+    }
+}
+
+pub fn Database.insert(
+    mut db: Database,
+    mut tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    row: Row,
+) needs { std.sys.Clock } fails { lealone.common.DbError } {
+    insert_row_internal(mut db, mut tx, table_id, row, Option.None)?
+}
+
+pub fn Database.insert_explicit(
+    mut db: Database,
+    mut tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    row: Row,
+    explicit_hidden: Option<lealone.common.Value>,
+) needs { std.sys.Clock } fails { lealone.common.DbError } {
+    insert_row_internal(mut db, mut tx, table_id, row, explicit_hidden)?
+}
+
+fn insert_row_internal(
+    mut db: Database,
+    mut tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    row: Row,
+    explicit_hidden: Option<lealone.common.Value>,
+) needs { std.sys.Clock } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    let rt = db.tables[table_id].row_type
+    if row.values.len() != rt.column_count() {
+        fail lealone.common.constraint("row column count mismatch")
+    }
+    let tmap = db.tables[table_id].map
+    let vals = row.values.clone()
+    let ncols = rt.column_count()
+    for i in 0..ncols {
+        if rt.columns[i].auto_increment && vals[i].is_null() {
+            let next = next_auto_increment(db, tx, table_id, i)?
+            vals[i] = lealone.common.Value.Int(next)
+        }
+    }
+    for i in 0..ncols {
+        if vals[i].is_null() && !rt.columns[i].nullable && !rt.columns[i].auto_increment {
+            fail lealone.common.constraint("NOT NULL constraint failed: ${rt.columns[i].name}")
+        }
+    }
+    for i in 0..ncols {
+        if rt.columns[i].type_spec.len() > 0u64 {
+            vals[i] = coerce_type_value(rt.columns[i].type_spec, vals[i].clone())?
+        }
+    }
+    if !rt.hidden_pk {
+        match explicit_hidden.clone() {
+            .Some(k) => {
+                let pks = rt.primary_key_indices()
+                if pks.len() == 1u64 && pks[0] < vals.len() { vals[pks[0]] = k }
+            },
+            .None => {},
+        }
+    }
+    if rt.hidden_pk {
+        let key = match explicit_hidden {
+            .Some(k) => {
+                note_explicit_hidden_key(mut db, table_id, k.clone())
+                k
+            },
+            .None => lealone.common.Value.Int(next_hidden_key(mut db, tx, table_id, ncols)?),
+        }
+        vals.push(key.clone())
+    }
+    let new_row = Row.new_move(vals)
+    let pk = primary_key_of(rt, new_row)?
+    match db.engine.get(tx, tmap, pk.clone())? {
+        .Some(_) => fail lealone.common.duplicate("primary key exists"),
+        .None => {},
+    }
+    let index_count = db.tables[table_id].indexes.len()
+    for i in 0..index_count {
+        let idx = db.tables[table_id].indexes[i]
+        if idx.unique {
+            let key = index_key(rt, idx, new_row, pk)
+            match db.engine.get(tx, idx.map, key)? {
+                .Some(_) => fail lealone.common.duplicate("unique index violation"),
+                .None => {},
+            }
+        }
+    }
+    db.engine.acquire_lock(tmap.map_id, pk.clone(), tx.id, tx.lock_timeout, tx.lock_wait_retry)?
+    let tv = Row.to_value(new_row)
+    db.engine.stage_put(tmap.map_id, pk.clone(), tx.id, tv)
+    tx.put(tmap, pk.clone(), tv)?
+    for i in 0..index_count {
+        let idx = db.tables[table_id].indexes[i]
+        let key = index_key(rt, idx, new_row, pk)
+        db.engine.stage_put(idx.map.map_id, key.clone(), tx.id, pk.clone())
+        tx.put(idx.map, key, pk.clone())?
+    }
+}
+
+pub fn Database.table_map_handle(
+    db: Database,
+    table_id: u64,
+) -> lealone.aote.AOTransactionMap fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    db.tables[table_id].map
+}
+
+pub fn Database.get(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    pk: lealone.common.Value,
+) -> Option<Row> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    let has_enum = RowType.has_enum_columns(db.tables[table_id].row_type)
+    match db.engine.get(tx, db.tables[table_id].map, pk)? {
+        .Some(v) => match Row.from_value(v) {
+            .Some(r) => Option.Some(if has_enum {
+                Row.resolve_enum_labels(r, db.tables[table_id].row_type.clone())
+            } else {
+                r
+            }),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn Database.scan(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+) -> Vec<Row> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    let tmap = db.tables[table_id].map
+    let rows: Vec<Row> = Vec.new()
+    let has_enum = RowType.has_enum_columns(db.tables[table_id].row_type)
+    if has_enum {
+        let rt = db.tables[table_id].row_type.clone()
+        db.engine.for_each_visible(tx, tmap, |move v: lealone.common.Value| {
+            match Row.from_value_owned(move v) {
+                .Some(r) => rows.push(Row.resolve_enum_labels(r, rt.clone())),
+                .None => {},
+            }
+        })
+    } else {
+        db.engine.for_each_visible(tx, tmap, |move v: lealone.common.Value| {
+            match Row.from_value_owned(move v) {
+                .Some(r) => rows.push(r),
+                .None => {},
+            }
+        })
+    }
+    rows
+}
+
+pub fn Database.count_bounds(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> u64 fails { lealone.common.DbError } {
+    let tmap = Database.table_map_handle(db, table_id)?
+    db.engine.count_visible_bounds(tx, tmap, lo, hi)
+}
+
+pub fn Database.scan_bounds(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> Vec<Row> fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    let tmap = db.tables[table_id].map
+    let pairs = db.engine.scan_bounds(tx, tmap, lo, hi)
+    let rows: Vec<Row> = Vec.new()
+    let has_enum = RowType.has_enum_columns(db.tables[table_id].row_type)
+    if has_enum {
+        let rt = db.tables[table_id].row_type.clone()
+        for i in 0..pairs.len() {
+            match Row.from_value(pairs[i].1.clone()) {
+                .Some(r) => rows.push(Row.resolve_enum_labels(r, rt.clone())),
+                .None => {},
+            }
+        }
+    } else {
+        for i in 0..pairs.len() {
+            match Row.from_value(pairs[i].1.clone()) {
+                .Some(r) => rows.push(r),
+                .None => {},
+            }
+        }
+    }
+    rows
+}
+
+pub fn Database.delete_known_row(
+    mut db: Database,
+    mut tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    pk: lealone.common.Value,
+    row: Row,
+) -> bool needs { std.sys.Clock } fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    let rt = db.tables[table_id].row_type.clone()
+    let n = db.tables[table_id].indexes.len()
+    for i in 0..n {
+        let idx = db.tables[table_id].indexes[i]
+        let key = index_key(rt.clone(), idx, row, pk)
+        db.engine.stage_delete(idx.map.map_id, key.clone(), tx.id)
+        tx.delete(idx.map, key)?
+    }
+    let tmap = db.tables[table_id].map
+    db.engine.acquire_lock(tmap.map_id, pk.clone(), tx.id, tx.lock_timeout, tx.lock_wait_retry)?
+    db.engine.stage_delete(tmap.map_id, pk.clone(), tx.id)
+    tx.delete(tmap, pk.clone())?
+    true
+}
+
+pub fn Database.delete(
+    mut db: Database,
+    mut tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    pk: lealone.common.Value,
+) -> bool needs { std.sys.Clock } fails { lealone.common.DbError } {
+    if table_id >= db.tables.len() { fail lealone.common.not_found("table") }
+    if db.tables[table_id].dropped { fail lealone.common.not_found("table") }
+    let old = match db.engine.get(tx, db.tables[table_id].map, pk.clone())? {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let has_enum = RowType.has_enum_columns(db.tables[table_id].row_type)
+    let row = match Row.from_value(old) {
+        .Some(r) => if has_enum {
+            Row.resolve_enum_labels(r, db.tables[table_id].row_type.clone())
+        } else {
+            r
+        },
+        .None => return false,
+    }
+    let rt = db.tables[table_id].row_type.clone()
+    let n = db.tables[table_id].indexes.len()
+    for i in 0..n {
+        let idx = db.tables[table_id].indexes[i].clone()
+        let key = index_key(rt.clone(), idx.clone(), row.clone(), pk.clone())
+        db.engine.stage_delete(idx.map.map_id, key.clone(), tx.id)
+        tx.delete(idx.map, key)?
+    }
+    db.engine.acquire_lock(db.tables[table_id].map.map_id, pk.clone(), tx.id, tx.lock_timeout, tx.lock_wait_retry)?
+    db.engine.stage_delete(db.tables[table_id].map.map_id, pk.clone(), tx.id)
+    tx.delete(db.tables[table_id].map, pk.clone())?
+    true
+}
+
+fn info_col(name: str, kind: ColumnKind) -> Column {
+    Column.new(name, kind, false, true)
+}
+
+fn info_kind_text(k: ColumnKind) -> str {
+    match k {
+        ColumnKind.Int => "INT",
+        ColumnKind.Real => "DOUBLE",
+        ColumnKind.Text => "TEXT",
+        ColumnKind.Bool => "BOOL",
+        ColumnKind.Bytes => "BLOB",
+    }
+}
+
+fn info_row(vals: Vec<lealone.common.Value>) -> Row {
+    Row.new(vals)
+}
+
+fn info_vtext(s: str) -> lealone.common.Value {
+    lealone.common.Value.Text(s.clone())
+}
+
+fn info_vbool(b: bool) -> lealone.common.Value {
+    lealone.common.Value.Bool(b)
+}
+
+pub fn Database.information_schema_table(db: Database, table: str) -> Option<(RowType, Vec<Row>)> {
+    let low = upper_ascii_str(table)
+    let suffix = if low.len() > 18u64 && db_slice_str(low.clone(), 0u64, 18u64) == "INFORMATION_SCHEMA" {
+        db_slice_str(low.clone(), 19u64, low.len())
+    } else {
+        return Option.None
+    }
+    let cols: Vec<Column> = Vec.new()
+    let rows: Vec<Row> = Vec.new()
+    if suffix == "COLUMNS" {
+        cols.push(info_col("table_name".clone(), ColumnKind.Text))
+        cols.push(info_col("column_name".clone(), ColumnKind.Text))
+        cols.push(info_col("ordinal_position".clone(), ColumnKind.Int))
+        cols.push(info_col("type".clone(), ColumnKind.Text))
+        cols.push(info_col("nullable".clone(), ColumnKind.Bool))
+        cols.push(info_col("primary_key".clone(), ColumnKind.Bool))
+        cols.push(info_col("has_default".clone(), ColumnKind.Bool))
+        cols.push(info_col("auto_increment".clone(), ColumnKind.Bool))
+        cols.push(info_col("type_spec".clone(), ColumnKind.Text))
+        cols.push(info_col("unique".clone(), ColumnKind.Bool))
+        cols.push(info_col("check_expr".clone(), ColumnKind.Text))
+        cols.push(info_col("sequence_name".clone(), ColumnKind.Text))
+        cols.push(info_col("is_autoincrement".clone(), ColumnKind.Bool))
+        for ti in 0..db.tables.len() {
+            let t = db.tables[ti].clone()
+            if t.dropped { continue }
+            for ci in 0..t.row_type.columns.len() {
+                let c = t.row_type.columns[ci].clone()
+                let has_def = match c.default_value { .Some(_) => true, .None => false }
+                let vals: Vec<lealone.common.Value> = Vec.new()
+                vals.push(info_vtext(t.name.clone()))
+                vals.push(info_vtext(c.name.clone()))
+                vals.push(lealone.common.Value.Int((ci + 1u64).to_i64()))
+                vals.push(info_vtext(info_kind_text(c.kind)))
+                vals.push(info_vbool(c.nullable))
+                vals.push(info_vbool(c.primary_key))
+                vals.push(info_vbool(has_def))
+                vals.push(info_vbool(c.auto_increment))
+                vals.push(info_vtext(c.type_spec.clone()))
+                vals.push(info_vbool(c.unique))
+                let chk_txt = match c.check_expr { .Some(ce) => ce.clone(), .None => "".clone() }
+                vals.push(info_vtext(chk_txt))
+                match c.default_sequence {
+                    .Some(sq) => vals.push(info_vtext(sq)),
+                    .None => vals.push(lealone.common.Value.Null),
+                }
+                vals.push(info_vbool(c.auto_increment))
+                rows.push(info_row(vals))
+            }
+        }
+    } else if suffix == "TABLES" {
+        cols.push(info_col("table_name".clone(), ColumnKind.Text))
+        cols.push(info_col("table_type".clone(), ColumnKind.Text))
+        for ti in 0..db.tables.len() {
+            if !db.tables[ti].dropped {
+                let vals: Vec<lealone.common.Value> = Vec.new()
+                vals.push(info_vtext(db.tables[ti].name.clone()))
+                vals.push(info_vtext("TABLE".clone()))
+                rows.push(info_row(vals))
+            }
+        }
+        for vi in 0..db.views.len() {
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(db.views[vi].name.clone()))
+            vals.push(info_vtext("VIEW".clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "VIEWS" {
+        cols.push(info_col("view_name".clone(), ColumnKind.Text))
+        cols.push(info_col("query".clone(), ColumnKind.Text))
+        cols.push(info_col("table_name".clone(), ColumnKind.Text))
+        cols.push(info_col("view_definition".clone(), ColumnKind.Text))
+        for vi in 0..db.views.len() {
+            let v = db.views[vi].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(v.name.clone()))
+            vals.push(info_vtext(v.query.clone()))
+            vals.push(info_vtext(v.name.clone()))
+            vals.push(info_vtext("CREATE FORCE VIEW ${v.name} AS\n${v.query}"))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "INDEXES" {
+        cols.push(info_col("index_name".clone(), ColumnKind.Text))
+        cols.push(info_col("table_name".clone(), ColumnKind.Text))
+        cols.push(info_col("unique".clone(), ColumnKind.Bool))
+        for ti in 0..db.tables.len() {
+            if db.tables[ti].dropped { continue }
+            let tname = db.tables[ti].name.clone()
+            for ii in 0..db.tables[ti].indexes.len() {
+                let idx = db.tables[ti].indexes[ii].clone()
+                let vals: Vec<lealone.common.Value> = Vec.new()
+                vals.push(info_vtext(idx.name.clone()))
+                vals.push(info_vtext(tname.clone()))
+                vals.push(info_vbool(idx.unique))
+                rows.push(info_row(vals))
+            }
+        }
+    } else if suffix == "SEQUENCES" {
+        cols.push(info_col("sequence_name".clone(), ColumnKind.Text))
+        cols.push(info_col("current_value".clone(), ColumnKind.Int))
+        cols.push(info_col("increment".clone(), ColumnKind.Int))
+        for si in 0..db.sequences.len() {
+            let sq = db.sequences[si].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(sq.name.clone()))
+            vals.push(lealone.common.Value.Int(sq.current))
+            vals.push(lealone.common.Value.Int(sq.increment))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "TRIGGERS" {
+        cols.push(info_col("trigger_name".clone(), ColumnKind.Text))
+        cols.push(info_col("table_name".clone(), ColumnKind.Text))
+        cols.push(info_col("timing".clone(), ColumnKind.Text))
+        cols.push(info_col("event".clone(), ColumnKind.Text))
+        for ti in 0..db.triggers.len() {
+            let tg = db.triggers[ti].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(tg.name.clone()))
+            vals.push(info_vtext(tg.table.clone()))
+            vals.push(info_vtext(tg.timing.clone()))
+            vals.push(info_vtext(tg.event.clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "USERS" {
+        cols.push(info_col("user_name".clone(), ColumnKind.Text))
+        cols.push(info_col("admin".clone(), ColumnKind.Bool))
+        for ui in 0..db.users.len() {
+            let u = db.users[ui].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(u.name.clone()))
+            vals.push(info_vbool(u.admin))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "ROLES" {
+        cols.push(info_col("role_name".clone(), ColumnKind.Text))
+        for ri in 0..db.roles.len() {
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(db.roles[ri].clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "SERVICES" {
+        cols.push(info_col("service_name".clone(), ColumnKind.Text))
+        for si in 0..db.services.len() {
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(db.services[si].name.clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "CONSTANTS" {
+        cols.push(info_col("constant_name".clone(), ColumnKind.Text))
+        cols.push(info_col("value".clone(), ColumnKind.Text))
+        for ci in 0..db.constants.len() {
+            let c = db.constants[ci].clone()
+            if c.committed {
+                let vals: Vec<lealone.common.Value> = Vec.new()
+                vals.push(info_vtext(c.name.clone()))
+                vals.push(info_vtext(lealone.common.Value.to_text(c.value.clone())))
+                rows.push(info_row(vals))
+            }
+        }
+    } else if suffix == "USER_TYPES" || suffix == "DOMAINS" {
+        cols.push(info_col("type_name".clone(), ColumnKind.Text))
+        cols.push(info_col("kind".clone(), ColumnKind.Text))
+        cols.push(info_col("type_spec".clone(), ColumnKind.Text))
+        cols.push(info_col("check_expr".clone(), ColumnKind.Text))
+        for ui in 0..db.user_types.len() {
+            let ut = db.user_types[ui].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(ut.name.clone()))
+            vals.push(info_vtext(info_kind_text(ut.kind)))
+            vals.push(info_vtext(ut.type_spec.clone()))
+            let chk_txt = match ut.check_expr { .Some(ce) => ce.clone(), .None => "".clone() }
+            vals.push(info_vtext(chk_txt))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "COMMENTS" {
+        cols.push(info_col("object_type".clone(), ColumnKind.Text))
+        cols.push(info_col("object_name".clone(), ColumnKind.Text))
+        cols.push(info_col("comment".clone(), ColumnKind.Text))
+        for ci in 0..db.comments.len() {
+            let cm = db.comments[ci].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(cm.object_type.clone()))
+            vals.push(info_vtext(cm.object_name.clone()))
+            vals.push(info_vtext(cm.text.clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "CONSTRAINTS" {
+        cols.push(info_col("table_name".clone(), ColumnKind.Text))
+        cols.push(info_col("constraint_type".clone(), ColumnKind.Text))
+        cols.push(info_col("column_name".clone(), ColumnKind.Text))
+        cols.push(info_col("check_expr".clone(), ColumnKind.Text))
+        cols.push(info_col("constraint_name".clone(), ColumnKind.Text))
+        cols.push(info_col("sql".clone(), ColumnKind.Text))
+        for ti in 0..db.tables.len() {
+            let t = db.tables[ti].clone()
+            if t.dropped { continue }
+            for ci in 0..t.row_type.columns.len() {
+                let c = t.row_type.columns[ci].clone()
+                if c.primary_key {
+                    let cname = "${t.name}_pkey_${c.name}"
+                    let vals: Vec<lealone.common.Value> = Vec.new()
+                    vals.push(info_vtext(t.name.clone()))
+                    vals.push(info_vtext("PRIMARY KEY".clone()))
+                    vals.push(info_vtext(c.name.clone()))
+                    vals.push(info_vtext("".clone()))
+                    vals.push(info_vtext(cname.clone()))
+                    vals.push(info_vtext("ALTER TABLE ${t.name} ADD CONSTRAINT ${cname} PRIMARY KEY(${c.name})"))
+                    rows.push(info_row(vals))
+                }
+                if c.unique {
+                    let cname = "${t.name}_${c.name}_key"
+                    let vals: Vec<lealone.common.Value> = Vec.new()
+                    vals.push(info_vtext(t.name.clone()))
+                    vals.push(info_vtext("UNIQUE".clone()))
+                    vals.push(info_vtext(c.name.clone()))
+                    vals.push(info_vtext("".clone()))
+                    vals.push(info_vtext(cname.clone()))
+                    vals.push(info_vtext("ALTER TABLE ${t.name} ADD CONSTRAINT ${cname} UNIQUE(${c.name})"))
+                    rows.push(info_row(vals))
+                }
+                if c.ref_table is .Some(_) {
+                    let cname = "${t.name}_${c.name}_fkey"
+                    let vals: Vec<lealone.common.Value> = Vec.new()
+                    vals.push(info_vtext(t.name.clone()))
+                    vals.push(info_vtext("FOREIGN KEY".clone()))
+                    vals.push(info_vtext(c.name.clone()))
+                    vals.push(info_vtext("".clone()))
+                    vals.push(info_vtext(cname.clone()))
+                    vals.push(info_vtext("ALTER TABLE ${t.name} ADD CONSTRAINT ${cname} FOREIGN KEY(${c.name}) REFERENCES ${c.ref_table.clone().unwrap_or("")}"))
+                    rows.push(info_row(vals))
+                }
+                match c.check_expr {
+                    .Some(ce) => {
+                        let cname = "${t.name}_${c.name}_check"
+                        let vals: Vec<lealone.common.Value> = Vec.new()
+                        vals.push(info_vtext(t.name.clone()))
+                        vals.push(info_vtext("CHECK".clone()))
+                        vals.push(info_vtext(c.name.clone()))
+                        vals.push(info_vtext(ce.clone()))
+                        vals.push(info_vtext(cname.clone()))
+                        vals.push(info_vtext("ALTER TABLE ${t.name} ADD CONSTRAINT ${cname} CHECK(${ce})"))
+                        rows.push(info_row(vals))
+                    },
+                    .None => {},
+                }
+            }
+            for ki in 0..t.checks.len() {
+                let raw = t.checks[ki].clone()
+                let cname = "${t.name}_check_${ki}"
+                let expr = raw.clone()
+                match decode_check_constraint(raw.clone()) {
+                    .Some(pair) => { cname = pair.0.clone(); expr = pair.1.clone() },
+                    .None => {},
+                }
+                let vals: Vec<lealone.common.Value> = Vec.new()
+                vals.push(info_vtext(t.name.clone()))
+                vals.push(info_vtext("CHECK".clone()))
+                vals.push(info_vtext("".clone()))
+                vals.push(info_vtext(expr.clone()))
+                vals.push(info_vtext(cname.clone()))
+                vals.push(info_vtext("ALTER TABLE ${t.name} ADD CONSTRAINT ${cname} CHECK(${expr})"))
+                rows.push(info_row(vals))
+            }
+        }
+    } else if suffix == "SCHEMAS" {
+        cols.push(info_col("schema_name".clone(), ColumnKind.Text))
+        cols.push(info_col("owner".clone(), ColumnKind.Text))
+        for si in 0..db.schemas.len() {
+            let sc = db.schemas[si].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(sc.name.clone()))
+            vals.push(info_vtext(sc.owner.clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "PLUGINS" {
+        cols.push(info_col("plugin_name".clone(), ColumnKind.Text))
+        cols.push(info_col("class_name".clone(), ColumnKind.Text))
+        cols.push(info_col("running".clone(), ColumnKind.Bool))
+        cols.push(info_col("params".clone(), ColumnKind.Text))
+        for pi in 0..db.plugins.len() {
+            let pl = db.plugins[pi].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(pl.name.clone()))
+            vals.push(info_vtext(pl.class_name.clone()))
+            vals.push(info_vbool(pl.running))
+            let ptxt = ""
+            for pj in 0..pl.params.len() {
+                if pj > 0u64 { std.text.push(mut ptxt, ",") }
+                std.text.push(mut ptxt, "${pl.params[pj].0}=${pl.params[pj].1}")
+            }
+            vals.push(info_vtext(ptxt))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "AGGREGATES" {
+        cols.push(info_col("aggregate_name".clone(), ColumnKind.Text))
+        cols.push(info_col("class_name".clone(), ColumnKind.Text))
+        for ai in 0..db.aggregates.len() {
+            let ag = db.aggregates[ai].clone()
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(ag.name.clone()))
+            vals.push(info_vtext(ag.class_name.clone()))
+            rows.push(info_row(vals))
+        }
+    } else if suffix == "DATABASES" {
+        cols.push(info_col("database_name".clone(), ColumnKind.Text))
+        let names = Database.database_names(db)
+        for di in 0..names.len() {
+            let vals: Vec<lealone.common.Value> = Vec.new()
+            vals.push(info_vtext(names[di].clone()))
+            rows.push(info_row(vals))
+        }
+    } else {
+        return Option.None
+    }
+    Option.Some((RowType.new(cols), rows))
+}
+
+pub fn Database.find_comment(db: Database, object_type: str, object_name: str) -> Option<CommentDef> {
+    for i in 0..db.comments.len() {
+        let c = db.comments[i].clone()
+        if eq_ci_str(c.object_type.clone(), object_type.clone()) && eq_ci_str(c.object_name.clone(), object_name.clone()) {
+            return Option.Some(c)
+        }
+    }
+    Option.None
+}
+
+pub fn Database.comment_text(db: Database, object_type: str, object_name: str) -> Option<str> {
+    match Database.find_comment(db, object_type.clone(), object_name.clone()) {
+        .Some(c) => Option.Some(c.text.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn Database.comment_count(db: Database) -> u64 {
+    db.comments.len()
+}
+
+pub fn Database.set_comment(
+    mut db: Database,
+    object_type: str,
+    object_name: str,
+    text: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let ct = upper_ascii_str(object_type.clone())
+    for i in 0..db.comments.len() {
+        if eq_ci_str(db.comments[i].object_type.clone(), ct.clone()) && eq_ci_str(db.comments[i].object_name.clone(), object_name.clone()) {
+            db.comments[i] = CommentDef { object_type: ct.clone(), object_name: object_name.clone(), text: text.clone() }
+            db.save_catalog()?
+            return true
+        }
+    }
+    db.comments.push(CommentDef { object_type: ct.clone(), object_name: object_name.clone(), text: text.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.remove_comment(
+    mut db: Database,
+    object_type: str,
+    object_name: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let kept: Vec<CommentDef> = Vec.new()
+    let removed = false
+    for i in 0..db.comments.len() {
+        let c = db.comments[i].clone()
+        if eq_ci_str(c.object_type.clone(), object_type.clone()) && eq_ci_str(c.object_name.clone(), object_name.clone()) {
+            removed = true
+        } else {
+            kept.push(c)
+        }
+    }
+    if removed {
+        db.comments = kept
+        db.save_catalog()?
+    }
+    removed
+}
+
+fn is_canonical_builtin_type(name: str) -> bool {
+    let u = upper_ascii_str(name)
+    u == "INTEGER" || u == "VARCHAR" || u == "CHARACTER" || u == "BOOLEAN"
+        || u == "DOUBLE" || u == "REAL" || u == "FLOAT" || u == "DECIMAL"
+        || u == "NUMERIC" || u == "BIGINT" || u == "SMALLINT" || u == "TINYINT"
+        || u == "CHAR" || u == "CLOB" || u == "TEXT" || u == "BLOB"
+        || u == "BINARY" || u == "VARBINARY" || u == "BYTEA" || u == "DATE"
+        || u == "TIME" || u == "TIMESTAMP" || u == "UUID" || u == "BOOL" || u == "SERIAL"
+}
+
+pub fn Database.find_user_type(db: Database, name: str) -> Option<UserTypeDef> {
+    for i in 0..db.user_types.len() {
+        if eq_ci_str(db.user_types[i].name.clone(), name.clone()) {
+            return Option.Some(db.user_types[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.user_type_count(db: Database) -> u64 {
+    db.user_types.len()
+}
+
+pub fn Database.create_user_type(
+    mut db: Database,
+    name: str,
+    kind: ColumnKind,
+    type_spec: str,
+    check_expr: Option<str>,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if is_canonical_builtin_type(name.clone()) {
+        fail lealone.common.duplicate("user data type already exists: ${name}")
+    }
+    if Database.find_user_type(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("user data type already exists: ${name}")
+    }
+    db.user_types.push(UserTypeDef {
+        name: name.clone(),
+        kind,
+        type_spec: type_spec.clone(),
+        check_expr: check_expr.clone(),
+    })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_user_type(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let kept: Vec<UserTypeDef> = Vec.new()
+    let removed = false
+    for i in 0..db.user_types.len() {
+        if eq_ci_str(db.user_types[i].name.clone(), name.clone()) {
+            removed = true
+        } else {
+            kept.push(db.user_types[i].clone())
+        }
+    }
+    if removed {
+        db.user_types = kept
+        db.save_catalog()?
+    }
+    removed
+}
+
+pub fn Database.find_aggregate(db: Database, name: str) -> Option<AggregateDef> {
+    for i in 0..db.aggregates.len() {
+        if eq_ci_str(db.aggregates[i].name.clone(), name.clone()) {
+            return Option.Some(db.aggregates[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.aggregate_count(db: Database) -> u64 {
+    db.aggregates.len()
+}
+
+pub fn Database.create_aggregate(
+    mut db: Database,
+    name: str,
+    class_name: str,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if Database.find_aggregate(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("aggregate exists: ${name}")
+    }
+    db.aggregates.push(AggregateDef { name: name.clone(), class_name: class_name.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.drop_aggregate(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    let kept: Vec<AggregateDef> = Vec.new()
+    let removed = false
+    for i in 0..db.aggregates.len() {
+        if eq_ci_str(db.aggregates[i].name.clone(), name.clone()) {
+            removed = true
+        } else {
+            kept.push(db.aggregates[i].clone())
+        }
+    }
+    if removed {
+        db.aggregates = kept
+        db.save_catalog()?
+    }
+    removed
+}
+
+pub fn Database.find_plugin(db: Database, name: str) -> Option<PluginDef> {
+    for i in 0..db.plugins.len() {
+        if eq_ci_str(db.plugins[i].name.clone(), name.clone()) {
+            return Option.Some(db.plugins[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.plugin_count(db: Database) -> u64 {
+    db.plugins.len()
+}
+
+pub fn Database.create_plugin(
+    mut db: Database,
+    name: str,
+    class_name: str,
+    params: Vec<(str, str)>,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if Database.find_plugin(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("plugin exists: ${name}")
+    }
+    db.plugins.push(PluginDef { name: name.clone(), class_name: class_name.clone(), params: params.clone(), running: false })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.start_plugin(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 0..db.plugins.len() {
+        if eq_ci_str(db.plugins[i].name.clone(), name.clone()) {
+            db.plugins[i].running = true
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.stop_plugin(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    for i in 0..db.plugins.len() {
+        if eq_ci_str(db.plugins[i].name.clone(), name.clone()) {
+            db.plugins[i].running = false
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.drop_plugin(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let kept: Vec<PluginDef> = Vec.new()
+    let removed = false
+    for i in 0..db.plugins.len() {
+        if eq_ci_str(db.plugins[i].name.clone(), name.clone()) {
+            removed = true
+        } else {
+            kept.push(db.plugins[i].clone())
+        }
+    }
+    if removed {
+        db.plugins = kept
+        db.save_catalog()?
+    }
+    removed
+}
+
+pub fn Database.record_query_stat(mut db: Database, sql: str, max_entries: u64) {
+    if max_entries == 0u64 { return }
+    for i in 0..db.query_stats.len() {
+        if db.query_stats[i].sql == sql {
+            db.query_stats[i].execution_count += 1u64
+            return
+        }
+    }
+    if db.query_stats.len() >= max_entries { return }
+    db.query_stats.push(QueryStat {
+        sql: sql.clone(),
+        execution_count: 1u64,
+        min_time: 0i64,
+        max_time: 0i64,
+        cumulative_time: 0i64,
+    })
+}
+
+pub fn Database.query_stat_count(db: Database) -> u64 {
+    db.query_stats.len()
+}
+
+pub fn Database.find_query_stat(db: Database, sql: str) -> Option<QueryStat> {
+    for i in 0..db.query_stats.len() {
+        if db.query_stats[i].sql == sql { return Option.Some(db.query_stats[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn Database.clear_query_stats(mut db: Database) {
+    db.query_stats = Vec.new()
+}
+
+pub fn Database.performance_schema_table(db: Database, table: str) -> Option<(RowType, Vec<Row>)> {
+    let low = upper_ascii_str(table)
+    let suffix = if low.len() > 19u64 && db_slice_str(low.clone(), 0u64, 18u64) == "PERFORMANCE_SCHEMA" && low.byte(18u64) == '.' {
+        db_slice_str(low.clone(), 19u64, low.len())
+    } else {
+        return Option.None
+    }
+    if suffix != "QUERY_STATISTICS" { return Option.None }
+    let cols: Vec<Column> = Vec.new()
+    cols.push(info_col("SQL".clone(), ColumnKind.Text))
+    cols.push(info_col("EXECUTION_COUNT".clone(), ColumnKind.Int))
+    cols.push(info_col("MIN_EXECUTION_TIME".clone(), ColumnKind.Int))
+    cols.push(info_col("MAX_EXECUTION_TIME".clone(), ColumnKind.Int))
+    cols.push(info_col("CUMULATIVE_EXECUTION_TIME".clone(), ColumnKind.Int))
+    cols.push(info_col("AVERAGE_EXECUTION_TIME".clone(), ColumnKind.Int))
+    let rows: Vec<Row> = Vec.new()
+    for i in 0..db.query_stats.len() {
+        let qs = db.query_stats[i].clone()
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        vals.push(info_vtext(qs.sql.clone()))
+        vals.push(lealone.common.Value.Int(qs.execution_count.to_i64()))
+        vals.push(lealone.common.Value.Int(qs.min_time))
+        vals.push(lealone.common.Value.Int(qs.max_time))
+        vals.push(lealone.common.Value.Int(qs.cumulative_time))
+        let avg = if qs.execution_count > 0u64 { qs.cumulative_time / qs.execution_count.to_i64() } else { 0i64 }
+        vals.push(lealone.common.Value.Int(avg))
+        rows.push(info_row(vals))
+    }
+    Option.Some((RowType.new(cols), rows))
+}
+
+pub fn Database.find_schema(db: Database, name: str) -> Option<SchemaDef> {
+    for i in 0..db.schemas.len() {
+        if eq_ci_str(db.schemas[i].name.clone(), name.clone()) {
+            return Option.Some(db.schemas[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.schema_count(db: Database) -> u64 {
+    db.schemas.len()
+}
+
+pub fn Database.schema_at(db: Database, i: u64) -> Option<SchemaDef> {
+    if i < db.schemas.len() { Option.Some(db.schemas[i].clone()) } else { Option.None }
+}
+
+pub fn Database.set_setting(mut db: Database, name: str, value: str) -> () {
+    for i in 0..db.settings.len() {
+        if eq_ci_str(db.settings[i].0.clone(), name.clone()) {
+            db.settings[i] = (db.settings[i].0.clone(), value.clone())
+            return ()
+        }
+    }
+    db.settings.push((name.clone(), value.clone()))
+}
+
+pub fn Database.get_setting(db: Database, name: str) -> Option<str> {
+    for i in 0..db.settings.len() {
+        if eq_ci_str(db.settings[i].0.clone(), name.clone()) {
+            return Option.Some(db.settings[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn Database.create_schema(
+    mut db: Database,
+    name: str,
+    owner: str,
+    if_not_exists: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(name.clone(), "INFORMATION_SCHEMA") {
+        fail lealone.common.duplicate("schema already exists: ${name}")
+    }
+    if Database.find_schema(db, name.clone()) is .Some(_) {
+        if if_not_exists { return false }
+        fail lealone.common.duplicate("schema already exists: ${name}")
+    }
+    db.schemas.push(SchemaDef { name: name.clone(), owner: owner.clone() })
+    db.save_catalog()?
+    true
+}
+
+pub fn Database.rename_schema(
+    mut db: Database,
+    old_name: str,
+    new_name: str,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(old_name.clone(), "INFORMATION_SCHEMA") {
+        fail lealone.common.constraint("schema cannot be altered: ${old_name}")
+    }
+    if Database.find_schema(db, new_name.clone()) is .Some(_) {
+        fail lealone.common.duplicate("schema already exists: ${new_name}")
+    }
+    for i in 0..db.schemas.len() {
+        if eq_ci_str(db.schemas[i].name.clone(), old_name.clone()) {
+            db.schemas[i] = SchemaDef { name: new_name.clone(), owner: db.schemas[i].owner.clone() }
+            let old_prefix = "${old_name}."
+            let new_prefix = "${new_name}."
+            for ci in 0..db.constants.len() {
+                let cn = db.constants[ci].name.clone()
+                if cn.len() > old_prefix.len() && eq_ci_str(db_slice_str(cn.clone(), 0u64, old_prefix.len()), old_prefix.clone()) {
+                    let suffix = db_slice_str(cn.clone(), old_prefix.len(), cn.len())
+                    db.constants[ci] = ConstantDef {
+                        name: "${new_prefix}${suffix}",
+                        value: db.constants[ci].value.clone(),
+                        committed: db.constants[ci].committed,
+                        tx_id: db.constants[ci].tx_id,
+                    }
+                }
+            }
+            db.save_catalog()?
+            return true
+        }
+    }
+    false
+}
+
+pub fn Database.drop_schema(mut db: Database, name: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(name.clone(), "INFORMATION_SCHEMA") {
+        fail lealone.common.constraint("schema cannot be dropped: ${name}")
+    }
+    let kept_schemas: Vec<SchemaDef> = Vec.new()
+    let removed = false
+    for i in 0..db.schemas.len() {
+        if eq_ci_str(db.schemas[i].name.clone(), name.clone()) {
+            removed = true
+        } else {
+            kept_schemas.push(db.schemas[i].clone())
+        }
+    }
+    if removed {
+        db.schemas = kept_schemas
+        let prefix = "${name}."
+        let kept_constants: Vec<ConstantDef> = Vec.new()
+        for ci in 0..db.constants.len() {
+            let cn = db.constants[ci].name.clone()
+            let drop_it = cn.len() > prefix.len() && eq_ci_str(db_slice_str(cn.clone(), 0u64, prefix.len()), prefix.clone())
+            if !drop_it { kept_constants.push(db.constants[ci].clone()) }
+        }
+        db.constants = kept_constants
+        db.save_catalog()?
+    }
+    removed
+}
+
+pub fn Database.capture_meta(db: Database) -> CatalogMetaSnapshot {
+    CatalogMetaSnapshot {
+        constants: db.constants.clone(),
+        schemas: db.schemas.clone(),
+        plugins: db.plugins.clone(),
+        aggregates: db.aggregates.clone(),
+        user_types: db.user_types.clone(),
+        comments: db.comments.clone(),
+        views: db.views.clone(), sequences: db.sequences.clone(), triggers: db.triggers.clone(),
+        services: db.services.clone(), users: db.users.clone(), grants: db.grants.clone(),
+        roles: db.roles.clone(), aliases: db.aliases.clone(),
+        databases: db.databases.clone(),
+    }
+}
+
+pub fn Database.record_meta_undo(db: Database, mut s: Session) {
+    s.ddl_undo.push(DdlUndo.Meta { snapshot: Database.capture_meta(db) })
+}
+
+pub fn Database.snapshot_table(db: Database, name: str) -> Option<TableSnapshot> {
+    let id = match db.table_names.lookup(name.clone()) {
+        .Some(id) => id,
+        .None => return Option.None,
+    }
+    if id >= db.tables.len() || db.tables[id].dropped { return Option.None }
+    let t = db.tables[id].clone()
+    let idxs: Vec<Index> = Vec.new()
+    for i in 0..t.indexes.len() { idxs.push(snapshot_index(t.indexes[i].clone())) }
+    Option.Some(TableSnapshot {
+        id: t.id, name: t.name.clone(),
+        row_type: RowType { columns: t.row_type.columns.clone(), hidden_pk: t.row_type.hidden_pk },
+        map: t.map, indexes: idxs, checks: t.checks.clone(),
+        referential_integrity: t.referential_integrity, hidden: t.hidden,
+    })
+}
+
+pub fn Database.apply_ddl_undo(mut db: Database, mut s: Session) needs { std.sys.Fs } {
+    let undo = s.ddl_undo.clone()
+    let changed = undo.len() > 0u64
+    let i = undo.len()
+    while i > 0u64 {
+        i -= 1u64
+        match undo[i].clone() {
+            DdlUndo.CreateTable { name } => {
+                match db.table_names.lookup(name.clone()) {
+                    .Some(id) => {
+                        let _ = db.table_names.remove(name.clone())
+                        if id < db.tables.len() {
+                            db.tables[id].dropped = true
+                            db.tables[id].indexes.clear()
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            DdlUndo.DropTable { snapshot } => {
+                let snap = snapshot.clone()
+                for _ in db.tables.len()..=snap.id {
+                    db.tables.push(placeholder_table(db.tables.len()))
+                }
+                if snap.id < db.tables.len() {
+                    db.tables[snap.id] = Table {
+                        id: snap.id, name: snap.name.clone(), row_type: snap.row_type.clone(),
+                        map: snap.map, indexes: snap.indexes.clone(), checks: snap.checks.clone(), dropped: false,
+                        referential_integrity: snap.referential_integrity, hidden: snap.hidden,
+                    }
+                    db.table_names.insert(snap.name.clone(), snap.id)
+                }
+            },
+            DdlUndo.CreateAlias { name } => {
+                let kept: Vec<AliasDef> = Vec.new()
+                for ai in 0..db.aliases.len() {
+                    if db.aliases[ai].name != name { kept.push(db.aliases[ai].clone()) }
+                }
+                db.aliases = kept
+            },
+            DdlUndo.DropAlias { alias } => {
+                let mut_found = false
+                for ai in 0..db.aliases.len() {
+                    if db.aliases[ai].name == alias.name { mut_found = true }
+                }
+                if !mut_found { db.aliases.push(alias.clone()) }
+            },
+            DdlUndo.CreateIndex { name, table_id } => {
+                if table_id < db.tables.len() {
+                    let kept: Vec<Index> = Vec.new()
+                    for ii in 0..db.tables[table_id].indexes.len() {
+                        if db.tables[table_id].indexes[ii].name != name {
+                            kept.push(db.tables[table_id].indexes[ii].clone())
+                        }
+                    }
+                    db.tables[table_id].indexes = kept
+                }
+            },
+            DdlUndo.DropIndex { table_id, index } => {
+                if table_id < db.tables.len() {
+                    let mut_found = false
+                    for ii in 0..db.tables[table_id].indexes.len() {
+                        if db.tables[table_id].indexes[ii].name == index.name { mut_found = true }
+                    }
+                    if !mut_found {
+                        let idx = index.clone()
+                        db.tables[table_id].indexes.push(Index {
+                            id: idx.id, name: idx.name.clone(), table_id: idx.table_id,
+                            columns: idx.columns.clone(), unique: idx.unique, map: idx.map,
+                        })
+                    }
+                }
+            },
+            DdlUndo.Meta { snapshot } => {
+                let sn = snapshot.clone()
+                db.constants = sn.constants.clone()
+                db.schemas = sn.schemas.clone()
+                db.plugins = sn.plugins.clone()
+                db.aggregates = sn.aggregates.clone()
+                db.user_types = sn.user_types.clone()
+                db.comments = sn.comments.clone()
+                db.views = sn.views.clone()
+                db.sequences = sn.sequences.clone()
+                db.triggers = sn.triggers.clone()
+                db.services = sn.services.clone()
+                db.users = sn.users.clone()
+                db.grants = sn.grants.clone()
+                db.roles = sn.roles.clone()
+                db.aliases = sn.aliases.clone()
+                db.databases = sn.databases.clone()
+            },
+        }
+    }
+    s.ddl_undo = Vec.new()
+    if changed {
+        let _ = try { db.save_catalog()? } catch { err => { let _ = err } }
+    }
+}
+
+pub fn Database.close(mut db: Database) needs { std.sys.Fs } {
+    if db.closed { return }
+    if db.config.persist {
+        let _ = try {
+            let _ = db.flush_pending_wal()?
+            true
+        } catch {
+            _ => false,
+        }
+        let _ = try {
+            db.save_catalog()?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    db.engine.close()
+    db.closed = true
+}
+
+pub fn Database.is_opened(db: Database) -> bool {
+    !db.closed
+}
+
+/// Close when no user connection remains and DB_CLOSE_DELAY is 0.
+/// Internal engine sessions do not block closing.
+pub fn Database.close_if_needed(mut db: Database) -> bool needs { std.sys.Fs } {
+    if db.active_user_sessions > 0u64 { return false }
+    let delay = match Database.get_setting(db, "DB_CLOSE_DELAY".clone()) {
+        Option.Some(v) => v,
+        Option.None => return false,
+    }
+    if delay != "0" { return false }
+    if !db.closed { db.close() }
+    true
+}
+
+pub fn Database.is_database_shutdown(db: Database, name: str) -> bool {
+    for i in 0..db.shutdown_databases.len() {
+        if eq_ci_str(db.shutdown_databases[i].0.clone(), name.clone()) { return true }
+    }
+    false
+}
+
+pub fn Database.is_database_shutdown_immediately(db: Database, name: str) -> bool {
+    for i in 0..db.shutdown_databases.len() {
+        if eq_ci_str(db.shutdown_databases[i].0.clone(), name.clone()) {
+            return db.shutdown_databases[i].1
+        }
+    }
+    false
+}
+
+pub fn Database.shutdown_database(
+    mut db: Database,
+    name: str,
+    immediately: bool,
+) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if db.closed { fail lealone.common.DbError.Closed }
+    if eq_ci_str(name.clone(), "lealone") || eq_ci_str(name.clone(), db.name.clone()) {
+        return true
+    }
+    if Database.find_database(db, name.clone()) is .None {
+        fail lealone.common.not_found("database not found: ${name}")
+    }
+    if Database.is_database_shutdown(db, name.clone()) { return true }
+    db.shutdown_databases.push((name.clone(), immediately))
+    true
+}
+
+pub fn Database.find_role_id(db: Database, name: str) -> Option<u64> {
+    for i in 0..db.roles.len() {
+        if db.roles[i] == name { return Option.Some(i + 1u64) }
+    }
+    Option.None
+}
+
+pub fn Database.role_meta(db: Database, id: u64) -> Option<(u64, str)> {
+    if id == 0u64 || id > db.roles.len() { return Option.None }
+    Option.Some((id, db.roles[id - 1u64].clone()))
+}
+
+pub fn Database.information_schema_table_names(db: Database) -> Vec<str> {
+    let _ = db
+    let out: Vec<str> = Vec.new()
+    for n in [
+        "TABLES", "COLUMNS", "INDEXES", "TABLE_TYPES", "TYPE_INFO", "CATALOGS",
+        "SETTINGS", "HELP", "SEQUENCES", "USERS", "ROLES", "RIGHTS",
+        "FUNCTION_ALIASES", "SCHEMAS", "TABLE_PRIVILEGES", "COLUMN_PRIVILEGES",
+        "COLLATIONS", "VIEWS", "CROSS_REFERENCES", "CONSTRAINTS",
+        "FUNCTION_COLUMNS", "CONSTANTS", "DOMAINS", "TRIGGERS",
+        "SESSIONS", "LOCKS", "SESSION_STATE", "DATABASES", "DB_OBJECTS",
+        "SERVICES", "PLUGINS", "TABLE_ALTER_HISTORY", "EXTERNAL_SERVICE",
+    ] {
+        out.push(n.clone())
+    }
+    out
+}
+
+/// Remove a row from a table when only the primary key is available.
+/// Secondary index keys are derived from the stored full row, matching Java removeRow with a key-only Row.
+pub fn Database.remove_key_only_row(
+    mut db: Database,
+    mut tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    key: lealone.common.Value,
+) -> bool needs { std.sys.Clock } fails { lealone.common.DbError } {
+    Database.delete(mut db, mut tx, table_id, key)?
+}

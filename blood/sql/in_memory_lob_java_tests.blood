@@ -1,0 +1,133 @@
+namespace lealone.sql.tests;
+
+priv fn iml_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn iml_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn iml_exec_params(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    vals: Vec<lealone.common.Value>,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute_params(mut db, mut s, sql, vals)?.changes
+}
+
+priv fn iml_first_text(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    if r.rows.len() == 0u64 || r.rows[0].values.len() == 0u64 { return "".clone() }
+    lealone.common.Value.to_text(r.rows[0].values[0u64].clone())
+}
+
+priv fn iml_first_bytes(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> Vec<u8> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    if r.rows.len() == 0u64 || r.rows[0].values.len() == 0u64 { return Vec.new() }
+    match r.rows[0].values[0u64].clone() {
+        lealone.common.Value.Bytes(bs) => bs,
+        _ => Vec.new(),
+    }
+}
+
+test "InMemoryLobTest PERSISTENT=false clob blob params API helpers functions and FILE_READ" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let conn = lealone.client.JdbcDriver.open("jdbc:lealone:embed:InMemoryLobTest;user=root;password=;PERSISTENT=false".clone())?
+        assert !conn.persistent && conn.db_name == "InMemoryLobTest"
+
+        let dir = "/tmp/opencode/blood-inmemory-lob-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "in_memory_lob_read.txt".clone())
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str("file-read".clone()).view_of())?
+
+        let db = lealone.db.Database.open("InMemoryLobTest", lealone.common.default_config().with_persistence(false))
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t(a int primary key, v varchar(20), c clob, b blob)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t(a, v) VALUES(1, 'x')")?
+
+        let blob_ps = iml_bytes("blob-ps".clone())
+        let blob_stream = iml_bytes("blob-stream".clone())
+        let blob_api = iml_bytes("blob-api".clone())
+        let blob_file = iml_bytes("file-read".clone())
+
+        // 1. PreparedStatement.setClob via JdbcClob
+        let clob = lealone.client.JdbcClob.new()
+        assert lealone.client.JdbcClob.set_string(mut clob, 1u64, "clob-ps".clone())
+        let ps1 = lealone.client.JdbcPreparedStatement.new("UPDATE t SET c=? WHERE a=1".clone())
+        assert lealone.client.JdbcPreparedStatement.param_count(ps1.clone()) == 1u64
+        assert lealone.client.JdbcPreparedStatement.set_clob(mut ps1, 1u64, clob.clone())
+        let p1: Vec<lealone.common.Value> = Vec.new()
+        p1.push(lealone.common.Value.Text(lealone.client.JdbcClob.to_str(clob.clone())))
+        assert iml_exec_params(mut db, mut s, "UPDATE t SET c=? WHERE a=1", p1)? == 1u64
+        assert iml_first_text(mut db, mut s, "SELECT c FROM t WHERE a=1")? == "clob-ps"
+
+        // 2. PreparedStatement.setCharacterStream
+        let ps2 = lealone.client.JdbcPreparedStatement.new("UPDATE t SET c=? WHERE a=1".clone())
+        assert lealone.client.JdbcPreparedStatement.set_character_stream(mut ps2, 1u64, "clob-stream".clone())
+        let p2: Vec<lealone.common.Value> = Vec.new()
+        p2.push(lealone.common.Value.Text("clob-stream".clone()))
+        assert iml_exec_params(mut db, mut s, "UPDATE t SET c=? WHERE a=1", p2)? == 1u64
+        assert iml_first_text(mut db, mut s, "SELECT c FROM t WHERE a=1")? == "clob-stream"
+
+        // 3. PreparedStatement.setBlob
+        let blob = lealone.client.JdbcBlob.new()
+        assert lealone.client.JdbcBlob.set_bytes(mut blob, 1u64, blob_ps.clone())
+        assert lealone.client.JdbcBlob.length(blob.clone()) == blob_ps.len()
+        let ps3 = lealone.client.JdbcPreparedStatement.new("UPDATE t SET b=? WHERE a=1".clone())
+        assert lealone.client.JdbcPreparedStatement.set_blob(mut ps3, 1u64, blob.clone())
+        let p3: Vec<lealone.common.Value> = Vec.new()
+        p3.push(lealone.common.Value.Bytes(lealone.client.JdbcBlob.to_bytes(blob.clone())))
+        assert iml_exec_params(mut db, mut s, "UPDATE t SET b=? WHERE a=1", p3)? == 1u64
+        assert iml_bytes_eq(blob_ps.clone(), iml_first_bytes(mut db, mut s, "SELECT b FROM t WHERE a=1")?)
+
+        // 4. PreparedStatement.setBinaryStream
+        let ps4 = lealone.client.JdbcPreparedStatement.new("UPDATE t SET b=? WHERE a=1".clone())
+        assert lealone.client.JdbcPreparedStatement.set_binary_stream(mut ps4, 1u64, blob_stream.clone())
+        let p4: Vec<lealone.common.Value> = Vec.new()
+        p4.push(lealone.common.Value.Bytes(blob_stream.clone()))
+        assert iml_exec_params(mut db, mut s, "UPDATE t SET b=? WHERE a=1", p4)? == 1u64
+        assert iml_bytes_eq(blob_stream.clone(), iml_first_bytes(mut db, mut s, "SELECT b FROM t WHERE a=1")?)
+
+        // 5. Connection.createClob() + setString
+        let clob_api = lealone.client.JdbcConnection.create_clob(conn.clone())
+        assert lealone.client.JdbcClob.set_string(mut clob_api, 1u64, "clob-api".clone())
+        let p5: Vec<lealone.common.Value> = Vec.new()
+        p5.push(lealone.common.Value.Text(lealone.client.JdbcClob.to_str(clob_api.clone())))
+        assert iml_exec_params(mut db, mut s, "UPDATE t SET c=? WHERE a=1", p5)? == 1u64
+        assert iml_first_text(mut db, mut s, "SELECT c FROM t WHERE a=1")? == "clob-api"
+
+        // 6. Connection.createBlob() + setBytes
+        let blob_api_obj = lealone.client.JdbcConnection.create_blob(conn.clone())
+        assert lealone.client.JdbcBlob.set_bytes(mut blob_api_obj, 1u64, blob_api.clone())
+        let p6: Vec<lealone.common.Value> = Vec.new()
+        p6.push(lealone.common.Value.Bytes(lealone.client.JdbcBlob.to_bytes(blob_api_obj.clone())))
+        assert iml_exec_params(mut db, mut s, "UPDATE t SET b=? WHERE a=1", p6)? == 1u64
+        assert iml_bytes_eq(blob_api.clone(), iml_first_bytes(mut db, mut s, "SELECT b FROM t WHERE a=1")?)
+
+        // 7-9. Reader/Clob/ResultSet-returning function equivalents on in-memory DB
+        assert iml_first_text(mut db, mut s, "SELECT v FROM t WHERE a=1")? == "x"
+        assert iml_first_text(mut db, mut s, "SELECT CAST('clob-obj' AS CLOB) FROM t WHERE a=1")? == "clob-obj"
+        assert iml_first_text(mut db, mut s, "SELECT * FROM (SELECT CAST('clob-rs' AS CLOB) AS c FROM t WHERE a=1) q")? == "clob-rs"
+
+        // 10. FILE_READ BLOB (one arg) and CLOB/text (two args) forms
+        assert iml_bytes_eq(blob_file.clone(), iml_first_bytes(mut db, mut s, "SELECT FILE_READ('${file}')")?)
+        assert iml_first_text(mut db, mut s, "SELECT FILE_READ('${file}', 'UTF-8')")? == "file-read"
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

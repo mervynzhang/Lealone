@@ -1,0 +1,78 @@
+/// Client-side trace levels and SQL execution tracing.
+namespace lealone.client;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum TraceLevel {
+    Off,
+    Error,
+    Info,
+    Debug,
+}
+
+fn tl_rank(l: TraceLevel) -> u64 {
+    match l {
+        TraceLevel.Off => 0u64,
+        TraceLevel.Error => 1u64,
+        TraceLevel.Info => 2u64,
+        TraceLevel.Debug => 3u64,
+    }
+}
+
+pub struct TraceSystem {
+    priv level: TraceLevel,
+    priv entries: Vec<str>,
+}
+
+pub fn TraceSystem.new(level: TraceLevel) -> TraceSystem {
+    TraceSystem { level, entries: Vec.new() }
+}
+
+pub fn TraceSystem.DEBUG() -> TraceLevel { TraceLevel.Debug }
+pub fn TraceSystem.INFO() -> TraceLevel { TraceLevel.Info }
+pub fn TraceSystem.ERROR() -> TraceLevel { TraceLevel.Error }
+pub fn TraceSystem.OFF() -> TraceLevel { TraceLevel.Off }
+
+pub fn TraceSystem.set_level(mut t: TraceSystem, level: TraceLevel) -> () {
+    t.level = level
+}
+
+pub fn TraceSystem.level(t: TraceSystem) -> TraceLevel {
+    t.level
+}
+
+pub fn TraceSystem.enabled(t: TraceSystem, level: TraceLevel) -> bool {
+    if level is TraceLevel.Off { return false }
+    tl_rank(level) <= tl_rank(t.level)
+}
+
+pub fn TraceSystem.log(mut t: TraceSystem, level: TraceLevel, msg: str) -> () {
+    if !(level is TraceLevel.Off) && tl_rank(level) <= tl_rank(t.level) {
+        t.entries.push(msg.clone())
+    }
+}
+
+pub fn TraceSystem.entries(t: TraceSystem) -> Vec<str> {
+    t.entries.clone()
+}
+
+pub fn TraceSystem.count(t: TraceSystem) -> u64 {
+    t.entries.len()
+}
+
+pub fn ClientSession.execute_traced(
+    s: ClientSession,
+    mut trace: TraceSystem,
+    sql: str,
+) -> lealone.net.Response needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    TraceSystem.log(mut trace, TraceLevel.Info, "SQL: ${sql}".clone())
+    let resp = s.execute(sql)?
+    match resp.clone() {
+        .Ok { rows, changes, .. } => {
+            TraceSystem.log(mut trace, TraceLevel.Debug, "OK: rows=${rows.len()} changes=${changes}".clone())
+        },
+        .Error { msg } => {
+            TraceSystem.log(mut trace, TraceLevel.Error, "ERROR: ${msg}".clone())
+        },
+    }
+    resp
+}

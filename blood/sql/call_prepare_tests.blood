@@ -1,0 +1,74 @@
+namespace lealone.sql.tests;
+
+priv fn callp_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "CALL statement query table constructor and scalar" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("call1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ct (id INT, name TEXT, b BOOL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ct VALUES (1, 'a1', true), (2, 'a2', false), (3, 'a3', false)")?
+        let r = lealone.sql.execute(mut db, mut s, "CALL select * from ct where id = 1")?
+        assert r.rows.len() == 1u64 && callp_text(r.clone(), 0u64, 1u64) == "a1"
+        let t = lealone.sql.execute(mut db, mut s, "CALL TABLE(ID INT=(1, 2), NAME VARCHAR=('Hello', 'World'))")?
+        assert t.rows.len() == 2u64 && t.columns[0] == "ID" && t.columns[1] == "NAME"
+        assert callp_text(t.clone(), 0u64, 1u64) == "Hello" && callp_text(t, 1u64, 1u64) == "World"
+        let tm = lealone.sql.execute(mut db, mut s, "CALL CURTIME()")?
+        assert tm.rows.len() == 1u64 && callp_text(tm, 0u64, 0u64).len() > 0u64
+        let ab = lealone.sql.execute(mut db, mut s, "CALL ABS(-100)")?
+        assert ab.rows.len() == 1u64 && callp_text(ab, 0u64, 0u64) == "100"
+        db.close()
+    }
+}
+
+test "PREPARE EXECUTE procedure and DEALLOCATE PLAN" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("prep1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ep (id INT, name TEXT, b BOOL)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX ep_idx ON ep(name)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ep VALUES (1, 'a1', true), (1, 'b1', true), (2, 'a2', false), (2, 'b2', true), (3, 'a3', false), (3, 'b3', true)")?
+        lealone.sql.execute(mut db, mut s, "PREPARE mytest (int, varchar2, boolean) AS INSERT INTO ep(id, name, b) VALUES(?, ?, ?)")?
+        let r1 = lealone.sql.execute(mut db, mut s, "EXECUTE mytest(4, 'b4', true)")?
+        assert r1.changes == 1u64
+        let r2 = lealone.sql.execute(mut db, mut s, "EXECUTE mytest(2+3, 'b5', true)")?
+        assert r2.changes == 1u64
+        let q = lealone.sql.execute(mut db, mut s, "SELECT id FROM ep WHERE name = 'b5'")?
+        assert q.rows.len() == 1u64 && callp_text(q, 0u64, 0u64) == "5"
+        lealone.sql.execute(mut db, mut s, "DEALLOCATE PLAN mytest")?
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "EXECUTE mytest(6, 'b6', true)")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+        db.close()
+    }
+}
+
+test "quick aggregate queries min max count with nullable and indexed columns" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("quickagg1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE qa (f1 INT, f2 INT, f3 INT NOT NULL)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX qa_i1 ON qa(f1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO qa(f1, f2, f3) VALUES (1, 2, 3), (1, 3, 3), (5, 2, 3), (3, 2, 3), (8, 2, 3)")?
+        let c1 = lealone.sql.execute(mut db, mut s, "SELECT count(f1) FROM qa")?
+        assert callp_text(c1, 0u64, 0u64) == "5"
+        let c3 = lealone.sql.execute(mut db, mut s, "SELECT count(f3) FROM qa")?
+        assert callp_text(c3, 0u64, 0u64) == "5"
+        let ca = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM qa")?
+        assert callp_text(ca, 0u64, 0u64) == "5"
+        let mn = lealone.sql.execute(mut db, mut s, "SELECT min(f1) FROM qa")?
+        assert callp_text(mn, 0u64, 0u64) == "1"
+        let mx = lealone.sql.execute(mut db, mut s, "SELECT max(f1) FROM qa")?
+        assert callp_text(mx, 0u64, 0u64) == "8"
+        let mx2 = lealone.sql.execute(mut db, mut s, "SELECT max(f2) FROM qa")?
+        assert callp_text(mx2, 0u64, 0u64) == "3"
+        db.close()
+    }
+}

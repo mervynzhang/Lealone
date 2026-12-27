@@ -1,0 +1,724 @@
+/// Compiled streaming predicate fast path for simple single-table SELECTs.
+namespace lealone.sql;
+
+@derive(std.Copy)
+struct FFNode {
+    pub kind: u8,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+}
+
+fn ff_rank(kind: u8) -> i64 {
+    if kind == 3u8 { 1i64 }
+    else if kind == 4u8 { 2i64 }
+    else if kind == 5u8 { 4i64 }
+    else if kind == 6u8 { 3i64 }
+    else if kind == 7u8 { 6i64 }
+    else { 10i64 }
+}
+
+fn ff_order(mut f: FastFilter, idx: i64) -> i64 {
+    let ni = idx.to_u64()
+    let kind = f.nodes[ni].kind
+    if kind == 0u8 || kind == 1u8 {
+        let ra = ff_order(mut f, f.nodes[ni].a)
+        let rb = ff_order(mut f, f.nodes[ni].b)
+        if ra > rb {
+            let a = f.nodes[ni].a
+            let b = f.nodes[ni].b
+            f.nodes[ni] = FFNode { kind, a: b, b: a, c: f.nodes[ni].c, d: f.nodes[ni].d }
+            return ra + rb + 1i64
+        }
+        return ra + rb + 1i64
+    }
+    if kind == 2u8 {
+        let ra = ff_order(mut f, f.nodes[ni].a)
+        return ra + 1i64
+    }
+    ff_rank(kind)
+}
+
+struct FFConst {
+    pub kind: u8,
+    pub i: i64,
+    pub f: f64,
+    pub s: str,
+    pub v: lealone.common.Value,
+}
+
+struct FFSet {
+    pub total: i64,
+    pub has_null: bool,
+    pub fallback: bool,
+    pub ints: Vec<i64>,
+    pub reals: Vec<f64>,
+    pub strs: Vec<str>,
+    pub vals: Vec<lealone.common.Value>,
+}
+
+pub struct FastFilter {
+    pub nodes: Vec<FFNode>,
+    pub root: i64,
+    pub consts: Vec<FFConst>,
+    pub sets: Vec<FFSet>,
+}
+
+fn ff_node(mut f: FastFilter, kind: u8, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    f.nodes.push(FFNode { kind, a, b, c, d })
+    f.nodes.len().to_i64() - 1i64
+}
+
+fn ff_const_value(move v: lealone.common.Value) -> FFConst {
+    match move v {
+        lealone.common.Value.Null => FFConst { kind: 0u8, i: 0i64, f: 0.0f64, s: "".clone(), v: lealone.common.Value.Null },
+        lealone.common.Value.Int(x) => FFConst { kind: 1u8, i: x, f: x.to_f64(), s: "".clone(), v: lealone.common.Value.Int(x) },
+        lealone.common.Value.Real(x) => FFConst { kind: 2u8, i: 0i64, f: x, s: "".clone(), v: lealone.common.Value.Real(x) },
+        lealone.common.Value.Text(t) => FFConst { kind: 3u8, i: 0i64, f: 0.0f64, s: t.clone(), v: lealone.common.Value.Text(t) },
+        other => FFConst { kind: 4u8, i: 0i64, f: 0.0f64, s: "".clone(), v: other },
+    }
+}
+
+fn ff_add_const(mut f: FastFilter, v: lealone.common.Value) -> i64 {
+    f.consts.push(ff_const_value(v.clone()))
+    f.consts.len().to_i64() - 1i64
+}
+
+fn ff_const_operand(op: Operand, mut f: FastFilter) -> Option<i64> {
+    match op {
+        Operand.Literal { value } => Option.Some(ff_add_const(mut f, value)),
+        Operand.Unary { expr, .. } => {
+            let inner = std.Box.view(expr)
+            match ff_const_operand(inner, mut f) {
+                .Some(idx) => {
+                    let ck = f.consts[idx.to_u64()].kind
+                    let ci = f.consts[idx.to_u64()].i
+                    let cf = f.consts[idx.to_u64()].f
+                    match ck {
+                        1u8 => {
+                            if ci == std.i64.MIN { return Option.None }
+                            Option.Some(ff_add_const(mut f, lealone.common.Value.Int(-ci)))
+                        },
+                        2u8 => {
+                            if cf.is_nan() { return Option.None }
+                            Option.Some(ff_add_const(mut f, lealone.common.Value.Real(-cf)))
+                        },
+                        _ => Option.None,
+                    }
+                },
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn ff_col(rt: lealone.db.RowType, op: Operand) -> Option<u64> {
+    match op {
+        Operand.Column { name } => rt.column_index(name),
+        Operand.QualifiedColumn { name, .. } => rt.column_index(name),
+        _ => Option.None,
+    }
+}
+
+fn ff_cmp_code(op: CompareOp) -> u8 {
+    match op {
+        CompareOp.Eq => 0u8,
+        CompareOp.Ne => 1u8,
+        CompareOp.Lt => 2u8,
+        CompareOp.Le => 3u8,
+        CompareOp.Gt => 4u8,
+        CompareOp.Ge => 5u8,
+    }
+}
+
+fn ff_invert_cmp(op: u8) -> u8 {
+    match op {
+        2u8 => 4u8,
+        3u8 => 5u8,
+        4u8 => 2u8,
+        5u8 => 3u8,
+        _ => op,
+    }
+}
+
+fn ff_set_add(mut s: FFSet, v: lealone.common.Value) {
+    s.total += 1i64
+    if v.is_null() {
+        s.has_null = true
+        return
+    }
+    s.vals.push(v.clone())
+    match v {
+        lealone.common.Value.Int(x) => s.ints.push(x),
+        lealone.common.Value.Real(x) => s.reals.push(x),
+        lealone.common.Value.Text(t) => s.strs.push(t.clone()),
+        _ => { s.fallback = true },
+    }
+}
+
+fn ff_set_finish(mut s: FFSet) {
+    if !s.fallback {
+        s.ints.sort()
+        s.reals.sort()
+        s.strs.sort()
+    }
+}
+
+fn ff_add_set(mut f: FastFilter, vals: Vec<lealone.common.Value>) -> i64 {
+    let s = FFSet {
+        total: 0i64,
+        has_null: false,
+        fallback: false,
+        ints: Vec.new(),
+        reals: Vec.new(),
+        strs: Vec.new(),
+        vals: Vec.new(),
+    }
+    for i in 0..vals.len() {
+        ff_set_add(mut s, vals[i].clone())
+    }
+    ff_set_finish(mut s)
+    f.sets.push(s)
+    f.sets.len().to_i64() - 1i64
+}
+
+fn ff_compile_expr(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    rt: lealone.db.RowType,
+    e: Expr,
+    mut f: FastFilter,
+) -> Option<i64> needs { std.sys.Fs } {
+    match e {
+        Expr.And { left, right } => {
+            let l = match ff_compile_expr(mut db, tx, rt, left, mut f) { .Some(x) => x, .None => return Option.None }
+            let r = match ff_compile_expr(mut db, tx, rt, right, mut f) { .Some(x) => x, .None => return Option.None }
+            Option.Some(ff_node(mut f, 0u8, l, r, 0i64, 0i64))
+        },
+        Expr.Or { left, right } => {
+            let l = match ff_compile_expr(mut db, tx, rt, left, mut f) { .Some(x) => x, .None => return Option.None }
+            let r = match ff_compile_expr(mut db, tx, rt, right, mut f) { .Some(x) => x, .None => return Option.None }
+            Option.Some(ff_node(mut f, 1u8, l, r, 0i64, 0i64))
+        },
+        Expr.Not { expr } => {
+            let x = match ff_compile_expr(mut db, tx, rt, expr, mut f) { .Some(v) => v, .None => return Option.None }
+            Option.Some(ff_node(mut f, 2u8, x, 0i64, 0i64, 0i64))
+        },
+        Expr.IsNull { left, negated } => {
+            if negated { return Option.None }
+            match ff_col(rt, left) {
+                .Some(ci) => Option.Some(ff_node(mut f, 3u8, ci.to_i64(), 0i64, 0i64, 0i64)),
+                .None => Option.None,
+            }
+        },
+        Expr.Compare { left, op, right } => {
+            let code = ff_cmp_code(op).to_i64()
+            match ff_col(rt, left) {
+                .Some(ci) => match ff_const_operand(right, mut f) {
+                    .Some(k) => Option.Some(ff_node(mut f, 4u8, ci.to_i64(), code, k, 0i64)),
+                    .None => match ff_col(rt, right) {
+                        .Some(ci2) => Option.Some(ff_node(mut f, 5u8, ci.to_i64(), code, ci2.to_i64(), 0i64)),
+                        .None => Option.None,
+                    },
+                },
+                .None => match ff_const_operand(left, mut f) {
+                    .Some(k) => match ff_col(rt, right) {
+                        .Some(ci) => Option.Some(ff_node(mut f, 4u8, ci.to_i64(), ff_invert_cmp(code.to_u8()).to_i64(), k, 0i64)),
+                        .None => Option.None,
+                    },
+                    .None => Option.None,
+                },
+            }
+        },
+        Expr.Between { left, low, high, negated } => {
+            match ff_col(rt, left) {
+                .Some(ci) => {
+                    let lo = match ff_const_operand(low, mut f) { .Some(k) => k, .None => return Option.None }
+                    let hi = match ff_const_operand(high, mut f) { .Some(k) => k, .None => return Option.None }
+                    Option.Some(ff_node(mut f, 6u8, ci.to_i64(), lo, hi, if negated { 1i64 } else { 0i64 }))
+                },
+                .None => Option.None,
+            }
+        },
+        Expr.InList { left, values, negated } => {
+            match ff_col(rt, left) {
+                .Some(ci) => {
+                    let consts: Vec<lealone.common.Value> = Vec.with_capacity(values.len())
+                    for i in 0..values.len() {
+                        let k = match ff_const_operand(values[i].clone(), mut f) { .Some(x) => x, .None => return Option.None }
+                        consts.push(f.consts[k.to_u64()].v.clone())
+                    }
+                    let si = ff_add_set(mut f, consts)
+                    Option.Some(ff_node(mut f, 7u8, ci.to_i64(), si, if negated { 1i64 } else { 0i64 }, 0i64))
+                },
+                .None => Option.None,
+            }
+        },
+        Expr.InSubquery { left, query, negated } => {
+            match ff_col(rt, left) {
+                .Some(ci) => {
+                    let q = std.Box.get(query).clone()
+                    let inner = try { stmt_is_inner_scoped(db, q.clone(), Vec.new(), Vec.new())? } catch { _ => return Option.None }
+                    if !inner { return Option.None }
+                    let vals: Vec<lealone.common.Value> = try { subq_query_values(mut db, tx, q, "IN subquery must return one column")? } catch { _ => return Option.None }
+                    let si = ff_add_set(mut f, vals)
+                    Option.Some(ff_node(mut f, 7u8, ci.to_i64(), si, if negated { 1i64 } else { 0i64 }, 0i64))
+                },
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+@inline
+fn ff_cmp_bool(cmp: i64, op: i64) -> i64 {
+    let ok = if op == 0i64 { cmp == 0i64 }
+        else if op == 1i64 { cmp != 0i64 }
+        else if op == 2i64 { cmp < 0i64 }
+        else if op == 3i64 { cmp <= 0i64 }
+        else if op == 4i64 { cmp > 0i64 }
+        else { cmp >= 0i64 }
+    if ok { 1i64 } else { 0i64 }
+}
+
+fn ff_cmp_fallback(cell: lealone.common.Value, c: FFConst, op: i64) -> i64 {
+    let cmp = compare_nonnull(cell.clone(), c.v.clone())
+    ff_cmp_bool(cmp, op)
+}
+
+@inline
+fn ff_cmp_cell_const(cell: lealone.common.Value, c: FFConst, op: i64) -> i64 {
+    if cell.is_null() { return -1i64 }
+    if c.kind == 0u8 { return -1i64 }
+    if cell is lealone.common.Value.Int(x) {
+        if c.kind == 1u8 { return ff_cmp_bool(cmp_i64(x, c.i), op) }
+        if c.kind == 2u8 { return ff_cmp_bool(cmp_f64(x.to_f64(), c.f), op) }
+        if c.kind == 3u8 { return ff_cmp_fallback(cell, c, op) }
+        return ff_cmp_fallback(cell, c, op)
+    }
+    if cell is lealone.common.Value.Real(x) {
+        if c.kind == 2u8 { return ff_cmp_bool(cmp_f64(x, c.f), op) }
+        if c.kind == 1u8 { return ff_cmp_bool(cmp_f64(x, c.i.to_f64()), op) }
+        return ff_cmp_fallback(cell, c, op)
+    }
+    if cell is lealone.common.Value.Text(xs) {
+        if c.kind == 3u8 { return ff_cmp_bool(text_cmp_ascii(xs, c.s), op) }
+        return ff_cmp_fallback(cell, c, op)
+    }
+    ff_cmp_fallback(cell, c, op)
+}
+
+@inline
+fn ff_contains_i64(xs: Vec<i64>, x: i64) -> bool {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == x { return true }
+        if v < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+@inline
+fn ff_contains_f64(xs: Vec<f64>, x: f64) -> bool {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == x { return true }
+        if v < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+fn ff_contains_str(xs: Vec<str>, x: str) -> bool {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = text_cmp_ascii(xs[mid], x)
+        if c == 0i64 { return true }
+        if c < 0i64 { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+fn ff_set_contains(s: FFSet, cell: lealone.common.Value) -> bool {
+    if s.fallback {
+        for i in 0..s.vals.len() {
+            if compare_nonnull(cell.clone(), s.vals[i].clone()) == 0i64 { return true }
+        }
+        return false
+    }
+    if cell is lealone.common.Value.Int(x) {
+        if s.ints.len() > 0u64 && ff_contains_i64(s.ints, x) { return true }
+        if s.reals.len() > 0u64 && ff_contains_f64(s.reals, x.to_f64()) { return true }
+        return false
+    }
+    if cell is lealone.common.Value.Real(x) {
+        if s.reals.len() > 0u64 && ff_contains_f64(s.reals, x) { return true }
+        if s.ints.len() > 0u64 && x >= -9.0e18f64 && x <= 9.0e18f64 {
+            let y = x.to_i64()
+            if ff_contains_i64(s.ints, y) && y.to_f64() == x { return true }
+            let y1 = y - 1i64
+            if ff_contains_i64(s.ints, y1) && y1.to_f64() == x { return true }
+            let y2 = y + 1i64
+            if ff_contains_i64(s.ints, y2) && y2.to_f64() == x { return true }
+        }
+        return false
+    }
+    if cell is lealone.common.Value.Text(xs) {
+        return s.strs.len() > 0u64 && ff_contains_str(s.strs, xs)
+    }
+    false
+}
+
+fn ff_eval(f: FastFilter, cells: [lealone.common.Value], idx: i64) -> i64 {
+    let ni = idx.to_u64()
+    let kind = f.nodes[ni].kind
+    if kind == 8u8 { return 1i64 }
+    if kind == 0u8 {
+        let a = ff_eval(f, cells, f.nodes[ni].a)
+        if a == 0i64 { return 0i64 }
+        let b = ff_eval(f, cells, f.nodes[ni].b)
+        if b == 0i64 { return 0i64 }
+        if a == 1i64 && b == 1i64 { return 1i64 }
+        return -1i64
+    }
+    if kind == 1u8 {
+        let a = ff_eval(f, cells, f.nodes[ni].a)
+        if a == 1i64 { return 1i64 }
+        let b = ff_eval(f, cells, f.nodes[ni].b)
+        if b == 1i64 { return 1i64 }
+        if a == 0i64 && b == 0i64 { return 0i64 }
+        return -1i64
+    }
+    if kind == 2u8 {
+        let a = ff_eval(f, cells, f.nodes[ni].a)
+        if a < 0i64 { return -1i64 }
+        return 1i64 - a
+    }
+    if kind == 3u8 {
+        let ci = f.nodes[ni].a.to_u64()
+        if ci >= cells.len() { return 0i64 }
+        return if cells[ci].is_null() { 1i64 } else { 0i64 }
+    }
+    if kind == 4u8 {
+        let ci = f.nodes[ni].a.to_u64()
+        if ci >= cells.len() { return -1i64 }
+        let cidx = f.nodes[ni].c.to_u64()
+        return ff_cmp_cell_const(cells[ci], f.consts[cidx], f.nodes[ni].b)
+    }
+    if kind == 5u8 {
+        let ci = f.nodes[ni].a.to_u64()
+        let cj = f.nodes[ni].c.to_u64()
+        if ci >= cells.len() || cj >= cells.len() { return -1i64 }
+        let a = cells[ci]
+        let b = cells[cj]
+        if a.is_null() || b.is_null() { return -1i64 }
+        return ff_cmp_bool(compare_nonnull(a, b), f.nodes[ni].b)
+    }
+    if kind == 6u8 {
+        let ci = f.nodes[ni].a.to_u64()
+        if ci >= cells.len() { return -1i64 }
+        let cell = cells[ci]
+        if cell.is_null() { return -1i64 }
+        let lo = f.consts[f.nodes[ni].b.to_u64()]
+        let hi = f.consts[f.nodes[ni].c.to_u64()]
+        let ge = if lo.kind == 0u8 { -1i64 } else { ff_cmp_cell_const(cell, lo, 5i64) }
+        let le = if hi.kind == 0u8 { -1i64 } else { ff_cmp_cell_const(cell, hi, 3i64) }
+        let matched = if ge == 0i64 || le == 0i64 { 0i64 }
+            else if ge == 1i64 && le == 1i64 { 1i64 }
+            else { -1i64 }
+        if f.nodes[ni].d != 0i64 {
+            if matched < 0i64 { return -1i64 }
+            return 1i64 - matched
+        }
+        return matched
+    }
+    if kind == 7u8 {
+        let s = f.sets[f.nodes[ni].b.to_u64()]
+        let neg = f.nodes[ni].c != 0i64
+        if s.total == 0i64 {
+            return if neg { 1i64 } else { 0i64 }
+        }
+        let ci = f.nodes[ni].a.to_u64()
+        if ci >= cells.len() { return -1i64 }
+        let cell = cells[ci]
+        if cell.is_null() { return -1i64 }
+        if ff_set_contains(s, cell) {
+            return if neg { 0i64 } else { 1i64 }
+        }
+        if s.has_null { return -1i64 }
+        return if neg { 1i64 } else { 0i64 }
+    }
+    -1i64
+}
+
+fn ff_collect_and_eq(f: FastFilter, idx: i64, mut out: Vec<i64>) {
+    let ni = idx.to_u64()
+    let kind = f.nodes[ni].kind
+    if kind == 0u8 {
+        ff_collect_and_eq(f, f.nodes[ni].a, mut out)
+        ff_collect_and_eq(f, f.nodes[ni].b, mut out)
+        return
+    }
+    if kind == 4u8 && f.nodes[ni].b == 0i64 {
+        let k = f.consts[f.nodes[ni].c.to_u64()].kind
+        if k != 0u8 {
+            out.push(idx)
+        }
+    }
+}
+
+fn ff_project_rows(
+    f: FastFilter,
+    root: i64,
+    rows: Vec<lealone.db.Row>,
+    cols: Vec<u64>,
+    out_cols: Vec<str>,
+    out_types: Vec<str>,
+) -> QueryResult {
+    let out: Vec<lealone.db.Row> = Vec.new()
+    let ncols = cols.len()
+    for i in 0..rows.len() {
+        let cells = rows[i].values.view_of()
+        if ff_eval(f, cells, root) == 1i64 {
+            let rv: Vec<lealone.common.Value> = Vec.with_capacity(ncols)
+            for j in 0..ncols {
+                let ci = cols[j]
+                if ci < cells.len() {
+                    rv.push(cells[ci].clone())
+                } else {
+                    rv.push(lealone.common.Value.Null)
+                }
+            }
+            out.push(lealone.db.Row.new_move(rv))
+        }
+    }
+    QueryResult { columns: out_cols.clone(), rows: out, column_types: out_types.clone(), changes: 0u64 }
+}
+
+fn ff_eval_proj_row(
+    rt: lealone.db.RowType,
+    row: lealone.db.Row,
+    ops: Vec<Operand>,
+) -> lealone.db.Row fails { lealone.common.DbError } {
+    let vals: Vec<lealone.common.Value> = Vec.with_capacity(ops.len())
+    for j in 0..ops.len() {
+        vals.push(operand_value_row(rt, row, ops[j])?)
+    }
+    lealone.db.Row.new_move(vals)
+}
+
+fn ff_project_rows_ops(
+    f: FastFilter,
+    root: i64,
+    rows: Vec<lealone.db.Row>,
+    rt: lealone.db.RowType,
+    ops: Vec<Operand>,
+    out_cols: Vec<str>,
+    out_types: Vec<str>,
+) -> QueryResult fails { lealone.common.DbError } {
+    let out: Vec<lealone.db.Row> = Vec.new()
+    for i in 0..rows.len() {
+        if ff_eval(f, rows[i].values.view_of(), root) == 1i64 {
+            out.push(ff_eval_proj_row(rt, rows[i], ops)?)
+        }
+    }
+    QueryResult { columns: out_cols.clone(), rows: out, column_types: out_types.clone(), changes: 0u64 }
+}
+
+pub fn try_fast_filter_scan(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    tid: u64,
+    rt: lealone.db.RowType,
+    filter: Option<Expr>,
+    items: Vec<SelectItem>,
+    order_by: Vec<OrderSpec>,
+    distinct: bool,
+) -> Option<QueryResult> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if lealone.db.RowType.has_enum_columns(rt.clone()) { return Option.None }
+    let out_cols: Vec<str> = Vec.new()
+    let out_types: Vec<str> = Vec.new()
+    let cols: Vec<u64> = Vec.new()
+    let ops: Vec<Operand> = Vec.new()
+    let all_direct = true
+    for i in 0..items.len() {
+        match items[i].clone() {
+            SelectItem.Column { name, alias } => match rt.column_index(name.clone()) {
+                .Some(ci) => {
+                    let out_name = match alias { .Some(a) => a, .None => name.clone() }
+                    out_cols.push(out_name)
+                    out_types.push(result_column_type(rt.clone(), name.clone()))
+                    cols.push(ci)
+                    ops.push(Operand.Column { name })
+                },
+                .None => return Option.None,
+            },
+            SelectItem.QualifiedColumn { table: _, name, alias } => match rt.column_index(name.clone()) {
+                .Some(ci) => {
+                    let out_name = match alias { .Some(a) => a, .None => name.clone() }
+                    out_cols.push(out_name)
+                    out_types.push(result_column_type(rt.clone(), name.clone()))
+                    cols.push(ci)
+                    ops.push(Operand.Column { name })
+                },
+                .None => return Option.None,
+            },
+            SelectItem.Star => {
+                for ci in 0..rt.columns.len() {
+                    let cname = rt.columns[ci].name.clone()
+                    if cname.starts_with("__subq_") || cname == "__hidden_rowid__" { continue }
+                    out_cols.push(cname.clone())
+                    out_types.push(result_column_type(rt.clone(), cname.clone()))
+                    cols.push(ci)
+                    ops.push(Operand.Column { name: cname })
+                }
+            },
+            SelectItem.Expr { expr, alias } => {
+                if operand_has_agg(expr) || operand_has_subquery(expr) { return Option.None }
+                all_direct = false
+                let out_name = match alias { .Some(a) => a, .None => operand_display(expr) }
+                out_cols.push(out_name)
+                out_types.push(operand_type_label(rt.clone(), expr))
+                cols.push(u64.MAX)
+                ops.push(expr)
+            },
+            _ => return Option.None,
+        }
+    }
+    if cols.len() == 0u64 { return Option.None }
+    let order_specs: Vec<(u64, bool)> = Vec.new()
+    for oi in 0..order_by.len() {
+        let spec = order_by[oi].clone()
+        let found_idx = 0u64
+        let found = false
+        match ordinal_position(spec.column.clone()) {
+            .Some(pos) => {
+                if pos == 0u64 || pos > out_cols.len() { return Option.None }
+                found_idx = pos - 1u64
+                found = true
+            },
+            .None => {
+                for j in 0..out_cols.len() {
+                    if out_cols[j] == spec.column {
+                        found_idx = j
+                        found = true
+                    }
+                }
+            },
+        }
+        if !found { return Option.None }
+        order_specs.push((found_idx, spec.descending))
+    }
+    let f = FastFilter { nodes: Vec.new(), root: -1i64, consts: Vec.new(), sets: Vec.new() }
+    let mut_root = -1i64
+    match filter {
+        .Some(fe) => {
+            mut_root = match ff_compile_expr(mut db, tx, rt.clone(), fe, mut f) { .Some(r) => r, .None => return Option.None }
+        },
+        .None => {
+            mut_root = ff_node(mut f, 8u8, 0i64, 0i64, 0i64, 0i64)
+        },
+    }
+    let root = mut_root
+    let _ = ff_order(mut f, root)
+    let eq_candidates: Vec<i64> = Vec.new()
+    if filter is .Some(_) { ff_collect_and_eq(f, root, mut eq_candidates) }
+    if eq_candidates.len() > 0u64 {
+        let idxs = db.table_indexes(tid)?
+        let pks = rt.primary_key_indices()
+        for ci_eq in 0..eq_candidates.len() {
+            let node = f.nodes[eq_candidates[ci_eq].to_u64()]
+            let col_idx = node.a.to_u64()
+            if col_idx >= rt.columns.len() { continue }
+            let col = rt.columns[col_idx].clone()
+            if spec_is_enum(col.type_spec.clone()) { continue }
+            let kval = f.consts[node.c.to_u64()]
+            if kval.kind == 0u8 { continue }
+            let val = kval.v.clone()
+            if !index_literal_kind_ok(col.clone(), val.clone()) { continue }
+            let is_pk = pks.len() == 1u64 && pks[0] == col_idx
+            let mut_done = false
+            let eq_rows: Vec<lealone.db.Row> = Vec.new()
+            if is_pk {
+                match db.get(tx, tid, val.clone())? {
+                    .Some(r) => eq_rows.push(r),
+                    .None => {},
+                }
+                mut_done = true
+            } else {
+                for ii in 0..idxs.len() {
+                    let idx = idxs[ii].clone()
+                    if idx.columns.len() == 1u64 && idx.columns[0] == col_idx {
+                        let rs = db.scan_index_equal(tx, tid, idx, val.clone())?
+                        for ri in 0..rs.len() { eq_rows.push(rs[ri].clone()) }
+                        mut_done = true
+                        break
+                    }
+                }
+            }
+            if mut_done {
+                let qr = if all_direct {
+                    ff_project_rows(f, root, eq_rows, cols, out_cols.clone(), out_types.clone())
+                } else {
+                    ff_project_rows_ops(f, root, eq_rows, rt, ops, out_cols.clone(), out_types.clone())?
+                };
+                let rr = if distinct { distinct_rows(qr.rows) } else { qr.rows }
+                let final_rows = if order_specs.len() > 0u64 { sort_rows_by_specs(rr, order_specs) } else { rr }
+                return Option.Some(QueryResult { columns: out_cols, rows: final_rows, column_types: out_types, changes: 0u64 })
+            }
+        }
+    }
+    let tmap = db.table_map_handle(tid)?
+    let rows: Vec<lealone.db.Row> = Vec.new()
+    let proj_err: Option<lealone.common.DbError> = Option.None
+    let ncols = cols.len()
+    db.engine.for_each_visible_ref(tx, tmap, |row_val: lealone.common.Value| {
+        if row_val is lealone.common.Value.Array(cells) {
+            if ff_eval(f, cells, root) == 1i64 {
+                if all_direct {
+                    let rv: Vec<lealone.common.Value> = Vec.with_capacity(ncols)
+                    for i in 0..ncols {
+                        let ci = cols[i]
+                        if ci < cells.len() {
+                            rv.push(cells[ci].clone())
+                        } else {
+                            rv.push(lealone.common.Value.Null)
+                        }
+                    }
+                    rows.push(lealone.db.Row.new_move(rv))
+                } else if proj_err is .None {
+                    let full: Vec<lealone.common.Value> = Vec.with_capacity(cells.len())
+                    for k in 0..cells.len() { full.push(cells[k].clone()) }
+                    let frow = lealone.db.Row.new_move(full)
+                    let _ = try {
+                        let prow = ff_eval_proj_row(rt, frow, ops)?
+                        rows.push(prow)
+                        0u8
+                    } catch {
+                        err => {
+                            proj_err = Option.Some(err)
+                            0u8
+                        }
+                    }
+                }
+            }
+        }
+    })
+    match proj_err {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    let rr = if distinct { distinct_rows(rows) } else { rows }
+    let final_rows = if order_specs.len() > 0u64 { sort_rows_by_specs(rr, order_specs) } else { rr }
+    Option.Some(QueryResult { columns: out_cols, rows: final_rows, column_types: out_types, changes: 0u64 })
+}

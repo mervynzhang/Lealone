@@ -1,0 +1,152 @@
+namespace lealone.sql.tests;
+
+test "CREATE DOMAIN TYPE DATATYPE and built-in override rules" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("udt1", lealone.common.default_config())
+        let s = db.create_session()
+        // DOMAIN / TYPE / DATATYPE are all aliases for the same user data type DDL.
+        lealone.sql.execute(mut db, mut s, "CREATE DOMAIN IF NOT EXISTS EMAIL AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+        let d = match db.find_user_type("EMAIL".clone()) { .Some(u) => u, .None => { assert false; lealone.db.UserTypeDef { name: "".clone(), kind: lealone.db.ColumnKind.Text, type_spec: "".clone(), check_expr: Option.None } } }
+        assert d.kind is lealone.db.ColumnKind.Text
+        assert d.type_spec.contains("VARCHAR") && d.type_spec.contains("255")
+        match d.check_expr {
+            .Some(ce) => assert ce.contains("POSITION") && ce.contains("VALUE"),
+            .None => assert false,
+        }
+        lealone.sql.execute(mut db, mut s, "DROP DOMAIN EMAIL")?
+        assert db.find_user_type("EMAIL".clone()) is .None
+        lealone.sql.execute(mut db, mut s, "CREATE TYPE IF NOT EXISTS EMAIL AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+        assert db.find_user_type("EMAIL".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "DROP TYPE EMAIL")?
+        assert db.find_user_type("EMAIL".clone()) is .None
+        lealone.sql.execute(mut db, mut s, "CREATE DATATYPE IF NOT EXISTS EMAIL AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+        assert db.find_user_type("EMAIL".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "DROP DATATYPE EMAIL")?
+        assert db.find_user_type("EMAIL".clone()) is .None
+        // Hidden built-in alias INT can be overridden by a user data type.
+        lealone.sql.execute(mut db, mut s, "CREATE DATATYPE IF NOT EXISTS int AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+        assert db.find_user_type("INT".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "DROP DATATYPE int")?
+        assert db.find_user_type("INT".clone()) is .None
+        // Canonical built-in type INTEGER cannot be overridden even with IF NOT EXISTS.
+        let msg = try {
+            lealone.sql.execute(mut db, mut s, "CREATE DATATYPE IF NOT EXISTS integer AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+            "".clone()
+        } catch {
+            err => lealone.common.DbError.message(err),
+        }
+        assert msg.contains("user data type")
+        db.close()
+    }
+}
+
+test "user data type duplicate drop errors persistence and rollback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-udt-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("udt2", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE DOMAIN EMAIL AS VARCHAR(64) CHECK (POSITION('@', VALUE) > 1)")?
+        // IF NOT EXISTS is a no-op for existing user type; plain duplicate fails.
+        lealone.sql.execute(mut db, mut s, "CREATE DOMAIN IF NOT EXISTS EMAIL AS VARCHAR(32)")?
+        assert db.user_type_count() == 1u64
+        let dup = try { lealone.sql.execute(mut db, mut s, "CREATE DOMAIN EMAIL AS VARCHAR(32)")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert dup
+        let miss = try { lealone.sql.execute(mut db, mut s, "DROP DOMAIN NOPE")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert miss
+        lealone.sql.execute(mut db, mut s, "DROP DOMAIN IF EXISTS NOPE")?
+        // Transaction rollback restores created/dropped user type metadata.
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE DOMAIN TEMP_TYPE AS INT")?
+        lealone.sql.execute(mut db, mut s, "DROP DOMAIN EMAIL")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert db.find_user_type("EMAIL".clone()) is .Some(_)
+        assert db.find_user_type("TEMP_TYPE".clone()) is .None
+        db.close_session(mut s)
+        db.close()
+        // Persisted user type survives reopen.
+        let db2 = lealone.db.Database.open_persistent("udt2", cfg.clone())?
+        let e2 = match db2.find_user_type("EMAIL".clone()) { .Some(u) => u, .None => { assert false; lealone.db.UserTypeDef { name: "".clone(), kind: lealone.db.ColumnKind.Int, type_spec: "".clone(), check_expr: Option.None } } }
+        assert e2.type_spec.contains("VARCHAR") && e2.type_spec.contains("64")
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "DROP DOMAIN EMAIL")?
+        db2.close_session(mut s2)
+        db2.close()
+        let db3 = lealone.db.Database.open_persistent("udt2", cfg)?
+        assert db3.find_user_type("EMAIL".clone()) is .None
+        db3.close()
+    }
+}
+
+priv fn ut_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "user-defined types in CREATE TABLE with CHECK enforcement" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("udt_use1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE DOMAIN EMAIL AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE contacts (id INT PRIMARY KEY, email EMAIL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO contacts VALUES (1, 'a@example.com')")?
+        let ok = lealone.sql.execute(mut db, mut s, "SELECT email FROM contacts WHERE id = 1")?
+        assert ut_text(ok, 0u64, 0u64) == "a@example.com"
+        let bad_ins = try { lealone.sql.execute(mut db, mut s, "INSERT INTO contacts VALUES (2, 'invalid')")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert bad_ins
+        let bad_upd = try { lealone.sql.execute(mut db, mut s, "UPDATE contacts SET email = 'nope' WHERE id = 1")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert bad_upd
+        // Combine user type CHECK with an inline column CHECK.
+        lealone.sql.execute(mut db, mut s, "CREATE TYPE CODE AS VARCHAR(10) CHECK (LENGTH(VALUE) >= 3)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, code CODE CHECK (code <> 'bad'))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (1, 'good')")?
+        let bad_len = try { lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (2, 'ab')")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        let bad_inline = try { lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (3, 'bad')")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert bad_len && bad_inline
+        // Unknown column type still fails at CREATE TABLE.
+        let bad_type = try { lealone.sql.execute(mut db, mut s, "CREATE TABLE badt (x NO_SUCH_TYPE)")?; false } catch { _ => true }
+        assert bad_type
+        db.close()
+    }
+}
+
+test "user type table CHECK survives reopen and information_schema metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-udt-use-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("udt_use2", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE DOMAIN EMAIL AS VARCHAR(255) CHECK (POSITION('@', VALUE) > 1)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE contacts (id INT PRIMARY KEY, email EMAIL)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE plain (id INT PRIMARY KEY, v INT UNIQUE)")?
+        lealone.sql.execute(mut db, mut s, "COMMENT ON TABLE contacts IS 'contact table'")?
+        // information_schema user types / columns / constraints / comments
+        let utc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.user_types WHERE type_name = 'EMAIL'")?
+        assert ut_text(utc, 0u64, 0u64) == "1"
+        let utr = lealone.sql.execute(mut db, mut s, "SELECT kind, type_spec, check_expr FROM information_schema.user_types WHERE type_name = 'EMAIL'")?
+        assert ut_text(utr.clone(), 0u64, 0u64) == "TEXT"
+        assert ut_text(utr.clone(), 0u64, 1u64).contains("VARCHAR")
+        assert ut_text(utr, 0u64, 2u64).contains("POSITION")
+        let utd = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.domains WHERE type_name = 'EMAIL'")?
+        assert ut_text(utd, 0u64, 0u64) == "1"
+        let colr = lealone.sql.execute(mut db, mut s, "SELECT type_spec, check_expr FROM information_schema.columns WHERE table_name = 'contacts' AND column_name = 'email'")?
+        assert ut_text(colr.clone(), 0u64, 0u64) == "EMAIL"
+        assert ut_text(colr, 0u64, 1u64).contains("POSITION") && ut_text(colr, 0u64, 1u64).contains("email")
+        let cc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.constraints WHERE table_name = 'contacts' AND constraint_type = 'CHECK'")?
+        assert ut_text(cc, 0u64, 0u64) == "1"
+        let pk = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.constraints WHERE table_name = 'contacts' AND constraint_type = 'PRIMARY KEY'")?
+        assert ut_text(pk, 0u64, 0u64) == "1"
+        let uq = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.constraints WHERE table_name = 'plain' AND constraint_type = 'UNIQUE'")?
+        assert ut_text(uq, 0u64, 0u64) == "1"
+        let cm = lealone.sql.execute(mut db, mut s, "SELECT comment FROM information_schema.comments WHERE object_type = 'TABLE' AND object_name = 'contacts'")?
+        assert cm.rows.len() == 1u64 && ut_text(cm, 0u64, 0u64) == "contact table"
+        db.close_session(mut s)
+        db.close()
+        // Reopened table still enforces user type CHECK.
+        let db2 = lealone.db.Database.open_persistent("udt_use2", cfg)?
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "INSERT INTO contacts VALUES (10, 'x@y.z')")?
+        let bad = try { lealone.sql.execute(mut db2, mut s2, "INSERT INTO contacts VALUES (11, 'zzz')")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert bad
+        db2.close()
+    }
+}

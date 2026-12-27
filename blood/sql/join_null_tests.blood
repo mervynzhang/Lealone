@@ -1,0 +1,79 @@
+namespace lealone.sql.tests;
+
+priv fn jn_eval(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql.clone())?
+    if r.rows.len() > 0u64 && r.rows[0].values.len() > 0u64 {
+        r.rows[0].values[0].clone()
+    } else {
+        lealone.common.Value.Null
+    }
+}
+
+priv fn jn_is_i64(v: lealone.common.Value, n: i64) -> bool {
+    match lealone.common.Value.as_i64(v) { .Some(x) => x == n, .None => false }
+}
+
+priv fn jn_is_text(v: lealone.common.Value, t: str) -> bool {
+    match lealone.common.Value.as_str(v) { .Some(x) => x == t, .None => false }
+}
+
+test "JoinNull outer joins ON vs WHERE natural and null-safe predicate" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("joinnull1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS jn_3")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS jn_2")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS jn_1")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE jn_1(id int primary key, v varchar(10))")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE jn_2(id int primary key, v varchar(10))")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE jn_3(id int primary key, v varchar(10))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_1 VALUES(1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_1 VALUES(2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_1 VALUES(3, NULL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_2 VALUES(2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_2 VALUES(3, 'c')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_2 VALUES(4, NULL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_3 VALUES(2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO jn_3 VALUES(3, 'c')")?
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a JOIN jn_2 b ON a.id = b.id")?, 2i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a, jn_2 b WHERE a.id = b.id")?, 2i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a JOIN jn_2 b ON a.v = b.v AND a.id = 4")?, 0i64)
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id")?, 3i64)
+        assert lealone.common.Value.is_null(jn_eval(mut db, mut s, "SELECT b.id FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id WHERE a.id = 1")?)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT b.id FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id WHERE a.id = 2")?, 2i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id WHERE b.id IS NULL")?, 1i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT a.id FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id WHERE b.id IS NULL")?, 1i64)
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a RIGHT JOIN jn_2 b ON a.id = b.id")?, 3i64)
+        assert lealone.common.Value.is_null(jn_eval(mut db, mut s, "SELECT a.id FROM jn_1 a RIGHT JOIN jn_2 b ON a.id = b.id WHERE b.id = 4")?)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a RIGHT JOIN jn_2 b ON a.id = b.id WHERE a.id IS NULL")?, 1i64)
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a NATURAL JOIN jn_2 b")?, 1i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT a.id FROM jn_1 a NATURAL JOIN jn_2 b")?, 2i64)
+        assert jn_is_text(jn_eval(mut db, mut s, "SELECT a.v FROM jn_1 a NATURAL JOIN jn_2 b")?, "b".clone())
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM (SELECT * FROM jn_1 a NATURAL JOIN jn_2 b) t")?, 1i64)
+        assert jn_is_text(jn_eval(mut db, mut s, "SELECT v FROM (SELECT * FROM jn_1 a NATURAL JOIN jn_2 b) t")?, "b".clone())
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id AND b.v = 'c'")?, 3i64)
+        assert lealone.common.Value.is_null(jn_eval(mut db, mut s, "SELECT b.id FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id AND b.v = 'c' WHERE a.id = 2")?)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id WHERE b.v = 'c'")?, 1i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id WHERE b.v IS NULL")?, 1i64)
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a JOIN jn_2 b ON a.id = b.id JOIN jn_3 c ON b.id = c.id")?, 2i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id LEFT JOIN jn_3 c ON b.id = c.id")?, 3i64)
+        assert lealone.common.Value.is_null(jn_eval(mut db, mut s, "SELECT c.id FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id LEFT JOIN jn_3 c ON b.id = c.id WHERE a.id = 1")?)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT c.id FROM jn_1 a LEFT JOIN jn_2 b ON a.id = b.id LEFT JOIN jn_3 c ON b.id = c.id WHERE a.id = 3")?, 3i64)
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a CROSS JOIN jn_2 b")?, 9i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a WHERE a.id NOT IN (SELECT id FROM jn_2)")?, 1i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a WHERE NOT EXISTS (SELECT 1 FROM jn_2 b WHERE b.id = a.id)")?, 1i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT a.id FROM jn_1 a WHERE a.id NOT IN (SELECT id FROM jn_2)")?, 1i64)
+
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a JOIN jn_2 b ON a.v IS NOT DISTINCT FROM b.v AND a.id = 3")?, 1i64)
+        assert jn_is_i64(jn_eval(mut db, mut s, "SELECT COUNT(*) FROM jn_1 a JOIN jn_2 b ON a.v = b.v AND a.id = 3")?, 0i64)
+        db.close_session(mut s)
+        db.close()
+    }
+}

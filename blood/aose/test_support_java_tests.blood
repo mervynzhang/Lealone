@@ -1,0 +1,23 @@
+namespace lealone.aose.tests;
+
+test "AoseTestBase storage open map init and cursor count helpers" {
+    let st = lealone.aose.AoseTestBase.open_storage()
+    assert st.config.page_size == 1024u64
+    let st2 = lealone.aose.AoseTestBase.open_storage_with(4096u64, 16u64)
+    assert st2.config.page_size == 4096u64
+    let mid = lealone.aose.AoseTestBase.open_map(mut st2, "AoseBaseMap".clone())
+    assert lealone.aose.AOStorage.has_map(st2, "AoseBaseMap".clone())
+    let mid2 = lealone.aose.AoseTestBase.init_map(mut st2, "AoseBaseMap".clone(), true)
+    assert mid == mid2
+    let m = lealone.aose.BTreeMap.new<lealone.common.Value, lealone.common.Value>("cursor")
+    let _ = m.put(lealone.common.int(1i64), lealone.common.text("a"))
+    let _ = m.put(lealone.common.int(2i64), lealone.common.text("b"))
+    let _ = m.put(lealone.common.int(3i64), lealone.common.text("c"))
+    let cur = m.cursor()
+    assert lealone.aose.AoseTestBase.cursor_count(mut cur) == 3u64
+    let empty = lealone.aose.BTreeMap.new<lealone.common.Value, lealone.common.Value>("empty")
+    let ecur = empty.cursor()
+    assert lealone.aose.AoseTestBase.cursor_count(mut ecur) == 0u64
+    let _ = st
+    let _ = mid
+}

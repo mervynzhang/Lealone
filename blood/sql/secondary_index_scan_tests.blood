@@ -1,0 +1,50 @@
+namespace lealone.sql.tests;
+
+priv fn sis_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+@timeout(secs: 180)
+test "secondary index range scan and equality probe benchmark path" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sibench_scaled1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t_bench (id int primary key, k int, payload varchar(200))")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX idx_bench_k ON t_bench(k)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t_bench SELECT X, X, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'||X FROM SYSTEM_RANGE(1, 200000)")?
+        // range scan: k in [100,200)
+        let range = lealone.sql.execute(mut db, mut s, "SELECT id, payload FROM t_bench WHERE k >= 100 AND k < 200 ORDER BY id")?
+        assert range.rows.len() == 100u64
+        assert sis_text(range.clone(), 0u64, 0u64) == "100"
+        assert sis_text(range.clone(), 99u64, 0u64) == "199"
+        assert sis_text(range, 99u64, 1u64).ends_with("199")
+        // equality probe on secondary index
+        let probe = lealone.sql.execute(mut db, mut s, "SELECT id, payload FROM t_bench WHERE k = 500")?
+        assert probe.rows.len() == 1u64
+        assert sis_text(probe.clone(), 0u64, 0u64) == "500"
+        assert sis_text(probe, 0u64, 1u64).ends_with("500")
+        // Benchmark path at Java scale: 10 range scans of 1000 rows and 2000 equality probes.
+        let rr = 0u64
+        while rr < 10u64 {
+            let start = ((rr * 7919u64) % 199000u64).to_i64() + 1i64
+            let end = start + 1000i64
+            let q = lealone.sql.execute(mut db, mut s, "SELECT id, payload FROM t_bench WHERE k >= ${start} AND k < ${end}")?
+            assert q.rows.len() == 1000u64
+            assert sis_text(q.clone(), 0u64, 0u64) == "${start}"
+            assert sis_text(q.clone(), 999u64, 0u64) == "${end - 1i64}"
+            assert sis_text(q, 999u64, 1u64).ends_with("${end - 1i64}")
+            rr += 1u64
+        }
+        let i = 0i64
+        while i < 2000i64 {
+            let key = i % 199000i64 + 1i64
+            let r = lealone.sql.execute(mut db, mut s, "SELECT id FROM t_bench WHERE k = ${key}")?
+            assert r.rows.len() == 1u64 && sis_text(r, 0u64, 0u64) == "${key}"
+            i += 1i64
+        }
+        let plan = lealone.sql.execute(mut db, mut s, "EXPLAIN SELECT id, payload FROM t_bench WHERE k >= 100 AND k < 200")?
+        let plan_text = sis_text(plan, 0u64, 0u64)
+        assert plan_text.contains("IDX_BENCH_K") && !plan_text.contains("tableScan")
+        db.close()
+    }
+}

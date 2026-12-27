@@ -1,0 +1,452 @@
+namespace lealone.aote.tests;
+
+test "transaction put get own writes and commit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let cfg = lealone.common.default_config().with_scheduler_count(2u64)
+        let e = lealone.aote.AOTransactionEngine.new(cfg)
+        let map = e.open_map("t")
+        let tx = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(1i64), lealone.common.text("one"))?
+        match e.get(tx, map, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "one",
+            .None => assert false,
+        }
+        e.commit(mut tx)?
+        assert tx.is_committed()
+        assert e.active_tx_count() == 0u64
+        assert lealone.aote.RedoLog.record_count(e.log.log) == 1u64
+        assert e.storage_len(map)? == 1u64
+        let reader = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e.get(reader, map, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "one",
+            .None => assert false,
+        }
+    }
+}
+
+test "rollback discards uncommitted writes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let map = e.open_map("r")
+        let tx = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(1i64), lealone.common.text("x"))?
+        e.rollback(mut tx)
+        assert tx.status is lealone.aote.TxStatus.RolledBack
+        assert e.storage_len(map)? == 0u64
+        let reader = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e.get(reader, map, lealone.common.int(1i64))? {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+    }
+}
+
+test "repeatable read sees snapshot and read committed sees new commit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let map = e.open_map("iso")
+        let writer = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        writer.put(map, lealone.common.int(1i64), lealone.common.text("v1"))?
+        e.commit(mut writer)?
+
+        let rr = e.begin(lealone.aote.IsolationLevel.RepeatableRead)
+        match e.get(rr, map, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "v1",
+            .None => assert false,
+        }
+
+        let writer2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        writer2.put(map, lealone.common.int(1i64), lealone.common.text("v2"))?
+        e.commit(mut writer2)?
+
+        match e.get(rr, map, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "v1",
+            .None => assert false,
+        }
+        let rc = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e.get(rc, map, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "v2",
+            .None => assert false,
+        }
+    }
+}
+
+test "delete hides committed row and checkpoint syncs log" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config().with_log_sync_type("instant"))
+        let map = e.open_map("del")
+        let tx = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(9i64), lealone.common.text("nine"))?
+        e.commit(mut tx)?
+        let tx2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx2.delete(map, lealone.common.int(9i64))?
+        e.commit(mut tx2)?
+        let reader = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e.get(reader, map, lealone.common.int(9i64))? {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        let cp = e.checkpoint()
+        assert cp == 1u64
+        assert e.log.log.sync_type == "instant"
+        assert e.log.log.sync_count >= 1u64
+    }
+}
+
+test "per scheduler transaction managers track active transactions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let cfg = lealone.common.default_config().with_scheduler_count(4u64)
+        let e = lealone.aote.AOTransactionEngine.new(cfg)
+        let t1 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        assert t1.scheduler_id < 4u64
+        assert t2.scheduler_id < 4u64
+        assert e.active_tx_count() == 2u64
+        let m = e.tx_manager(t1.scheduler_id)
+        assert m.contains(t1.id)
+        let map = e.open_map("tm")
+        e.commit(mut t1)?
+        assert e.active_tx_count() == 1u64
+        e.rollback(mut t2)
+        assert e.active_tx_count() == 0u64
+        assert e.storage_len(map)? == 0u64
+    }
+}
+
+test "AOTE WAL replays committed transactions and checkpoint persists snapshot" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aote-wal-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let e = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map = e.open_map("t")
+
+        let tx = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(1i64), lealone.common.text("one"))?
+        e.commit(mut tx)?
+        let tx2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx2.put(map, lealone.common.int(2i64), lealone.common.text("two"))?
+        e.commit(mut tx2)?
+        let txr = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        txr.put(map, lealone.common.int(9i64), lealone.common.text("no"))?
+        e.rollback(mut txr)
+
+        // No checkpoint: reopen must replay the WAL.
+        let e2 = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map2 = e2.open_map("t")
+        assert map2.map_id == map.map_id
+        let r = e2.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e2.get(r, map2, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "one",
+            .None => assert false,
+        }
+        match e2.get(r, map2, lealone.common.int(2i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "two",
+            .None => assert false,
+        }
+        match e2.get(r, map2, lealone.common.int(9i64))? {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+
+        let tx3 = e2.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx3.put(map2, lealone.common.int(3i64), lealone.common.text("three"))?
+        e2.commit(mut tx3)?
+        let cp = e2.checkpoint_persistent()?
+        assert cp == 1u64
+
+        // Snapshot + cleared WAL must survive another reopen.
+        let e3 = lealone.aote.AOTransactionEngine.open(cfg)?
+        let map3 = e3.open_map("t")
+        let r3 = e3.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e3.get(r3, map3, lealone.common.int(3i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "three",
+            .None => assert false,
+        }
+        assert e3.scan(r3, map3).len() == 3u64
+    }
+}
+
+test "WAL discards a torn trailing frame and continues appending" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aote-wal-torn-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let e = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map = e.open_map("t")
+        let tx = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(1i64), lealone.common.text("one"))?
+        e.commit(mut tx)?
+
+        let fd = std.sys.Fs.open(lealone.aote.wal_path(cfg.clone()), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let torn: Vec<u8> = Vec.new()
+        torn.push(32u8)
+        torn.push(0u8)
+        torn.push(0u8)
+        torn.push(0u8)
+        torn.push(9u8)
+        torn.push(9u8)
+        std.sys.Fs.write_all(fd, torn.view_of())?
+
+        let e2 = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map2 = e2.open_map("t")
+        let r = e2.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e2.get(r, map2, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "one",
+            .None => assert false,
+        }
+        let tx2 = e2.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx2.put(map2, lealone.common.int(2i64), lealone.common.text("two"))?
+        e2.commit(mut tx2)?
+
+        let e3 = lealone.aote.AOTransactionEngine.open(cfg)?
+        let map3 = e3.open_map("t")
+        let r3 = e3.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e3.get(r3, map3, lealone.common.int(2i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "two",
+            .None => assert false,
+        }
+        assert e3.scan(r3, map3).len() == 2u64
+    }
+}
+
+test "concurrent transaction sync map operations across two transactions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config().with_scheduler_count(2u64))
+        let m1 = e.open_map("mapName1")
+        let m2 = e.open_map("mapName2")
+        let t1 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        t1.put(m1, lealone.common.int(1i64), lealone.common.text("a"))?
+        t1.put(m2, lealone.common.int(2i64), lealone.common.text("b"))?
+        t1.put(m1, lealone.common.int(3i64), lealone.common.text("c"))?
+        t2.put(m2, lealone.common.int(4i64), lealone.common.text("d"))?
+        t2.put(m1, lealone.common.int(1i64), lealone.common.text("a2"))?
+        e.commit(mut t1)?
+        e.commit(mut t2)?
+        let r = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        assert e.scan(r, m1).len() == 2u64
+        assert e.scan(r, m2).len() == 2u64
+        match e.get(r, m1, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "a2",
+            .None => assert false,
+        }
+        match e.get(r, m2, lealone.common.int(4i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "d",
+            .None => assert false,
+        }
+    }
+}
+
+test "TransactionCommitTest put remove map commit and async commit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = e.open_map("mapName")
+        t.put(map, lealone.common.text("2"), lealone.common.text("b"))?
+        t.put(map, lealone.common.text("3"), lealone.common.text("c"))?
+        lealone.aote.AOTransactionEngine.remove_storage_map(mut e, map)
+        e.commit(mut t)?
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map2 = e.open_map("mapName")
+        t2.put(map2, lealone.common.text("4"), lealone.common.text("b4"))?
+        t2.put(map2, lealone.common.text("5"), lealone.common.text("c5"))?
+        let _ = lealone.aote.AOTransactionEngine.async_commit(mut e, mut t2)?
+    }
+}
+
+test "SavepointRollbackAfterCloseTest closed transaction errors engine still usable" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = e.open_map("sp1")
+        t.put(map, lealone.common.text("1"), lealone.common.text("a"))?
+        e.commit(mut t)?
+        let err1 = try {
+            lealone.aote.AOTransactionEngine.rollback_to_savepoint(mut e, mut t, 0u64)?
+            "".clone()
+        } catch {
+            err => lealone.common.DbError.message(err),
+        }
+        assert err1.contains("Transaction is closed")
+
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map2 = e.open_map("sp2")
+        t2.put(map2, lealone.common.text("1"), lealone.common.text("a"))?
+        e.rollback(mut t2)
+        let err2 = try {
+            lealone.aote.AOTransactionEngine.rollback_to_savepoint(mut e, mut t2, 0u64)?
+            "".clone()
+        } catch {
+            err => lealone.common.DbError.message(err),
+        }
+        assert err2.contains("Transaction is closed")
+
+        let t3 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        e.commit(mut t3)?
+        let _ = try { lealone.aote.AOTransactionEngine.rollback_to_savepoint(mut e, mut t3, 0u64)? } catch { _ => {} }
+        let t4 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map4 = e.open_map("sp3")
+        t4.put(map4, lealone.common.text("k"), lealone.common.text("v"))?
+        e.commit(mut t4)?
+        match e.get(t4, map4, lealone.common.text("k"))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "v",
+            .None => assert false,
+        }
+    }
+}
+
+test "AsyncCommitCallbackTest callback exactly once and not lost on finished tx" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = e.open_map("cb1")
+        t.put(map, lealone.common.text("1"), lealone.common.text("v1"))?
+        let fired1 = lealone.aote.AOTransactionEngine.async_commit_with_callback(mut e, mut t)?
+        let first_count = if fired1 { 1u64 } else { 0u64 }
+        assert first_count == 1u64
+        let fired2 = lealone.aote.AOTransactionEngine.async_commit_with_callback(mut e, mut t)?
+        let second = if fired2 { 1u64 } else { 0u64 }
+        assert second == 1u64
+        let fired3 = lealone.aote.AOTransactionEngine.async_commit_with_callback(mut e, mut t)?
+        assert fired3
+        // duplicate asyncCommitComplete must not trigger first callback again
+        let complete = lealone.aote.AOTransaction.async_commit_complete(t)
+        assert !complete
+        assert first_count == 1u64 && second == 1u64
+    }
+}
+
+test "TransactionTest map clear callback commit lockable value committed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map1 = e.open_map("mapName1")
+        lealone.aote.AOTransactionEngine.clear_storage_map(mut e, map1)
+        t.put(map1, lealone.common.text("1"), lealone.common.text("a"))?
+        t.put(map1, lealone.common.text("1"), lealone.common.text("a1"))?
+        t.put(map1, lealone.common.text("2"), lealone.common.text("b"))?
+        let map2 = e.open_map("mapName2")
+        lealone.aote.AOTransactionEngine.clear_storage_map(mut e, map2)
+        t.put(map2, lealone.common.text("1"), lealone.common.text("a"))?
+        t.put(map2, lealone.common.text("2"), lealone.common.text("b"))?
+        let cb = lealone.aote.AOTransactionEngine.async_commit_with_callback(mut e, mut t)?
+        assert cb
+        let tv1 = lealone.aote.AOTransactionEngine.get_lockable_value(e, map1, lealone.common.text("1"))
+        assert tv1.is_committed()
+        let tv2 = lealone.aote.AOTransactionEngine.get_lockable_value(e, map2, lealone.common.text("1"))
+        assert tv2.is_committed()
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map3 = e.open_map("mapName1")
+        t2.put(map3, lealone.common.text("3"), lealone.common.text("c"))?
+        e.commit(mut t2)?
+        let tv3 = lealone.aote.AOTransactionEngine.get_lockable_value(e, map3, lealone.common.text("3"))
+        assert tv3.is_committed()
+    }
+}
+
+test "ConcurrentTransactionTest sync and async operations across maps" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config().with_scheduler_count(2u64))
+        let t1 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map1 = e.open_map("mapName1")
+        let map2 = e.open_map("mapName2")
+        t1.put(map1, lealone.common.text("1"), lealone.common.text("a"))?
+        t1.put(map2, lealone.common.text("2"), lealone.common.text("b"))?
+        t1.put(map1, lealone.common.text("3"), lealone.common.text("c"))?
+        t1.put(map2, lealone.common.text("4"), lealone.common.text("d"))?
+        e.commit(mut t1)?
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let m1 = e.open_map("mapName1")
+        t2.put(m1, lealone.common.text("1"), lealone.common.text("a"))?
+        t2.put(m1, lealone.common.text("2"), lealone.common.text("b"))?
+        let cb = lealone.aote.AOTransactionEngine.async_commit_with_callback(mut e, mut t2)?
+        assert cb
+        let r = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e.get(r, m1, lealone.common.text("2"))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "b",
+            .None => assert false,
+        }
+    }
+}
+
+test "CrashWriter config map async periodic WAL buffering instant and no_sync" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-aote-async-wal-${std.sys.Clock.now()}"
+        let cmap: Vec<(str, str)> = Vec.new()
+        cmap.push(("base_dir".clone(), dir.clone()))
+        cmap.push(("redo_log_dir".clone(), "redo_log".clone()))
+        cmap.push(("log_sync_type".clone(), "periodic".clone()))
+        cmap.push(("embedded".clone(), "true".clone()))
+        cmap.push(("log_sync_service_loop_interval".clone(), "10".clone()))
+        let cfg = lealone.common.Config.from_map(cmap).with_persistence(true)
+        assert cfg.loop_interval_ms == 10u64 && cfg.async_log_sync
+        assert cfg.redo_log_dir == "redo_log" && cfg.embedded && cfg.log_sync_type == "periodic"
+        let wpath = lealone.aote.wal_path(cfg.clone())
+        assert wpath == std.path.join(dir.clone(), "redo_log/wal.log".clone())
+
+        let e = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map = e.open_map("t")
+        let tx = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(1i64), lealone.common.text("one"))?
+        e.commit(mut tx)?
+        assert e.pending_wal_bytes() > 0u64 && e.pending_wal_record_count() == 1u64
+        assert e.wal_flush_count == 0u64
+        assert !std.sys.Fs.exists(wpath.clone())?
+        // Unflushed periodic WAL is lost on simulated crash reopen.
+        let e2 = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map2 = e2.open_map("t")
+        let r2 = e2.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e2.get(r2, map2, lealone.common.int(1i64))? {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        // Before loop interval nothing flushes; at the interval the pending frame is written.
+        assert e.poll_log_sync(9u64)? == 0u64 && e.pending_wal_bytes() > 0u64
+        assert e.poll_log_sync(10u64)? == 1u64 && e.pending_wal_bytes() == 0u64
+        assert e.wal_flush_count == 1u64
+        assert std.sys.Fs.exists(wpath.clone())?
+        let recs = lealone.aote.read_wal(cfg.clone())?
+        assert recs.len() == 1u64
+        let e3 = lealone.aote.AOTransactionEngine.open(cfg.clone())?
+        let map3 = e3.open_map("t")
+        let r3 = e3.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e3.get(r3, map3, lealone.common.int(1i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "one",
+            .None => assert false,
+        }
+
+        // instant writes and syncs WAL before commit returns
+        let dir_i = "/tmp/opencode/blood-aote-instant-wal-${std.sys.Clock.now()}"
+        let cfgi = lealone.common.default_config().with_persistence(true).with_base_dir(dir_i)
+            .with_redo_log_dir("redo_log".clone()).with_log_sync_type("instant".clone())
+        let ei = lealone.aote.AOTransactionEngine.open(cfgi.clone())?
+        let mi = ei.open_map("t")
+        let ti = ei.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        ti.put(mi, lealone.common.int(2i64), lealone.common.text("two"))?
+        ei.commit(mut ti)?
+        assert ei.pending_wal_bytes() == 0u64
+        assert std.sys.Fs.exists(lealone.aote.wal_path(cfgi.clone()))?
+        assert lealone.aote.read_wal(cfgi.clone())?.len() == 1u64
+        assert ei.log.log.sync_count >= 1u64
+        let ei2 = lealone.aote.AOTransactionEngine.open(cfgi)?
+        let mi2 = ei2.open_map("t")
+        let ri = ei2.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match ei2.get(ri, mi2, lealone.common.int(2i64))? {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "two",
+            .None => assert false,
+        }
+
+        // no_sync writes the WAL frame but does not update sync_count
+        let dir_n = "/tmp/opencode/blood-aote-nosync-wal-${std.sys.Clock.now()}"
+        let cfgn = lealone.common.default_config().with_persistence(true).with_base_dir(dir_n)
+            .with_redo_log_dir("redo_log".clone()).with_log_sync_type("no_sync".clone())
+        let en = lealone.aote.AOTransactionEngine.open(cfgn.clone())?
+        let mn = en.open_map("t")
+        let tn = en.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tn.put(mn, lealone.common.int(3i64), lealone.common.text("three"))?
+        en.commit(mut tn)?
+        assert en.pending_wal_bytes() == 0u64
+        assert lealone.aote.read_wal(cfgn)?.len() == 1u64
+        assert en.log.log.sync_count == 0u64
+    }
+}

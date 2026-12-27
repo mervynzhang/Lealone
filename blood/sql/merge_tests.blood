@@ -1,0 +1,102 @@
+namespace lealone.sql.tests;
+
+priv fn mg_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "MERGE insert update column list and KEY" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("merge1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, qty INT)")?
+        let m1 = lealone.sql.execute(mut db, mut s, "MERGE INTO items VALUES (1, 'a', 10)")?
+        assert m1.changes == 1u64
+        lealone.sql.execute(mut db, mut s, "MERGE INTO items VALUES (1, 'b', 20), (2, 'c', 5), (3, 'd', 7)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id, name, qty FROM items ORDER BY id")?
+        assert r.rows.len() == 3u64
+        assert mg_text(r, 0u64, 1u64) == "b" && mg_text(r, 0u64, 2u64) == "20"
+        assert mg_text(r, 1u64, 1u64) == "c"
+        assert mg_text(r, 2u64, 1u64) == "d"
+        lealone.sql.execute(mut db, mut s, "MERGE INTO items (id, qty) VALUES (1, 99)")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT name, qty FROM items WHERE id = 1")?
+        assert mg_text(r2, 0u64, 0u64) == "b"
+        assert mg_text(r2, 0u64, 1u64) == "99"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE kv (id INT PRIMARY KEY, k INT UNIQUE, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO kv VALUES (1, 1, 10)")?
+        lealone.sql.execute(mut db, mut s, "MERGE INTO kv (id, k, v) KEY (k) VALUES (5, 1, 77), (6, 2, 88)")?
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT id, v FROM kv ORDER BY k")?
+        assert r3.rows.len() == 2u64
+        assert mg_text(r3, 0u64, 0u64) == "5" && mg_text(r3, 0u64, 1u64) == "77"
+        assert mg_text(r3, 1u64, 0u64) == "6" && mg_text(r3, 1u64, 1u64) == "88"
+        db.close()
+    }
+}
+
+test "MergeTest Java primary key select source defaults and errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("merge_java_test", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS tmpSelectTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS tmpSelectTest(id int, name varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS MergeTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS MergeTest(id int, name varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testPrimaryKey")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS testPrimaryKey(id int primary key, f1 int)")?
+        let m1 = lealone.sql.execute(mut db, mut s, "MERGE INTO testPrimaryKey VALUES(20, 2)")?
+        assert m1.changes == 1u64
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS testPrimaryKey")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS testPrimaryKey(id int, f1 int)")?
+        let no_key_err = try {
+            lealone.sql.execute(mut db, mut s, "MERGE INTO testPrimaryKey VALUES(20, 2)")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert no_key_err
+        let m2 = lealone.sql.execute(mut db, mut s, "MERGE INTO testPrimaryKey KEY(id) VALUES(20, 2)")?
+        assert m2.changes == 1u64
+        let ins = lealone.sql.execute(mut db, mut s, "INSERT INTO tmpSelectTest VALUES(DEFAULT, DEFAULT),(10, 'a'),(20, 'b')")?
+        assert ins.changes == 3u64
+        let m3 = lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest KEY(id) (SELECT * FROM tmpSelectTest)")?
+        assert m3.changes == 3u64
+        let m4 = lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest KEY(id) VALUES(30, DEFAULT),(10, 'a'),(20, 'b')")?
+        assert m4.changes == 3u64
+        let m5 = lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest(name, id) KEY(id) VALUES('abc', 10)")?
+        assert m5.changes == 1u64
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT name FROM MergeTest WHERE id=10")?
+        assert mg_text(r1, 0u64, 0u64) == "abc"
+        let params: Vec<lealone.common.Value> = Vec.new()
+        params.push(lealone.common.Value.Int(30i64))
+        params.push(lealone.common.Value.Text("c".clone()))
+        let p1 = lealone.sql.execute_params(mut db, mut s, "MERGE INTO MergeTest(id, name) KEY(id) VALUES(?, ?)".clone(), params)?
+        assert p1.changes == 1u64
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT name FROM MergeTest WHERE id=30")?
+        assert mg_text(r2, 0u64, 0u64) == "c"
+        let ex = lealone.sql.execute(mut db, mut s, "EXPLAIN MERGE INTO MergeTest(id, name) KEY(id) SELECT * FROM tmpSelectTest")?
+        assert ex.rows.len() == 1u64
+        let ie = lealone.sql.execute(mut db, mut s, "INSERT INTO MergeTest VALUES()")?
+        assert ie.changes == 1u64
+        let e_empty = try {
+            lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest KEY(id) VALUES()")?
+            false
+        } catch { _ => true }
+        assert e_empty
+        let e_default = try {
+            lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest KEY(id) VALUES(DEFAULT, DEFAULT),(10, 'a'),(20, 'b')")?
+            false
+        } catch { _ => true }
+        assert e_default
+        let e_missing_key = try {
+            lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest(name) KEY(id) VALUES('abc')")?
+            false
+        } catch { _ => true }
+        assert e_missing_key
+        let e_count = try {
+            lealone.sql.execute(mut db, mut s, "MERGE INTO MergeTest(name) KEY(id) (SELECT * FROM tmpSelectTest)")?
+            false
+        } catch { _ => true }
+        assert e_count
+        db.close_session(mut s)
+        db.close()
+    }
+}

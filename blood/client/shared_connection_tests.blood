@@ -1,0 +1,31 @@
+namespace lealone.client.tests;
+
+test "shared connection settings and slot rotation" {
+    let url_no_shared = "jdbc:lealone:embed:mydb;user=sa;password=pw;IS_SHARED=false;MAX_SHARED_SIZE=2"
+    let c0 = lealone.client.JdbcDriver.open(url_no_shared.clone())?
+    assert !c0.shared && c0.db_name == "mydb" && c0.user == "sa" && c0.password == "pw"
+    assert c0.max_shared_size == 2u64
+    let mut_c0 = c0
+    lealone.client.JdbcConnection.close(mut mut_c0)
+    assert mut_c0.closed
+    let url_shared = "jdbc:lealone:embed:mydb;MAX_SHARED_SIZE=2"
+    let client = lealone.client.LealoneClient.new()
+    let c1 = lealone.client.LealoneClient.open(mut client, url_shared.clone())?
+    let c2 = lealone.client.LealoneClient.open(mut client, url_shared.clone())?
+    let c3 = lealone.client.LealoneClient.open(mut client, url_shared.clone())?
+    assert c1.shared && c1.max_shared_size == 2u64 && c1.slot == 0u64
+    assert c2.shared && c2.slot == 1u64
+    assert c3.shared && c3.slot == 0u64
+    assert client.opened == 3u64
+    let mut_c1 = c1
+    let mut_c2 = c2
+    let mut_c3 = c3
+    lealone.client.JdbcConnection.close(mut mut_c1)
+    lealone.client.JdbcConnection.close(mut mut_c2)
+    lealone.client.JdbcConnection.close(mut mut_c3)
+    assert mut_c1.closed && mut_c2.closed && mut_c3.closed
+    let ar = lealone.client.LealoneClient.get_connection(mut client, url_shared.clone())
+    assert lealone.common.AsyncResult.is_ok(ar)
+    let bad = lealone.client.LealoneClient.get_connection(mut client, "not-a-url".clone())
+    assert lealone.common.AsyncResult.is_error(bad)
+}

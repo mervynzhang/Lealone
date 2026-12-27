@@ -1,0 +1,125 @@
+namespace lealone.sql.tests;
+
+priv fn rc_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn rc_repeat(unit: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        std.text.push(mut out, unit.clone())
+        i += 1u64
+    }
+    out
+}
+
+test "crash recovery commit durability txn atomicity bulk load and checkpoint" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-crash-rec-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db1 = lealone.db.Database.open_persistent("crashdb1", cfg.clone())?
+        let s1 = db1.create_session()
+        lealone.sql.execute(mut db1, mut s1, "CREATE TABLE t (id int primary key, v varchar(200))")?
+        lealone.sql.execute(mut db1, mut s1, "CREATE INDEX idx_t_v ON t(v)")?
+        lealone.sql.execute(mut db1, mut s1, "INSERT INTO t SELECT X, 'v'||X FROM SYSTEM_RANGE(1, 200)")?
+        // Uncommitted transaction must not be replayed after simulated crash.
+        let stx = db1.create_session()
+        lealone.sql.execute(mut db1, mut stx, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db1, mut stx, "UPDATE t SET v = 'UPDATED' WHERE id <= 10")?
+        // Open a separate engine/catalog from disk while db1 is still alive (simulated restart).
+        let db2 = lealone.db.Database.open_persistent("crashdb1", cfg.clone())?
+        let s2 = db2.create_session()
+        let cnt = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM t WHERE id >= 0")?
+        assert rc_text(cnt, 0u64, 0u64) == "200"
+        let v1 = lealone.sql.execute(mut db2, mut s2, "SELECT v FROM t WHERE id = 1")?
+        assert rc_text(v1, 0u64, 0u64) == "v1"
+        let v200 = lealone.sql.execute(mut db2, mut s2, "SELECT v FROM t WHERE id = 200")?
+        assert rc_text(v200, 0u64, 0u64) == "v200"
+        db2.close_session(mut s2)
+        db2.close()
+        lealone.sql.execute(mut db1, mut stx, "ROLLBACK")?
+        db1.close_session(mut stx)
+        // checkpoint then close/reopen verifies snapshot + cleared WAL path.
+        lealone.sql.execute(mut db1, mut s1, "CHECKPOINT SYNC")?
+        db1.close_session(mut s1)
+        db1.close()
+        let db3 = lealone.db.Database.open_persistent("crashdb1", cfg)?
+        let s3 = db3.create_session()
+        let cnt3 = lealone.sql.execute(mut db3, mut s3, "SELECT COUNT(*) FROM t WHERE id >= 0")?
+        assert rc_text(cnt3, 0u64, 0u64) == "200"
+        let v3 = lealone.sql.execute(mut db3, mut s3, "SELECT v FROM t WHERE id = 1")?
+        assert rc_text(v3, 0u64, 0u64) == "v1"
+        db3.close()
+    }
+}
+
+test "crash recovery large LOB values persist across reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-crash-lob-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db1 = lealone.db.Database.open_persistent("crashlob1", cfg.clone())?
+        let s1 = db1.create_session()
+        lealone.sql.execute(mut db1, mut s1, "CREATE TABLE lob_t(id int primary key, tag varchar, c clob)")?
+        let small = rc_repeat("A".clone(), 2048u64)
+        let big = rc_repeat("B".clone(), 8192u64)
+        let ps = lealone.sql.prepare("INSERT INTO lob_t VALUES(?, ?, ?)")
+        let p1: Vec<lealone.common.Value> = Vec.new()
+        p1.push(lealone.common.Value.Int(1i64))
+        p1.push(lealone.common.Value.Text("baseline".clone()))
+        p1.push(lealone.common.Value.Text(small.clone()))
+        ps.execute(mut db1, mut s1, p1)?
+        let p2: Vec<lealone.common.Value> = Vec.new()
+        p2.push(lealone.common.Value.Int(2i64))
+        p2.push(lealone.common.Value.Text("big".clone()))
+        p2.push(lealone.common.Value.Text(big.clone()))
+        ps.execute(mut db1, mut s1, p2)?
+        lealone.sql.execute(mut db1, mut s1, "CHECKPOINT")?
+        db1.close_session(mut s1)
+        db1.close()
+        let db2 = lealone.db.Database.open_persistent("crashlob1", cfg)?
+        let s2 = db2.create_session()
+        let r1 = lealone.sql.execute(mut db2, mut s2, "SELECT c FROM lob_t WHERE id = 1")?
+        assert rc_text(r1.clone(), 0u64, 0u64).len() == small.len()
+        assert rc_text(r1, 0u64, 0u64) == small
+        let r2 = lealone.sql.execute(mut db2, mut s2, "SELECT c FROM lob_t WHERE id = 2")?
+        assert rc_text(r2.clone(), 0u64, 0u64).len() == big.len()
+        assert rc_text(r2, 0u64, 0u64) == big
+        db2.close()
+    }
+}
+
+test "crash recovery enum WAL replay and checkpoint native storage" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-crash-enum-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db1 = lealone.db.Database.open_persistent("crashenum1", cfg.clone())?
+        let s1 = db1.create_session()
+        lealone.sql.execute(mut db1, mut s1, "CREATE TABLE et (id int primary key, mood ENUM('sad','ok','happy'))")?
+        lealone.sql.execute(mut db1, mut s1, "CREATE INDEX idx_et_mood ON et(mood)")?
+        lealone.sql.execute(mut db1, mut s1, "INSERT INTO et VALUES (1, 'ok'), (2, 'happy')")?
+        // Simulated crash before checkpoint: reopen from catalog + WAL while db1 is live.
+        let db2 = lealone.db.Database.open_persistent("crashenum1", cfg.clone())?
+        let s2 = db2.create_session()
+        let m1 = lealone.sql.execute(mut db2, mut s2, "SELECT mood FROM et WHERE id = 1")?
+        assert rc_text(m1, 0u64, 0u64) == "ok"
+        let hit = lealone.sql.execute(mut db2, mut s2, "SELECT id FROM et WHERE mood = 'happy'")?
+        assert hit.rows.len() == 1u64 && rc_text(hit, 0u64, 0u64) == "2"
+        db2.close_session(mut s2)
+        db2.close()
+        lealone.sql.execute(mut db1, mut s1, "CHECKPOINT SYNC")?
+        db1.close_session(mut s1)
+        db1.close()
+        // Reopen after checkpoint: rows come from native AOStorage map chunks with Java ENUM ordinals.
+        let db3 = lealone.db.Database.open_persistent("crashenum1", cfg)?
+        let s3 = db3.create_session()
+        let m3 = lealone.sql.execute(mut db3, mut s3, "SELECT mood FROM et WHERE id = 2")?
+        assert rc_text(m3, 0u64, 0u64) == "happy"
+        let c3 = lealone.sql.execute(mut db3, mut s3, "SELECT CAST(mood AS INT) FROM et WHERE id = 1")?
+        assert rc_text(c3, 0u64, 0u64) == "2"
+        let hit3 = lealone.sql.execute(mut db3, mut s3, "SELECT id FROM et WHERE mood = 'happy'")?
+        assert hit3.rows.len() == 1u64 && rc_text(hit3, 0u64, 0u64) == "2"
+        db3.close_session(mut s3)
+        db3.close()
+    }
+}

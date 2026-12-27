@@ -1,0 +1,630 @@
+namespace lealone.agent.tests;
+
+test "CodeAgent configs request and response codecs" {
+    let cfg = lealone.agent.deepseek_config("key".clone())
+    assert cfg.model == "deepseek-v4-flash"
+    let msgs: Vec<lealone.agent.ChatMessage> = Vec.new()
+    msgs.push(lealone.agent.ChatMessage.new("user".clone(), "hello".clone()))
+    let req = lealone.agent.build_chat_request(cfg.clone(), msgs)
+    assert req.contains("\"model\":\"deepseek-v4-flash\"")
+    assert req.contains("\"content\":\"hello\"")
+    assert req.contains("\"stream\":false")
+    let doubao = lealone.agent.doubao_config("k2".clone())
+    let rreq = lealone.agent.build_responses_request(doubao.clone(), "hi".clone(), Option.Some("prev1".clone()))
+    assert rreq.contains("\"input\":\"hi\"")
+    assert rreq.contains("\"previous_response_id\":\"prev1\"")
+    let chat_resp = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}"
+    assert lealone.agent.parse_chat_response(chat_resp.clone())? == "answer"
+    let resp_resp = "{\"id\":\"r1\",\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"hello out\"}]}]}"
+    let pair = lealone.agent.parse_responses_response(resp_resp)?
+    assert pair.0 == "hello out" && pair.1 == "r1"
+    let bad = try {
+        lealone.agent.parse_chat_response("{}".clone())?
+        false
+    } catch {
+        lealone.common.DbError.General { .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "Agent response protocol prompts and SQL batch execution" {
+    let free = lealone.agent.parse_agent_response("0: just answer".clone())
+    match free {
+        .FreeText { text } => assert text == "just answer",
+        _ => assert false,
+    }
+    let batch = lealone.agent.parse_agent_response("1:myapp:CREATE TABLE t (id INT PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'x')".clone())
+    match batch {
+        .SqlBatch { app_name, statements } => {
+            assert app_name == "myapp"
+            assert statements.len() == 2u64
+            assert statements[0] == "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)"
+        },
+        _ => assert false,
+    }
+    let tools = lealone.agent.parse_agent_response("lealone,calc:Calc:public static String run(){return \"ok\";}".clone())
+    match tools {
+        .ToolCalls { names, class_name, code } => {
+            assert names.len() == 2u64 && names[1] == "calc"
+            assert class_name == "Calc"
+            assert code.contains("run()")
+        },
+        _ => assert false,
+    }
+    let splits = lealone.agent.split_sql_statements("a; b ; ;c".clone())
+    assert splits.len() == 3u64
+    let e = lealone.agent.AgentExecutor.new("build an app".clone())
+    let e = lealone.agent.AgentExecutor.add_external_service(e, "lealone".clone(), "db".clone())
+    let prompt = lealone.agent.AgentExecutor.build_prompt(e.clone())
+    assert prompt.contains("build an app") && prompt.contains("create service")
+    let e2 = lealone.agent.AgentExecutor.set_prompt_mode(e.clone(), true)
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("agent1", lealone.common.default_config())
+        let s = db.create_session()
+        let out = lealone.agent.AgentExecutor.execute(e2, mut db, mut s)?
+        assert out.contains("build an app")
+        let e3 = lealone.agent.AgentExecutor.add_table(e.clone(), "t".clone(), "CREATE TABLE t (id INT PRIMARY KEY)".clone())
+        let alter = lealone.agent.AgentExecutor.build_prompt(e3)
+        assert alter.contains("CREATE TABLE t (id INT PRIMARY KEY)")
+        let e4 = lealone.agent.AgentExecutor.set_mock_response(e.clone(), "1:app:CREATE TABLE t (id INT PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'x')".clone())
+        let _ = lealone.agent.AgentExecutor.execute(e4, mut db, mut s)?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t")?
+        assert lealone.common.Value.to_text(r.rows[0].values[0].clone()) == "1"
+        db.close()
+    }
+}
+
+priv fn agent_stub_serve(move lfd: std.os.Fd, status: u16, body: str) -> bool needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move lfd)
+    let conn = match (try std.sys.Net.accept(lfd)) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.new()
+    let _got = try {
+        std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let reason = if status == 200u16 { "OK".clone() } else { "Internal Server Error".clone() }
+    let resp = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let rb = std.bytes.of_str(resp)
+    let _sent = try {
+        std.sys.Net.send(conn, rb.view_of())?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    true
+}
+
+priv fn agent_listen_in_fork(ch: std.sync.Channel<u16>, status: u16, body: str) -> bool needs { std.sys.Net } {
+    let lfd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => {
+            match ch.send(0u16) { .Ok(_) => {}, .Err(e) => match e { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => { let _ = item } } }
+            return false
+        },
+    }
+    let port = std.sys.Net.local_port(lfd) ?? 0u16
+    match ch.send(port) { .Ok(_) => {}, .Err(e) => match e { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => { let _ = item } } }
+    agent_stub_serve(move lfd, status, body)
+}
+
+priv fn agent_chat_provider_ok(cfg: lealone.agent.CodeAgentConfig, msgs: Vec<lealone.agent.ChatMessage>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"stub answer\"}}]}".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let ans = try {
+            lealone.agent.send_chat_local(port, "/chat/completions".clone(), cfg.clone(), msgs.clone())?
+        } catch {
+            err => {
+                let _ = err
+                "ERR".clone()
+            },
+        }
+        let joined = task.join_ok()
+        joined && ans == "stub answer"
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+priv fn agent_responses_provider_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "{\"id\":\"r1\",\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"hello out\"}]}]}".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let pair = try {
+            lealone.agent.send_responses_local(port, "/responses".clone(), lealone.agent.doubao_config("k".clone()), "hi".clone(), Option.Some("p0".clone()))?
+        } catch {
+            err => {
+                let _ = err
+                ("ERR".clone(), "".clone())
+            },
+        }
+        let joined = task.join_ok()
+        joined && pair.0 == "hello out" && pair.1 == "r1"
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+priv fn agent_provider_error_ok(cfg: lealone.agent.CodeAgentConfig, msgs: Vec<lealone.agent.ChatMessage>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 500u16, "{\"error\":\"bad\"}".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let bad = try {
+            lealone.agent.send_chat_local(port, "/chat/completions".clone(), cfg.clone(), msgs.clone())?
+            false
+        } catch {
+            lealone.common.DbError.General { .. } => true,
+            _ => false,
+        }
+        let joined = task.join_ok()
+        bad && joined
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent HTTP provider loopback chat responses and error handling" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = lealone.agent.deepseek_config("key".clone())
+        let msgs: Vec<lealone.agent.ChatMessage> = Vec.new()
+        msgs.push(lealone.agent.ChatMessage.new("user".clone(), "hello".clone()))
+        assert agent_chat_provider_ok(cfg.clone(), msgs.clone())
+        assert agent_responses_provider_ok()
+        assert agent_provider_error_ok(cfg, msgs)
+    }
+}
+
+test "agent streaming SSE parsing and tool call registry" {
+    let cfg = lealone.agent.deepseek_config("k".clone())
+    let msgs: Vec<lealone.agent.ChatMessage> = Vec.new()
+    msgs.push(lealone.agent.ChatMessage.new("user".clone(), "hi".clone()))
+    let sreq = lealone.agent.build_chat_stream_request(cfg, msgs)
+    assert sreq.contains("\"stream\":true")
+    let raw = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\ndata: [DONE]\n"
+    assert lealone.agent.collect_chat_stream(raw.clone())? == "hello"
+    assert lealone.agent.parse_chat_stream_line("event: x".clone())? is .None
+    match lealone.agent.parse_chat_stream_line("data: [DONE]".clone())? {
+        .Some(d) => assert d.done,
+        .None => assert false,
+    }
+    let rraw = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"B\"}\ndata: {\"type\":\"response.completed\"}\n"
+    assert lealone.agent.collect_responses_stream(rraw)? == "AB"
+    let chat_json = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":1,\\\"b\\\":2}\"}}]}}]}"
+    let calls = lealone.agent.parse_tool_calls(chat_json)?
+    assert calls.len() == 1u64
+    assert calls[0].id == "c1" && calls[0].name == "add"
+    assert calls[0].arguments.contains("\"a\":1")
+    let resp_json = "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}]}"
+    let rcalls = lealone.agent.parse_tool_calls(resp_json)?
+    assert rcalls.len() == 1u64 && rcalls[0].id == "r1" && rcalls[0].name == "echo"
+    let reg = lealone.agent.ToolRegistry.builtins()
+    let names = lealone.agent.ToolRegistry.names(reg.clone())
+    assert names.len() == 3u64
+    assert lealone.agent.ToolRegistry.call(reg.clone(), "echo".clone(), "{\"text\":\"hi\"}".clone())? == "hi"
+    assert lealone.agent.ToolRegistry.call(reg.clone(), "add".clone(), "{\"a\":1,\"b\":2}".clone())? == "3"
+    assert lealone.agent.ToolRegistry.call(reg.clone(), "upper".clone(), "{\"text\":\"ab\"}".clone())? == "AB"
+    let results = lealone.agent.ToolRegistry.execute_calls(reg.clone(), calls)?
+    assert results.len() == 1u64 && results[0].0 == "c1" && results[0].1 == "3"
+    let bad = try {
+        lealone.agent.ToolRegistry.call(reg, "nope".clone(), "{}".clone())?
+        false
+    } catch {
+        lealone.common.DbError.General { .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+priv fn agent_stream_provider_ok(cfg: lealone.agent.CodeAgentConfig, msgs: Vec<lealone.agent.ChatMessage>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\ndata: [DONE]\n".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let ans = try {
+            lealone.agent.send_chat_stream_local(port, "/chat/completions".clone(), cfg.clone(), msgs.clone())?
+        } catch {
+            err => {
+                let _ = err
+                "ERR".clone()
+            },
+        }
+        let joined = task.join_ok()
+        joined && ans == "hello"
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent streaming provider over loopback HTTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = lealone.agent.deepseek_config("key".clone())
+        let msgs: Vec<lealone.agent.ChatMessage> = Vec.new()
+        msgs.push(lealone.agent.ChatMessage.new("user".clone(), "hi".clone()))
+        assert agent_stream_provider_ok(cfg, msgs)
+    }
+}
+
+priv fn agent_responses_stream_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"B\"}\ndata: {\"type\":\"response.completed\"}\n".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let ans = try {
+            lealone.agent.send_responses_stream_local(port, "/responses".clone(), lealone.agent.doubao_config("k".clone()), "hi".clone(), Option.Some("p0".clone()))?
+        } catch {
+            err => {
+                let _ = err
+                "ERR".clone()
+            },
+        }
+        let joined = task.join_ok()
+        joined && ans == "AB"
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent responses streaming provider over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert agent_responses_stream_ok()
+    }
+}
+
+test "agent multi-step tool loop" {
+    let reg = lealone.agent.ToolRegistry.builtins()
+    let responses: Vec<str> = Vec.new()
+    responses.push("{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":2,\\\"b\\\":5}\"}}]}}]}".clone())
+    responses.push("{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c2\",\"function\":{\"name\":\"upper\",\"arguments\":\"{\\\"text\\\":\\\"done\\\"}\"}}]}}]}".clone())
+    responses.push("0:final answer".clone())
+    let res = lealone.agent.run_tool_loop(reg, responses)?
+    assert res.steps.len() == 2u64
+    assert res.steps[0].id == "c1" && res.steps[0].result == "7"
+    assert res.steps[1].id == "c2" && res.steps[1].result == "DONE"
+    assert res.final_text == "final answer"
+}
+
+test "agent responses tool loop and cumulative streaming loop" {
+    let reg = lealone.agent.ToolRegistry.builtins()
+    let responses: Vec<str> = Vec.new()
+    responses.push("{\"output\":[{\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"add\",\"arguments\":\"{\\\"a\\\":3,\\\"b\\\":4}\"}]}".clone())
+    responses.push("{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"resp done\"}]}]}".clone())
+    let res = lealone.agent.run_responses_tool_loop(reg.clone(), responses)?
+    assert res.steps.len() == 1u64 && res.steps[0].result == "7"
+    assert res.final_text == "resp done"
+    let streams: Vec<str> = Vec.new()
+    streams.push("data: {\"choices\":[{\"delta\":{\"content\":\"0:\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\ndata: [DONE]\n".clone())
+    let sres = lealone.agent.run_streaming_chat_loop(reg, streams)?
+    assert sres.steps.len() == 0u64 && sres.final_text == "done"
+}
+
+test "agent chat and responses session state" {
+    let cfg = lealone.agent.deepseek_config("k".clone())
+    let s = lealone.agent.ChatSession.new(cfg.clone())
+    let s = lealone.agent.ChatSession.add_user(s, "first".clone())
+    let s = lealone.agent.ChatSession.add_assistant(s, "reply1".clone())
+    let s = lealone.agent.ChatSession.add_user(s, "second".clone())
+    assert s.messages.len() == 3u64
+    let req = lealone.agent.ChatSession.build_request(s.clone())
+    assert req.contains("\"content\":\"first\"") && req.contains("\"content\":\"reply1\"") && req.contains("\"content\":\"second\"")
+    let sreq = lealone.agent.ChatSession.build_stream_request(s)
+    assert sreq.contains("\"stream\":true")
+    let rs = lealone.agent.ResponsesSession.new(cfg.clone())
+    let rreq1 = lealone.agent.ResponsesSession.build_request(rs.clone(), "q1".clone())
+    assert !rreq1.contains("previous_response_id")
+    let turn1 = lealone.agent.ResponsesSession.take_turn(rs, "{\"id\":\"r1\",\"output_text\":\"a1\"}".clone())?
+    assert turn1.0 == "a1"
+    assert lealone.agent.ResponsesSession.previous_id(turn1.1.clone()) == Option.Some("r1")
+    assert lealone.agent.ResponsesSession.turn_count(turn1.1.clone()) == 1u64
+    let rreq2 = lealone.agent.ResponsesSession.build_request(turn1.1.clone(), "q2".clone())
+    assert rreq2.contains("\"previous_response_id\":\"r1\"")
+    let turn2 = lealone.agent.ResponsesSession.take_turn(turn1.1, "{\"output_text\":\"a2\"}".clone())?
+    assert turn2.0 == "a2"
+    assert lealone.agent.ResponsesSession.previous_id(turn2.1.clone()) == Option.Some("r1")
+    assert lealone.agent.ResponsesSession.turn_count(turn2.1) == 2u64
+}
+
+priv fn agent_chat_session_local_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"session answer\"}}]}".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let s = lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone()))
+        let pair = try {
+            lealone.agent.ChatSession.send_local(s, port, "/chat".clone(), "hello".clone())?
+        } catch {
+            err => {
+                let _ = err
+                ("ERR".clone(), lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone())))
+            },
+        }
+        let joined = task.join_ok()
+        let req = lealone.agent.ChatSession.build_request(pair.1.clone())
+        joined && pair.0 == "session answer" && pair.1.messages.len() == 2u64 && req.contains("session answer")
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+priv fn agent_responses_session_local_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "{\"id\":\"r9\",\"output_text\":\"resp ans\"}".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let s = lealone.agent.ResponsesSession.new(lealone.agent.doubao_config("k".clone()))
+        let pair = try {
+            lealone.agent.ResponsesSession.send_turn_local(s, port, "/responses".clone(), "hi".clone())?
+        } catch {
+            err => {
+                let _ = err
+                ("ERR".clone(), lealone.agent.ResponsesSession.new(lealone.agent.doubao_config("k".clone())))
+            },
+        }
+        let joined = task.join_ok()
+        joined && pair.0 == "resp ans" && lealone.agent.ResponsesSession.previous_id(pair.1) == Option.Some("r9")
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent stateful sessions over loopback provider" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert agent_chat_session_local_ok()
+        assert agent_responses_session_local_ok()
+    }
+}
+
+test "agent multi-turn streaming tool session" {
+    let reg = lealone.agent.ToolRegistry.builtins()
+    let tc_json = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":2,\\\"b\\\":5}\"}}]}}]}"
+    let delta1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "content".clone(), std.json.Value.Str { value: tc_json.clone() })
+    let ch1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "delta".clone(), delta1)
+    let its1: Vec<std.json.Value> = Vec.new()
+    its1.push(ch1)
+    let ev1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "choices".clone(), lealone.orm.json.json_array(its1))
+    let stream1 = "data: ${lealone.orm.json.json_encode(ev1)}\n\ndata: [DONE]\n"
+    let delta2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "content".clone(), std.json.Value.Str { value: "final stream answer".clone() })
+    let ch2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "delta".clone(), delta2)
+    let its2: Vec<std.json.Value> = Vec.new()
+    its2.push(ch2)
+    let ev2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "choices".clone(), lealone.orm.json.json_array(its2))
+    let stream2 = "data: ${lealone.orm.json.json_encode(ev2)}\n\ndata: [DONE]\n"
+    let sess = lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone()))
+    let sess = lealone.agent.ChatSession.add_user(sess, "go".clone())
+    let streams: Vec<str> = Vec.new()
+    streams.push(stream1)
+    streams.push(stream2)
+    let pair = lealone.agent.ChatSession.run_tool_streams(sess, reg, streams)?
+    assert pair.0.steps.len() == 1u64 && pair.0.steps[0].result == "7"
+    assert pair.0.final_text == "final stream answer"
+    assert pair.1.messages.len() == 4u64
+    assert pair.1.messages[3].role == "assistant" && pair.1.messages[3].content == "final stream answer"
+}
+
+priv fn agent_stream_session_local_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}\n\ndata: [DONE]\n".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let s = lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone()))
+        let pair = try {
+            lealone.agent.ChatSession.send_stream_local(s, port, "/chat".clone(), "hi".clone())?
+        } catch {
+            err => { let _ = err; ("ERR".clone(), lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone()))) }
+        }
+        let joined = task.join_ok()
+        joined && pair.0 == "streamed" && pair.1.messages.len() == 2u64
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+priv fn agent_responses_stream_session_local_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork {
+            agent_listen_in_fork(ch, 200u16, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"resp stream\"}\ndata: {\"type\":\"response.completed\"}\n".clone())
+        }
+        let port = ch.recv() ?? 0u16
+        let s = lealone.agent.ResponsesSession.new(lealone.agent.doubao_config("k".clone()))
+        let pair = try {
+            lealone.agent.ResponsesSession.send_stream_turn_local(s, port, "/responses".clone(), "hi".clone())?
+        } catch {
+            err => { let _ = err; ("ERR".clone(), lealone.agent.ResponsesSession.new(lealone.agent.doubao_config("k".clone()))) }
+        }
+        let joined = task.join_ok()
+        joined && pair.0 == "resp stream" && lealone.agent.ResponsesSession.turn_count(pair.1) == 1u64
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent streaming sessions over loopback provider" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert agent_stream_session_local_ok()
+        assert agent_responses_stream_session_local_ok()
+    }
+}
+
+priv fn agent_stub_serve_multi(
+    move lfd: std.os.Fd,
+    bodies: Vec<str>,
+    expects: Vec<str>,
+) -> bool needs { std.sys.Net } {
+    let ok = true
+    let i = 0u64
+    while ok && i < bodies.len() {
+        let acc: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(lfd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match acc {
+            .None => ok = false,
+            .Some(conn) => {
+                let buf = std.bytes.Bytes.new()
+                let _got = try {
+                    std.sys.Net.recv_upto(conn, mut buf, 8192u64)?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                let req_text = std.bytes.to_str(buf.view_of()) ?? ""
+                if i < expects.len() && expects[i].len() > 0u64 && !req_text.contains(expects[i]) {
+                    ok = false
+                } else {
+                    let body = bodies[i].clone()
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+                    let rb = std.bytes.of_str(resp)
+                    let _sent = try {
+                        std.sys.Net.send(conn, rb.view_of())?
+                    } catch {
+                        std.sys.IoError { .. } => (),
+                    }
+                }
+                std.sys.Net.close_quiet(move conn)
+                i += 1u64
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move lfd)
+    ok
+}
+
+priv fn agent_listen_multi_in_fork(
+    ch: std.sync.Channel<u16>,
+    bodies: Vec<str>,
+    expects: Vec<str>,
+) -> bool needs { std.sys.Net } {
+    let lfd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => {
+            match ch.send(0u16) { .Ok(_) => {}, .Err(e) => match e { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => { let _ = item } } }
+            return false
+        },
+    }
+    let port = std.sys.Net.local_port(lfd) ?? 0u16
+    match ch.send(port) { .Ok(_) => {}, .Err(e) => match e { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => { let _ = item } } }
+    agent_stub_serve_multi(move lfd, bodies, expects)
+}
+
+priv fn agent_stream_tool_provider_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let reg = lealone.agent.ToolRegistry.builtins()
+    let tc_json = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":2,\\\"b\\\":5}\"}}]}}]}"
+    let delta1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "content".clone(), std.json.Value.Str { value: tc_json.clone() })
+    let ch1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "delta".clone(), delta1)
+    let its1: Vec<std.json.Value> = Vec.new()
+    its1.push(ch1)
+    let ev1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "choices".clone(), lealone.orm.json.json_array(its1))
+    let stream1 = "data: ${lealone.orm.json.json_encode(ev1)}\n\ndata: [DONE]\n"
+    let delta2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "content".clone(), std.json.Value.Str { value: "done streaming tool".clone() })
+    let ch2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "delta".clone(), delta2)
+    let its2: Vec<std.json.Value> = Vec.new()
+    its2.push(ch2)
+    let ev2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "choices".clone(), lealone.orm.json.json_array(its2))
+    let stream2 = "data: ${lealone.orm.json.json_encode(ev2)}\n\ndata: [DONE]\n"
+    let bodies: Vec<str> = Vec.new()
+    bodies.push(stream1)
+    bodies.push(stream2)
+    let expects: Vec<str> = Vec.new()
+    expects.push("".clone())
+    expects.push("\"content\":\"7\"".clone())
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork { agent_listen_multi_in_fork(ch, bodies.clone(), expects.clone()) }
+        let port = ch.recv() ?? 0u16
+        let s = lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone()))
+        let pair = try {
+            lealone.agent.ChatSession.send_stream_tool_local(s, port, "/chat".clone(), "go".clone(), reg)?
+        } catch {
+            err => {
+                let _ = err
+                (lealone.agent.ToolLoopResult { steps: Vec.new(), final_text: "ERR".clone() }, lealone.agent.ChatSession.new(lealone.agent.deepseek_config("k".clone())))
+            },
+        }
+        let joined = task.join_ok()
+        joined && pair.0.steps.len() == 1u64 && pair.0.steps[0].result == "7" && pair.0.final_text == "done streaming tool" && pair.1.messages.len() >= 4u64
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent real multi-turn streaming tool provider session" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert agent_stream_tool_provider_ok()
+    }
+}
+
+priv fn agent_responses_stream_tool_provider_ok() -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let reg = lealone.agent.ToolRegistry.builtins()
+    let tool_json = "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"add\",\"arguments\":\"{\\\"a\\\":3,\\\"b\\\":4}\"}]}"
+    let ev1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "response.output_text.delta".clone() })
+    let ev1 = lealone.orm.json.json_put(ev1, "delta".clone(), std.json.Value.Str { value: tool_json.clone() })
+    let resp1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "id".clone(), std.json.Value.Str { value: "resp1".clone() })
+    let done1 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "response.completed".clone() })
+    let done1 = lealone.orm.json.json_put(done1, "response".clone(), resp1)
+    let stream1 = "data: ${lealone.orm.json.json_encode(ev1)}\n\ndata: ${lealone.orm.json.json_encode(done1)}\n"
+    let ev2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "response.output_text.delta".clone() })
+    let ev2 = lealone.orm.json.json_put(ev2, "delta".clone(), std.json.Value.Str { value: "responses tool done".clone() })
+    let resp2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "id".clone(), std.json.Value.Str { value: "resp2".clone() })
+    let done2 = lealone.orm.json.json_put(lealone.orm.json.json_object(), "type".clone(), std.json.Value.Str { value: "response.completed".clone() })
+    let done2 = lealone.orm.json.json_put(done2, "response".clone(), resp2)
+    let stream2 = "data: ${lealone.orm.json.json_encode(ev2)}\n\ndata: ${lealone.orm.json.json_encode(done2)}\n"
+    let bodies: Vec<str> = Vec.new()
+    bodies.push(stream1)
+    bodies.push(stream2)
+    let expects: Vec<str> = Vec.new()
+    expects.push("".clone())
+    expects.push("\"input\":\"7\"".clone())
+    let ch = std.sync.Channel.new<u16>(1u64)
+    let ok: bool = scope {
+        let task = fork { agent_listen_multi_in_fork(ch, bodies.clone(), expects.clone()) }
+        let port = ch.recv() ?? 0u16
+        let s = lealone.agent.ResponsesSession.new(lealone.agent.doubao_config("k".clone()))
+        let pair = try {
+            lealone.agent.ResponsesSession.send_stream_tool_local(s, port, "/responses".clone(), "go".clone(), reg)?
+        } catch {
+            err => {
+                let _ = err
+                (lealone.agent.ToolLoopResult { steps: Vec.new(), final_text: "ERR".clone() }, lealone.agent.ResponsesSession.new(lealone.agent.doubao_config("k".clone())))
+            },
+        }
+        let joined = task.join_ok()
+        joined && pair.0.steps.len() == 1u64 && pair.0.steps[0].result == "7"
+            && pair.0.final_text == "responses tool done"
+            && lealone.agent.ResponsesSession.previous_id(pair.1.clone()) == Option.Some("resp2")
+            && lealone.agent.ResponsesSession.turn_count(pair.1) == 2u64
+    }
+    std.sync.Channel.close_drain<u16>(move ch, |move x| {})
+    ok
+}
+
+test "agent responses multi-turn streaming tool provider session" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert agent_responses_stream_tool_provider_ok()
+    }
+}

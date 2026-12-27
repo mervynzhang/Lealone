@@ -1,0 +1,64 @@
+/// JDBC Statement/PreparedStatement batch bookkeeping on top of SQL execution.
+namespace lealone.sql;
+
+pub struct StatementBatch {
+    priv queries: Vec<str>,
+}
+
+pub fn StatementBatch.new() -> StatementBatch {
+    StatementBatch { queries: Vec.new() }
+}
+
+pub fn StatementBatch.add_batch(mut b: StatementBatch, sql: str) -> () {
+    b.queries.push(sql.clone())
+}
+
+pub fn StatementBatch.clear_batch(mut b: StatementBatch) -> () {
+    b.queries = Vec.new()
+}
+
+pub fn StatementBatch.count(b: StatementBatch) -> u64 {
+    b.queries.len()
+}
+
+pub fn StatementBatch.execute_batch(
+    mut b: StatementBatch,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<u64> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..b.queries.len() {
+        let r = lealone.sql.execute(mut db, mut s, b.queries[i].clone())?
+        counts.push(r.changes)
+    }
+    counts
+}
+
+pub struct PreparedBatch {
+    priv stmt: PreparedStatement,
+    priv batches: Vec<Vec<lealone.common.Value>>,
+}
+
+pub fn PreparedBatch.new(stmt: PreparedStatement) -> PreparedBatch {
+    PreparedBatch { stmt: stmt.clone(), batches: Vec.new() }
+}
+
+pub fn PreparedBatch.add_batch(mut b: PreparedBatch, params: Vec<lealone.common.Value>) -> () {
+    b.batches.push(params.clone())
+}
+
+pub fn PreparedBatch.clear_batch(mut b: PreparedBatch) -> () {
+    b.batches = Vec.new()
+}
+
+pub fn PreparedBatch.count(b: PreparedBatch) -> u64 {
+    b.batches.len()
+}
+
+pub fn PreparedBatch.execute_batch(
+    mut b: PreparedBatch,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<u64> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    PreparedStatement.execute_batch_counts(b.stmt.clone(), mut db, mut s, b.batches.clone())?
+}

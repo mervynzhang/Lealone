@@ -1,0 +1,137 @@
+/// Multi-version transactional DB object snapshot with idempotent commit/rollback.
+namespace lealone.db;
+
+pub struct TdoObject {
+    pub name: str,
+    pub value: i64,
+}
+
+pub struct TransactionalDbObjects {
+    objects: Vec<(str, i64)>,
+    old: Option<std.Box<TransactionalDbObjects>>,
+    version: i64,
+    parent_version: i64,
+    need_gc: bool,
+}
+
+pub fn TransactionalDbObjects.new() -> TransactionalDbObjects {
+    TransactionalDbObjects {
+        objects: Vec.new(),
+        old: Option.None,
+        version: 0i64,
+        parent_version: 0i64,
+        need_gc: false,
+    }
+}
+
+pub fn TransactionalDbObjects.add(mut tdo: TransactionalDbObjects, obj: TdoObject) -> () {
+    for i in 0..tdo.objects.len() {
+        if tdo.objects[i].0 == obj.name {
+            tdo.objects[i] = (obj.name.clone(), obj.value)
+            return ()
+        }
+    }
+    tdo.objects.push((obj.name.clone(), obj.value))
+}
+
+pub fn TransactionalDbObjects.remove(mut tdo: TransactionalDbObjects, name: str) -> () {
+    let kept: Vec<(str, i64)> = Vec.new()
+    for i in 0..tdo.objects.len() {
+        if tdo.objects[i].0 != name { kept.push(tdo.objects[i].clone()) }
+    }
+    tdo.objects = kept
+}
+
+fn tdo_copy(mut tdo: TransactionalDbObjects, s: lealone.db.Session) -> () {
+    let tid = s.tx.id.to_i64()
+    if tdo.version != tid {
+        let old = TransactionalDbObjects.new()
+        old.objects = tdo.objects.clone()
+        old.old = match tdo.old {
+            Option.Some(b) => Option.Some(std.Box.new(std.Box.get(b).clone())),
+            Option.None => Option.None,
+        }
+        tdo.old = Option.Some(std.Box.new(old))
+        tdo.version = tid
+        tdo.parent_version = 0i64
+    }
+}
+
+pub fn TransactionalDbObjects.copy_on_add(
+    mut tdo: TransactionalDbObjects,
+    s: lealone.db.Session,
+    obj: TdoObject,
+) -> () {
+    tdo_copy(mut tdo, s)
+    TransactionalDbObjects.add(mut tdo, obj)
+}
+
+pub fn TransactionalDbObjects.copy_on_remove(
+    mut tdo: TransactionalDbObjects,
+    s: lealone.db.Session,
+    name: str,
+) -> () {
+    tdo_copy(mut tdo, s)
+    TransactionalDbObjects.remove(mut tdo, name)
+}
+
+pub fn TransactionalDbObjects.commit(mut tdo: TransactionalDbObjects) -> () {
+    if tdo.version <= 0i64 { return }
+    match tdo.old.clone() {
+        Option.Some(b) => {
+            let ob = std.Box.get(b).clone()
+            ob.version = tdo.version
+            ob.parent_version = tdo.parent_version
+            tdo.old = Option.Some(std.Box.new(ob))
+        },
+        Option.None => {},
+    }
+    tdo.version = 0i64
+    tdo.parent_version = 0i64
+    tdo.need_gc = true
+}
+
+pub fn TransactionalDbObjects.rollback(mut tdo: TransactionalDbObjects) -> () {
+    if tdo.version <= 0i64 { return }
+    match tdo.old.clone() {
+        Option.Some(b) => {
+            let ob = std.Box.get(b).clone()
+            tdo.objects = ob.objects.clone()
+            tdo.old = match ob.old {
+                Option.Some(bb) => Option.Some(std.Box.new(std.Box.get(bb).clone())),
+                Option.None => Option.None,
+            }
+        },
+        Option.None => {},
+    }
+    tdo.version = 0i64
+    tdo.parent_version = 0i64
+    tdo.need_gc = true
+}
+
+pub fn TransactionalDbObjects.version(tdo: TransactionalDbObjects) -> i64 { tdo.version }
+
+pub fn TransactionalDbObjects.old_version(tdo: TransactionalDbObjects) -> Option<i64> {
+    match tdo.old {
+        Option.Some(b) => Option.Some(std.Box.get(b).version),
+        Option.None => Option.None,
+    }
+}
+
+pub fn TransactionalDbObjects.has_old(tdo: TransactionalDbObjects) -> bool {
+    tdo.old is Option.Some(_)
+}
+
+pub fn TransactionalDbObjects.find(
+    tdo: TransactionalDbObjects,
+    s: lealone.db.Session,
+    name: str,
+) -> Option<TdoObject> {
+    let _ = s
+    for i in 0..tdo.objects.len() {
+        if tdo.objects[i].0 == name {
+            return Option.Some(TdoObject { name: tdo.objects[i].0.clone(), value: tdo.objects[i].1 })
+        }
+    }
+    Option.None
+}

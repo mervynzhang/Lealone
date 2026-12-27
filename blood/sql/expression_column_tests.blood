@@ -1,0 +1,32 @@
+namespace lealone.sql.tests;
+
+test "ExpressionColumn schema-qualified alias column and hidden rowid" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("exprcol1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ExpressionColumnTest")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS ExpressionColumnTest(id int, name varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "insert into ExpressionColumnTest(id, name) values(1, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "insert into ExpressionColumnTest(id, name) values(1, 'b1')")?
+        lealone.sql.execute(mut db, mut s, "insert into ExpressionColumnTest(id, name) values(2, 'a2')")?
+        lealone.sql.execute(mut db, mut s, "insert into ExpressionColumnTest(id, name) values(2, 'b2')")?
+        lealone.sql.execute(mut db, mut s, "insert into ExpressionColumnTest(id, name) values(3, 'a3')")?
+        lealone.sql.execute(mut db, mut s, "insert into ExpressionColumnTest(id, name) values(3, 'b3')")?
+
+        // table-qualified alias column with optional schema prefix
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT public.t.id FROM ExpressionColumnTest as t")?
+        assert r1.rows.len() == 6u64
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "SELECT public.ExpressionColumnTest.id FROM ExpressionColumnTest as t")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT _rowid_, id, name FROM ExpressionColumnTest WHERE _rowid_>2")?
+        assert r2.rows.len() == 4u64
+        assert lealone.common.Value.as_i64(r2.rows[0u64].values[0u64].clone()) == Option.Some(3i64)
+        db.close_session(mut s)
+        db.close()
+    }
+}

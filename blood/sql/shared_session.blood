@@ -1,0 +1,117 @@
+/// Direct embedded concurrent session execution. Java embedded connections are
+/// thread-affine and wait for row locks without blocking the database engine;
+/// this helper mirrors that by releasing the shared Database mutex between
+/// cooperative lock-wait retries so another thread can commit and wake it.
+namespace lealone.sql;
+
+pub enum SharedExecResult {
+    Success { result: QueryResult },
+    Failure { error: lealone.common.DbError },
+}
+
+pub fn SharedExecResult.is_ok(r: SharedExecResult) -> bool {
+    match r {
+        SharedExecResult.Success { .. } => true,
+        SharedExecResult.Failure { .. } => false,
+    }
+}
+
+pub fn SharedExecResult.error_message(r: SharedExecResult) -> str {
+    match r {
+        SharedExecResult.Success { .. } => "".clone(),
+        SharedExecResult.Failure { error } => lealone.common.DbError.message(error),
+    }
+}
+
+pub fn SharedExecResult.error_code(r: SharedExecResult) -> i32 {
+    match r {
+        SharedExecResult.Success { .. } => 0i32,
+        SharedExecResult.Failure { error } => lealone.common.DbError.error_code(error),
+    }
+}
+
+pub fn SharedExecResult.changes(r: SharedExecResult) -> u64 {
+    match r {
+        SharedExecResult.Success { result } => result.changes,
+        SharedExecResult.Failure { .. } => 0u64,
+    }
+}
+
+pub fn SharedExecResult.row_count(r: SharedExecResult) -> u64 {
+    match r {
+        SharedExecResult.Success { result } => result.rows.len(),
+        SharedExecResult.Failure { .. } => 0u64,
+    }
+}
+
+pub fn SharedExecResult.text(r: SharedExecResult, row: u64, col: u64) -> str {
+    match r {
+        SharedExecResult.Success { result } => {
+            if row < result.rows.len() && col < result.rows[row].values.len() {
+                lealone.common.Value.to_text(result.rows[row].values[col].clone())
+            } else {
+                "".clone()
+            }
+        },
+        SharedExecResult.Failure { .. } => "".clone(),
+    }
+}
+
+fn shared_exec_once(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    move s: lealone.db.Session,
+    sql: str,
+) -> (SharedExecResult, lealone.db.Session) needs { std.sys.Clock, std.sys.Fs } {
+    shared.with_mutex(|mut db: lealone.db.Database| -> (SharedExecResult, lealone.db.Session) {
+        let out = try {
+            let r = lealone.sql.execute(mut db, mut s, sql.clone())?
+            SharedExecResult.Success { result: r }
+        } catch {
+            e => SharedExecResult.Failure { error: e },
+        }
+        (out, s)
+    })
+}
+
+pub fn execute_shared(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    move s: lealone.db.Session,
+    sql: str,
+) -> (SharedExecResult, lealone.db.Session) needs { std.sys.Clock, std.sys.Fs } {
+    let cur = s
+    let saved_retry = cur.lock_wait_retry
+    cur.lock_wait_retry = true
+    let timeout_ms = cur.lock_timeout
+    let timer = std.time.Timer.start()
+    let done = false
+    let final_res = SharedExecResult.Failure { error: lealone.common.timeout("Timeout trying to lock table") }
+    while !done {
+        let pair = shared_exec_once(shared, move cur, sql.clone())
+        cur = pair.1
+        let res = pair.0
+        if SharedExecResult.is_ok(res) {
+            final_res = res
+            done = true
+        } else {
+            let msg = SharedExecResult.error_message(res)
+            if msg == "Lock wait retry" {
+                if timeout_ms == 0u64 || timer.elapsed_ms() >= timeout_ms {
+                    let tx_id = cur.tx.id
+                    let _ = shared.with_mutex(|mut db: lealone.db.Database| -> bool {
+                        lealone.aote.AOTransactionEngine.clear_wait_locks(mut db.engine, tx_id)
+                        true
+                    })
+                    final_res = SharedExecResult.Failure { error: lealone.common.timeout("Timeout trying to lock table") }
+                    done = true
+                } else {
+                    std.time.sleep(std.time.nanos(10_000_000u64))
+                }
+            } else {
+                final_res = res
+                done = true
+            }
+        }
+    }
+    cur.lock_wait_retry = saved_retry
+    (final_res, cur)
+}

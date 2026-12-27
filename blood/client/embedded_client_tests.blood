@@ -1,0 +1,101 @@
+namespace lealone.client.tests;
+
+test "real embedded JDBC connection executes CRUD and persists across reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-embedded-conn-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_base_dir(dir.clone())
+        let url = "jdbc:lealone:embed:embed_persist;user=root;password="
+        let c = lealone.client.JdbcDriver.connect_with_config(url.clone(), cfg.clone())?
+        assert !lealone.client.EmbeddedConnection.is_closed(c)
+        assert lealone.client.EmbeddedConnection.execute_update(mut c, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT)".clone())? == 0u64
+        assert lealone.client.EmbeddedConnection.execute_update(mut c, "INSERT INTO items VALUES (1, 'one')".clone())? == 1u64
+        assert lealone.client.EmbeddedConnection.execute_update(mut c, "INSERT INTO items VALUES (2, 'two')".clone())? == 1u64
+        assert lealone.client.EmbeddedConnection.execute_update(mut c, "UPDATE items SET name = 'TWO' WHERE id = 2".clone())? == 1u64
+        let q = lealone.client.EmbeddedConnection.execute_query(mut c, "SELECT count(*), sum(id) FROM items".clone())?
+        assert q.rows.len() == 1u64
+        assert q.rows[0].values[0].as_i64() == Option.Some(2i64)
+        assert q.rows[0].values[1].as_i64() == Option.Some(3i64)
+        lealone.client.EmbeddedConnection.close(mut c)
+        assert lealone.client.EmbeddedConnection.is_closed(c)
+        let closed_err = try {
+            let _ = lealone.client.EmbeddedConnection.execute_query(mut c, "SELECT * FROM items".clone())?
+            false
+        } catch { e => lealone.common.DbError.error_code(e) == 90007 }
+        assert closed_err
+
+        let c2 = lealone.client.JdbcDriver.connect_with_config(url, cfg)?
+        let q2 = lealone.client.EmbeddedConnection.execute_query(mut c2, "SELECT name FROM items WHERE id = 2".clone())?
+        assert q2.rows.len() == 1u64
+        assert q2.rows[0].values[0].as_str() == Option.Some("TWO")
+        lealone.client.EmbeddedConnection.close(mut c2)
+    }
+}
+
+test "real embedded JDBC prepared statement batch transactions isolation and metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-embedded-prep-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_base_dir(dir.clone())
+        let c = lealone.client.JdbcDriver.connect_with_config(
+            "jdbc:lealone:embed:embed_prep?PERSISTENT=false".clone(), cfg,
+        )?
+        let _ = lealone.client.EmbeddedConnection.execute_update(mut c, "CREATE TABLE p (id INT PRIMARY KEY, v INT)".clone())?
+
+        // prepared batch (same embedded JDBC PreparedStatement helpers, through real connection)
+        let ins = lealone.client.EmbeddedConnection.prepare(c, "INSERT INTO p VALUES(?, ?)".clone())
+        assert lealone.sql.JdbcPreparedStatement.param_meta_count(ins.clone()) == 2u64
+        for i in 1i64..=5i64 {
+            assert lealone.sql.JdbcPreparedStatement.set_int(mut ins, 1u64, i)
+            assert lealone.sql.JdbcPreparedStatement.set_int(mut ins, 2u64, i * 10i64)
+            assert lealone.sql.JdbcPreparedStatement.add_batch(mut ins)
+        }
+        let counts = lealone.client.EmbeddedConnection.execute_prepared_batch(mut c, ins)?
+        assert counts.len() == 5u64
+        for i in 0..counts.len() { assert counts[i] == 1u64 }
+
+        let sel = lealone.client.EmbeddedConnection.prepare(c, "SELECT id, v FROM p WHERE id >= ? ORDER BY id".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut sel, 1u64, 2i64)
+        let rs = lealone.client.EmbeddedConnection.execute_prepared_query(mut c, sel.clone())?
+        assert lealone.sql.JdbcPreparedResultSet.row_count(rs.clone()) == 4u64
+        assert lealone.sql.JdbcPreparedResultSet.next(mut rs)
+        assert lealone.sql.JdbcPreparedResultSet.get_int(rs.clone(), 1u64) == 2i64
+        assert lealone.sql.JdbcPreparedResultSet.get_int(rs, 2u64) == 20i64
+
+        // transaction commit/rollback through connection autoCommit toggle
+        lealone.client.EmbeddedConnection.set_auto_commit(mut c, false)?
+        let _ = lealone.client.EmbeddedConnection.execute_update(mut c, "INSERT INTO p VALUES(100, 1000)".clone())?
+        lealone.client.EmbeddedConnection.rollback(mut c)?
+        let qr = lealone.client.EmbeddedConnection.execute_query(mut c, "SELECT count(*) FROM p WHERE id = 100".clone())?
+        assert qr.rows[0].values[0].as_i64() == Option.Some(0i64)
+        let _ = lealone.client.EmbeddedConnection.execute_update(mut c, "INSERT INTO p VALUES(101, 1010)".clone())?
+        lealone.client.EmbeddedConnection.commit(mut c)?
+        let qr2 = lealone.client.EmbeddedConnection.execute_query(mut c, "SELECT count(*) FROM p WHERE id = 101".clone())?
+        assert qr2.rows[0].values[0].as_i64() == Option.Some(1i64)
+        lealone.client.EmbeddedConnection.set_auto_commit(mut c, true)?
+
+        // statement batch
+        let sqls: Vec<str> = Vec.new()
+        sqls.push("INSERT INTO p VALUES(200, 2000)".clone())
+        sqls.push("DELETE FROM p WHERE id = 200".clone())
+        let scounts = lealone.client.EmbeddedConnection.execute_statement_batch(mut c, sqls)?
+        assert scounts.len() == 2u64 && scounts[0u64] == 1u64 && scounts[1u64] == 1u64
+
+        // isolation/schema metadata and closed prepared error
+        assert lealone.client.EmbeddedConnection.set_transaction_isolation(mut c, 8i64)
+        assert lealone.client.EmbeddedConnection.get_transaction_isolation(c) == 8i64
+        lealone.client.EmbeddedConnection.set_schema(mut c, "MY_SCHEMA".clone())
+        assert lealone.client.EmbeddedConnection.get_schema(c) == "MY_SCHEMA"
+        lealone.client.EmbeddedConnection.close(mut c)
+        let p2 = lealone.client.JdbcDriver.connect_with_config(
+            "jdbc:lealone:embed:embed_prep?PERSISTENT=false".clone(),
+            lealone.common.default_config().with_base_dir(dir.clone()),
+        )?
+        lealone.client.EmbeddedConnection.close(mut p2)
+        let err = try {
+            let _ = lealone.client.EmbeddedConnection.execute_prepared_query(mut c, sel)?
+            false
+        } catch { e => lealone.common.DbError.error_code(e) == 90007 }
+        assert err
+    }
+}

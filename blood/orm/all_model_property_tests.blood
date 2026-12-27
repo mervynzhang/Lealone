@@ -1,0 +1,101 @@
+namespace lealone.orm.tests;
+
+priv fn amp_prop(name: str, kind: lealone.orm.ColumnKind, sql_type: str) -> lealone.orm.Property {
+    lealone.orm.Property.with_sql_type(lealone.orm.Property.new(name.clone(), kind, false, true), sql_type.clone())
+}
+
+test "AllModelProperty all column kinds insert find and JSON encode/decode" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_allprops1", lealone.common.default_config())
+        let s = db.create_session()
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(amp_prop("f1".clone(), lealone.orm.ColumnKind.Int, "INT".clone()))
+        props.push(amp_prop("f2".clone(), lealone.orm.ColumnKind.Bool, "BOOLEAN".clone()))
+        props.push(amp_prop("f3".clone(), lealone.orm.ColumnKind.Int, "TINYINT".clone()))
+        props.push(amp_prop("f4".clone(), lealone.orm.ColumnKind.Int, "SMALLINT".clone()))
+        props.push(amp_prop("f5".clone(), lealone.orm.ColumnKind.Int, "BIGINT".clone()))
+        props.push(amp_prop("f6".clone(), lealone.orm.ColumnKind.Int, "INT".clone()))
+        props.push(amp_prop("f7".clone(), lealone.orm.ColumnKind.Real, "DECIMAL".clone()))
+        props.push(amp_prop("f8".clone(), lealone.orm.ColumnKind.Real, "DOUBLE".clone()))
+        props.push(amp_prop("f9".clone(), lealone.orm.ColumnKind.Real, "REAL".clone()))
+        props.push(amp_prop("f10".clone(), lealone.orm.ColumnKind.Text, "TIME".clone()))
+        props.push(amp_prop("f11".clone(), lealone.orm.ColumnKind.Text, "DATE".clone()))
+        props.push(amp_prop("f12".clone(), lealone.orm.ColumnKind.Text, "TIMESTAMP".clone()))
+        props.push(amp_prop("f13".clone(), lealone.orm.ColumnKind.Text, "BINARY".clone()))
+        props.push(amp_prop("f14".clone(), lealone.orm.ColumnKind.Text, "TEXT".clone()))
+        props.push(amp_prop("f15".clone(), lealone.orm.ColumnKind.Text, "VARCHAR".clone()))
+        props.push(amp_prop("f16".clone(), lealone.orm.ColumnKind.Text, "VARCHAR".clone()))
+        props.push(amp_prop("f17".clone(), lealone.orm.ColumnKind.Text, "CHAR".clone()))
+        props.push(amp_prop("f18".clone(), lealone.orm.ColumnKind.Text, "BLOB".clone()))
+        props.push(amp_prop("f19".clone(), lealone.orm.ColumnKind.Text, "CLOB".clone()))
+        props.push(amp_prop("f20".clone(), lealone.orm.ColumnKind.Text, "UUID".clone()))
+        props.push(amp_prop("f21".clone(), lealone.orm.ColumnKind.Text, "ARRAY".clone()))
+        let table = lealone.orm.ModelTable.new("all_model_property".clone(), props)
+        lealone.sql.execute(mut db, mut s, lealone.orm.ModelTable.create_sql(table.clone()))?
+        let m = lealone.orm.OrmModel.new(table.clone())
+        let m = lealone.orm.OrmModel.set(m, "f1".clone(), lealone.common.Value.Int(1i64))
+        let m = lealone.orm.OrmModel.set(m, "f2".clone(), lealone.common.Value.Bool(true))
+        let m = lealone.orm.OrmModel.set(m, "f3".clone(), lealone.common.Value.Int(3i64))
+        let m = lealone.orm.OrmModel.set(m, "f4".clone(), lealone.common.Value.Int(4i64))
+        let m = lealone.orm.OrmModel.set(m, "f5".clone(), lealone.common.Value.Int(5i64))
+        let m = lealone.orm.OrmModel.set(m, "f6".clone(), lealone.common.Value.Int(6i64))
+        let m = lealone.orm.OrmModel.set(m, "f7".clone(), lealone.common.Value.Real(7.0f64))
+        let m = lealone.orm.OrmModel.set(m, "f8".clone(), lealone.common.Value.Real(8.0f64))
+        let m = lealone.orm.OrmModel.set(m, "f9".clone(), lealone.common.Value.Real(9.0f64))
+        let m = lealone.orm.OrmModel.set(m, "f10".clone(), lealone.common.Value.Text("12:34:56".clone()))
+        let m = lealone.orm.OrmModel.set(m, "f11".clone(), lealone.common.Value.Text("2024-01-02".clone()))
+        let m = lealone.orm.OrmModel.set(m, "f12".clone(), lealone.common.Value.Text("2024-01-02 03:04:05.678".clone()))
+        let b13: Vec<u8> = Vec.new()
+        b13.push(13u8)
+        let m = lealone.orm.OrmModel.set(m, "f13".clone(), lealone.common.Value.Bytes(b13))
+        let m = lealone.orm.OrmModel.set(m, "f14".clone(), lealone.common.Value.Text("14".clone()))
+        let m = lealone.orm.OrmModel.set(m, "f15".clone(), lealone.common.Value.Text("15".clone()))
+        let m = lealone.orm.OrmModel.set(m, "f16".clone(), lealone.common.Value.Text("16".clone()))
+        let m = lealone.orm.OrmModel.set(m, "f17".clone(), lealone.common.Value.Text("17".clone()))
+        let b18: Vec<u8> = Vec.new()
+        b18.push(1u8); b18.push(2u8); b18.push(3u8)
+        let m = lealone.orm.OrmModel.set(m, "f18".clone(), lealone.common.Value.Bytes(b18))
+        let m = lealone.orm.OrmModel.set(m, "f19".clone(), lealone.common.Value.Text("19".clone()))
+        let m = lealone.orm.OrmModel.set(m, "f20".clone(), lealone.common.Value.Text("20,200".clone()))
+        let arr: Vec<lealone.common.Value> = Vec.new()
+        arr.push(lealone.common.Value.Text("21".clone()))
+        arr.push(lealone.common.Value.Int(210i64))
+        let m = lealone.orm.OrmModel.set(m, "f21".clone(), lealone.common.Value.Array(arr))
+        assert m.insert(mut db, mut s)?.changes == 1u64
+        let found = match lealone.orm.OrmModel.find_first(lealone.orm.OrmModel.new(table.clone()), mut db, mut s)? {
+            .Some(v) => v,
+            .None => { assert false; lealone.orm.OrmModel.new(table.clone()) },
+        }
+        match lealone.common.Value.as_bytes(lealone.orm.OrmModel.get(found.clone(), "f13".clone())) {
+            .Some(bs) => assert bs.len() == 1u64 && bs[0] == 13u8,
+            .None => assert false,
+        }
+        match lealone.common.Value.as_bytes(lealone.orm.OrmModel.get(found.clone(), "f18".clone())) {
+            .Some(bs) => assert bs.len() == 3u64 && bs[0] == 1u8 && bs[1] == 2u8 && bs[2] == 3u8,
+            .None => assert false,
+        }
+        assert lealone.common.Value.as_str(lealone.orm.OrmModel.get(found.clone(), "f19".clone())) == Option.Some("19")
+        assert lealone.common.Value.as_str(lealone.orm.OrmModel.get(found.clone(), "f20".clone())) == Option.Some("20,200")
+        match lealone.common.Value.as_array(lealone.orm.OrmModel.get(found.clone(), "f21".clone())) {
+            .Some(a) => assert a.len() == 2u64 && lealone.common.Value.as_str(a[0].clone()) == Option.Some("21") && lealone.common.Value.as_i64(a[1].clone()) == Option.Some(210i64),
+            .None => assert false,
+        }
+        let encoded = lealone.orm.OrmModel.encode(found.clone())
+        let decoded = lealone.orm.OrmModel.decode(table.clone(), encoded)?
+        match lealone.common.Value.as_bytes(lealone.orm.OrmModel.get(decoded.clone(), "f13".clone())) {
+            .Some(bs) => assert bs.len() == 1u64 && bs[0] == 13u8,
+            .None => assert false,
+        }
+        match lealone.common.Value.as_bytes(lealone.orm.OrmModel.get(decoded.clone(), "f18".clone())) {
+            .Some(bs) => assert bs.len() == 3u64 && bs[0] == 1u8 && bs[1] == 2u8 && bs[2] == 3u8,
+            .None => assert false,
+        }
+        assert lealone.common.Value.as_str(lealone.orm.OrmModel.get(decoded.clone(), "f19".clone())) == Option.Some("19")
+        assert lealone.common.Value.as_str(lealone.orm.OrmModel.get(decoded.clone(), "f20".clone())) == Option.Some("20,200")
+        match lealone.common.Value.as_array(lealone.orm.OrmModel.get(decoded, "f21".clone())) {
+            .Some(a) => assert a.len() == 2u64 && lealone.common.Value.as_str(a[0].clone()) == Option.Some("21") && lealone.common.Value.as_i64(a[1].clone()) == Option.Some(210i64),
+            .None => assert false,
+        }
+        db.close()
+    }
+}

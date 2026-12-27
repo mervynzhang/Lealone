@@ -1,0 +1,45 @@
+namespace lealone.sql.tests;
+
+test "CollectionTypeServiceTest service collection type methods and map return" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("collection_service_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP SERVICE IF EXISTS collection_type_service")?
+        lealone.sql.execute(mut db, mut s, "create service collection_type_service ( m1() list, m2() list<int>, m3() set, m4() set<varchar>, m5() map, m6() map<int, varchar>, m7(p1 list<int>, p2 set<varchar>, p3 map<int, varchar>, p4 int) map<int, varchar> ) package 'com.lealone.test.service.generated' implement by 'com.lealone.test.service.impl.CollectionTypeServiceImpl' generate code './src/test/java'")?
+        let svc = match db.find_service("collection_type_service".clone()) {
+            Option.Some(v) => v,
+            Option.None => { assert false; lealone.db.ServiceDef { name: "".clone(), methods: Vec.new() } },
+        }
+        assert svc.methods.len() == 7u64
+        assert svc.methods[6u64].params.len() == 4u64
+        assert svc.methods[6u64].return_type == "map<int,varchar>"
+
+        let p1: Vec<lealone.common.Value> = Vec.new()
+        p1.push(lealone.common.Value.Int(100i64))
+        p1.push(lealone.common.Value.Int(200i64))
+        let p2: Vec<lealone.common.Value> = Vec.new()
+        p2.push(lealone.common.Value.Text("abc".clone()))
+        p2.push(lealone.common.Value.Text("def".clone()))
+        let mp1: Vec<lealone.common.Value> = Vec.new()
+        mp1.push(lealone.common.Value.Int(10i64)); mp1.push(lealone.common.Value.Text("a".clone()))
+        let mp2: Vec<lealone.common.Value> = Vec.new()
+        mp2.push(lealone.common.Value.Int(20i64)); mp2.push(lealone.common.Value.Text("b".clone()))
+        let p3: Vec<lealone.common.Value> = Vec.new()
+        p3.push(lealone.common.Value.Array(mp1)); p3.push(lealone.common.Value.Array(mp2))
+        let args: Vec<lealone.common.Value> = Vec.new()
+        args.push(lealone.common.Value.Array(p1))
+        args.push(lealone.common.Value.Array(p2))
+        args.push(lealone.common.Value.Array(p3))
+        args.push(lealone.common.Value.Int(1i64))
+
+        let r = lealone.sql.execute_service_call(mut db, mut s, "collection_type_service".clone(), "m7".clone(), args)?
+        let out = lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone())
+        assert out == "[[10,a],[20,b]]"
+        let list_r = lealone.sql.execute_service_call(mut db, mut s, "collection_type_service".clone(), "m1".clone(), Vec.new())?
+        assert lealone.common.Value.to_text(list_r.rows[0u64].values[0u64].clone()) == "[100,200]"
+        let null_r = lealone.sql.execute_service_call(mut db, mut s, "collection_type_service".clone(), "m2".clone(), Vec.new())?
+        assert null_r.rows[0u64].values[0u64].clone().is_null()
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,113 @@
+/// JSON representation for Value/ValueMap/ValueArray service results.
+namespace lealone.common;
+
+pub enum JsonNode {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Array(Vec<JsonNode>),
+    Object(Vec<(str, JsonNode)>),
+}
+
+pub fn JsonNode.from_value(v: Value) -> JsonNode {
+    match v {
+        Value.Null => JsonNode.Null,
+        Value.Bool(b) => JsonNode.Bool(b),
+        Value.Int(i) => JsonNode.Int(i),
+        Value.Real(f) => JsonNode.Real(f),
+        Value.Decimal { .. } => JsonNode.Text(lealone.common.decimal_to_text(v.clone())),
+        Value.Text(s) => JsonNode.Text(s.clone()),
+        Value.Enum { label, .. } => JsonNode.Text(label.clone()),
+        Value.Bytes(bs) => {
+            let digits = "0123456789abcdef"
+            let out = ""
+            for i in 0..bs.len() {
+                let b = bs[i].to_u64()
+                std.text.push_byte(mut out, digits.byte((b >> 4u64) & 15u64))
+                std.text.push_byte(mut out, digits.byte(b & 15u64))
+            }
+            JsonNode.Text(out)
+        },
+        Value.Array(items) => {
+            let out: Vec<JsonNode> = Vec.new()
+            for i in 0..items.len() {
+                out.push(JsonNode.from_value(items[i].clone()))
+            }
+            JsonNode.Array(out)
+        },
+    }
+}
+
+pub fn JsonNode.get_json(n: JsonNode) -> str {
+    match n {
+        JsonNode.Null => "null",
+        JsonNode.Bool(b) => if b { "true" } else { "false" },
+        JsonNode.Int(i) => std.text.show(i),
+        JsonNode.Real(f) => std.text.show(f),
+        JsonNode.Text(s) => json_quote(s),
+        JsonNode.Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, JsonNode.get_json(items[i].clone()))
+            }
+            std.text.push(mut out, "]")
+            out
+        },
+        JsonNode.Object(entries) => {
+            let out = "{"
+            for i in 0..entries.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, json_quote(entries[i].0.clone()))
+                std.text.push(mut out, ":")
+                std.text.push(mut out, JsonNode.get_json(entries[i].1.clone()))
+            }
+            std.text.push(mut out, "}")
+            out
+        },
+    }
+}
+
+fn json_quote(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { std.text.push(mut out, "\\\"") }
+        else if b == '\\' { std.text.push(mut out, "\\\\") }
+        else if b == '\n' { std.text.push(mut out, "\\n") }
+        else if b == '\r' { std.text.push(mut out, "\\r") }
+        else if b == '\t' { std.text.push(mut out, "\\t") }
+        else if b == 8u8 { std.text.push(mut out, "\\b") }
+        else if b == 12u8 { std.text.push(mut out, "\\f") }
+        else if b < 32u8 {
+            let digits = "0123456789abcdef"
+            let u = b.to_u64()
+            std.text.push(mut out, "\\u00")
+            std.text.push_byte(mut out, digits.byte((u >> 4u64) & 15u64))
+            std.text.push_byte(mut out, digits.byte(u & 15u64))
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b)
+            std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        }
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+/// ValueMap.getJson equivalent for ordered key/value entries.
+pub fn value_map_json(entries: Vec<(str, Value)>) -> str {
+    let obj: Vec<(str, JsonNode)> = Vec.new()
+    for i in 0..entries.len() {
+        obj.push((entries[i].0.clone(), JsonNode.from_value(entries[i].1.clone())))
+    }
+    JsonNode.get_json(JsonNode.Object(obj))
+}
+
+pub fn value_map_json_with_string(k: str, v: str) -> str {
+    let entries: Vec<(str, Value)> = Vec.new()
+    entries.push((k.clone(), Value.Text(v.clone())))
+    value_map_json(entries)
+}

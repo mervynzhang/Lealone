@@ -1,0 +1,133 @@
+namespace lealone.orm.tests;
+
+test "OrmJsonTest modelType dao vs regular encode decode" {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("NAME".clone(), lealone.orm.ColumnKind.Text, true, false))
+    props.push(lealone.orm.Property.new("NOTES".clone(), lealone.orm.ColumnKind.Text, false, true))
+    let table = lealone.orm.ModelTable.new("oj_user".clone(), props)
+
+    let dao = lealone.orm.OrmModel.as_dao(lealone.orm.OrmModel.new(table.clone()))
+    let json = lealone.orm.OrmModel.encode(dao.clone())
+    let j = lealone.orm.json.json_decode(json.clone())?
+    match lealone.orm.json.json_get(j, "modelType".clone()) {
+        Option.Some(v) => assert lealone.orm.json.json_i64(v) == Option.Some(1i64),
+        Option.None => assert false,
+    }
+    let decoded = lealone.orm.OrmModel.decode(table.clone(), json)?
+    assert lealone.orm.OrmModel.is_dao(decoded)
+
+    let regular = lealone.orm.OrmModel.new(table.clone())
+    let json2 = lealone.orm.OrmModel.encode(regular)
+    let j2 = lealone.orm.json.json_decode(json2.clone())?
+    match lealone.orm.json.json_get(j2, "modelType".clone()) {
+        Option.Some(v) => assert lealone.orm.json.json_i64(v) == Option.Some(0i64),
+        Option.None => assert false,
+    }
+    let decoded2 = lealone.orm.OrmModel.decode(table, json2)?
+    assert !lealone.orm.OrmModel.is_dao(decoded2)
+}
+
+test "OrmJsonTest default lower underscore and frontend formats" {
+    let uprops: Vec<lealone.orm.Property> = Vec.new()
+    uprops.push(lealone.orm.Property.new("ID".clone(), lealone.orm.ColumnKind.Int, true, false))
+    uprops.push(lealone.orm.Property.new("NAME".clone(), lealone.orm.ColumnKind.Text, false, true))
+    uprops.push(lealone.orm.Property.with_sql_type(
+        lealone.orm.Property.new("PHONES".clone(), lealone.orm.ColumnKind.Text, false, true), "array".clone()))
+    let utable = lealone.orm.ModelTable.new("oj_user2".clone(), uprops)
+    let phones: Vec<lealone.common.Value> = Vec.new()
+    phones.push(lealone.common.Value.Int(1i64))
+    phones.push(lealone.common.Value.Int(2i64))
+    phones.push(lealone.common.Value.Int(3i64))
+    let user = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(utable.clone()), "ID".clone(), lealone.common.Value.Int(1006i64))
+    let user = lealone.orm.OrmModel.set(user, "NAME".clone(), lealone.common.Value.Text("rob6".clone()))
+    let user = lealone.orm.OrmModel.set(user, "PHONES".clone(), lealone.common.Value.Array(phones))
+    let json = lealone.orm.OrmModel.encode(user.clone())
+    let j = lealone.orm.json.json_decode(json.clone())?
+    match lealone.orm.json.json_get(j, "NAME".clone()) {
+        Option.Some(v) => assert lealone.orm.json.json_str(v) == Option.Some("rob6".clone()),
+        Option.None => assert false,
+    }
+    let u = lealone.orm.OrmModel.decode(utable.clone(), json)?
+    assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(u, "NAME".clone())) == "rob6"
+
+    let frontend = lealone.orm.json.JsonFormat.frontend_format()
+    let fj = lealone.orm.OrmModel.encode_with_format(user, frontend.clone())
+    let jf = lealone.orm.json.json_decode(fj.clone())?
+    match lealone.orm.json.json_get(jf, frontend.convert_name("NAME".clone())) {
+        Option.Some(v) => assert lealone.orm.json.json_str(v) == Option.Some("rob6".clone()),
+        Option.None => assert false,
+    }
+
+    let tprops: Vec<lealone.orm.Property> = Vec.new()
+    tprops.push(lealone.orm.Property.new("PROPERTY_NAME1".clone(), lealone.orm.ColumnKind.Int, false, true))
+    tprops.push(lealone.orm.Property.new("PROPERTY_NAME2".clone(), lealone.orm.ColumnKind.Int, false, true))
+    tprops.push(lealone.orm.Property.new("B".clone(), lealone.orm.ColumnKind.Bool, false, true))
+    let ttable = lealone.orm.ModelTable.with_json_format(
+        lealone.orm.ModelTable.new("oj_table".clone(), tprops), "lower_underscore_format".clone())
+    let t1 = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(ttable.clone()), "PROPERTY_NAME1".clone(), lealone.common.Value.Int(1i64))
+    let t1 = lealone.orm.OrmModel.set(t1, "PROPERTY_NAME2".clone(), lealone.common.Value.Int(3i64))
+    let t1 = lealone.orm.OrmModel.set(t1, "B".clone(), lealone.common.Value.Bool(true))
+
+    let tj = lealone.orm.OrmModel.encode(t1.clone())
+    let jt = lealone.orm.json.json_decode(tj.clone())?
+    let lower = lealone.orm.json.JsonFormat.lower_underscore_format()
+    let lname = lower.convert_name("PROPERTY_NAME1".clone())
+    assert lname == "property_name1"
+    match lealone.orm.json.json_get(jt, lname) {
+        Option.Some(v) => assert lealone.orm.json.json_i64(v) == Option.Some(1i64),
+        Option.None => assert false,
+    }
+    let t2 = lealone.orm.OrmModel.decode(ttable.clone(), tj)?
+    assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(t2, "PROPERTY_NAME2".clone())) == "3"
+
+    let tfj = lealone.orm.OrmModel.encode_with_format(t1, frontend.clone())
+    let jtf = lealone.orm.json.json_decode(tfj.clone())?
+    let fname = frontend.convert_name("PROPERTY_NAME1".clone())
+    assert fname == "propertyName1"
+    match lealone.orm.json.json_get(jtf, fname) {
+        Option.Some(v) => assert lealone.orm.json.json_i64(v) == Option.Some(1i64),
+        Option.None => assert false,
+    }
+    let t3 = lealone.orm.OrmModel.decode_with_format(ttable, tfj, frontend)?
+    assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(t3.clone(), "PROPERTY_NAME2".clone())) == "3"
+    assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(t3, "B".clone())) == "true"
+}
+
+test "OrmJsonTest JsonArray collection list set map encode decode" {
+    let list_items: Vec<std.json.Value> = Vec.new()
+    list_items.push(std.json.Value.from_i64(100i64))
+    list_items.push(std.json.Value.from_i64(200i64))
+    let list_j = lealone.orm.json.json_array(list_items)
+
+    let set_items: Vec<std.json.Value> = Vec.new()
+    set_items.push(std.json.Value.Str { value: "abc".clone() })
+    set_items.push(std.json.Value.Str { value: "def".clone() })
+    let set_j = lealone.orm.json.json_array(set_items)
+
+    let map_j = lealone.orm.json.json_object()
+    let map_j = lealone.orm.json.json_put(map_j, "10".clone(), std.json.Value.Str { value: "a".clone() })
+    let map_j = lealone.orm.json.json_put(map_j, "20".clone(), std.json.Value.Str { value: "b".clone() })
+
+    let outer: Vec<std.json.Value> = Vec.new()
+    outer.push(list_j)
+    outer.push(set_j)
+    outer.push(map_j)
+    let ja = lealone.orm.json.JsonArray.new(outer)
+    let json = lealone.orm.json.JsonArray.encode(ja.clone())
+    let parsed = lealone.orm.json.JsonArray.parse(json)?
+
+    let got_list = lealone.orm.json.JsonArray.get_list(parsed.clone(), 0u64)
+    assert got_list.len() == 2u64
+    assert lealone.common.Value.to_text(got_list[0u64].clone()) == "100"
+    assert lealone.common.Value.to_text(got_list[1u64].clone()) == "200"
+
+    let got_set = lealone.orm.json.JsonArray.get_set(parsed.clone(), 1u64)
+    assert got_set.len() == 2u64
+    assert lealone.common.Value.to_text(got_set[0u64].clone()) == "abc"
+    assert lealone.common.Value.to_text(got_set[1u64].clone()) == "def"
+
+    let got_map = lealone.orm.json.JsonArray.get_map(parsed, 2u64)
+    assert got_map.len() == 2u64
+    assert got_map[0u64].0 == "10" && lealone.common.Value.to_text(got_map[0u64].1.clone()) == "a"
+    assert got_map[1u64].0 == "20" && lealone.common.Value.to_text(got_map[1u64].1.clone()) == "b"
+}

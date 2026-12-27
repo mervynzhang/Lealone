@@ -1,0 +1,139 @@
+/// LealoneAgent main wrapper: client option parsing, prompt/name defaults and connection plan.
+namespace lealone.agent;
+
+@derive(std.Eq, std.Show)
+pub struct LealoneAgentOptions {
+    pub name: str,
+    pub prompt: str,
+    pub prompt_continue: str,
+    pub host: str,
+    pub port: str,
+    pub url: str,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub sql: str,
+    pub agent_mode: bool,
+    pub embed: bool,
+    pub list_mode: bool,
+    pub safe_mode: bool,
+    pub help: bool,
+    pub supported: bool,
+    pub unsupported: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LealoneAgentRun {
+    pub options: LealoneAgentOptions,
+    pub welcome: str,
+    pub connect_message: str,
+    pub logger_disabled: bool,
+}
+
+fn la_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn LealoneAgent.default_options() -> LealoneAgentOptions {
+    LealoneAgentOptions {
+        name: "Lealone Agent".clone(),
+        prompt: "agent> ".clone(),
+        prompt_continue: "    -> ".clone(),
+        host: "localhost".clone(),
+        port: "9210".clone(),
+        url: "".clone(),
+        user: "root".clone(),
+        password: "".clone(),
+        database: "lealone".clone(),
+        sql: "".clone(),
+        agent_mode: false,
+        embed: false,
+        list_mode: false,
+        safe_mode: false,
+        help: false,
+        supported: true,
+        unsupported: "".clone(),
+    }
+}
+
+pub fn LealoneAgent.parse_args(args: Vec<str>) -> LealoneAgentOptions {
+    let o = LealoneAgent.default_options()
+    let i = 0u64
+    while i < args.len() && o.supported {
+        let arg = la_trim(args[i].clone())
+        if arg.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        if arg == "-host" && i + 1u64 < args.len() {
+            i += 1u64
+            o.host = args[i].clone()
+        } else if arg == "-port" && i + 1u64 < args.len() {
+            i += 1u64
+            o.port = args[i].clone()
+        } else if arg == "-url" && i + 1u64 < args.len() {
+            i += 1u64
+            o.url = args[i].clone()
+        } else if arg == "-user" && i + 1u64 < args.len() {
+            i += 1u64
+            o.user = args[i].clone()
+        } else if arg == "-password" && i + 1u64 < args.len() {
+            i += 1u64
+            o.password = args[i].clone()
+        } else if arg == "-database" && i + 1u64 < args.len() {
+            i += 1u64
+            o.database = args[i].clone()
+        } else if arg == "-agent" {
+            o.agent_mode = true
+        } else if arg == "-sql" && i + 1u64 < args.len() {
+            i += 1u64
+            o.sql = args[i].clone()
+        } else if arg == "-help" || arg == "-?" {
+            o.help = true
+        } else if arg == "-list" {
+            o.list_mode = true
+        } else if arg == "-embed" {
+            o.embed = true
+        } else if arg == "-safeMode" {
+            o.safe_mode = true
+        } else if arg == "-client" || arg == "-debug" {
+            // ignored, matching LealoneClient option handling
+        } else if o.agent_mode && arg.byte(0u64) != '-' {
+            o.database = arg.clone()
+        } else {
+            o.supported = false
+            o.unsupported = arg.clone()
+        }
+        i += 1u64
+    }
+    o
+}
+
+pub fn LealoneAgent.effective_url(o: LealoneAgentOptions) -> str {
+    if o.url.len() > 0u64 { return o.url.clone() }
+    if o.embed { return "jdbc:lealone:embed:${o.database}".clone() }
+    "jdbc:lealone:tcp://${o.host}:${o.port}/${o.database}".clone()
+}
+
+pub fn LealoneAgent.usage() -> str {
+    "Options are case sensitive. Supported options are:\n-------------------------------------------------\n[-help] or [-?]         Print the list of options\n[-url \"<url>\"]          The database URL (jdbc:lealone:...)\n[-user <user>]          The user name\n[-password <pwd>]       The password\n[-database <db>]        The database\n[-sql \"<statements>\"]   Execute the SQL statements and exit\n"
+}
+
+/// Equivalent of LealoneAgent.main / LealoneClient.main before the interactive loop:
+/// builds the connection URL and welcome/connect output while disabling client logging.
+pub fn LealoneAgent.main_plan(args: Vec<str>) -> LealoneAgentRun {
+    let o = LealoneAgent.parse_args(args)
+    let url = LealoneAgent.effective_url(o.clone())
+    LealoneAgentRun {
+        options: o,
+        welcome: "Welcome to Lealone Agent".clone(),
+        connect_message: "Connect to ${url}".clone(),
+        logger_disabled: true,
+    }
+}

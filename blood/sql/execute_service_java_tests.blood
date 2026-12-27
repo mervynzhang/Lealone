@@ -1,0 +1,75 @@
+namespace lealone.sql.tests;
+
+priv fn esv_args1(a: str) -> Vec<lealone.common.Value> {
+    let v: Vec<lealone.common.Value> = Vec.new()
+    v.push(lealone.common.Value.Text(a.clone()))
+    v
+}
+
+priv fn esv_args2(a: str, b: i64) -> Vec<lealone.common.Value> {
+    let v: Vec<lealone.common.Value> = Vec.new()
+    v.push(lealone.common.Value.Text(a.clone()))
+    v.push(lealone.common.Value.Int(b))
+    v
+}
+
+priv fn esv_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "ExecuteServiceTest hello user and all-type services" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("execute_service_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS user")?
+        lealone.sql.execute(mut db, mut s, "create table if not exists user(name char(10) primary key, notes varchar, phone int, id long, phones ARRAY)")?
+
+        lealone.sql.execute(mut db, mut s, "drop service if exists hello_world_service")?
+        lealone.sql.execute(mut db, mut s, "create service hello_world_service (say_hello() void, get_date() date, get_int() int, get_two(name varchar, age int) int, say_goodbye_to(name varchar) varchar) package 'com.lealone.test.service.generated' implement by 'com.lealone.test.service.impl.HelloWorldServiceImpl' generate code './src/test/java' parameters(CREATE_METHOD_NAME='_create')")?
+        lealone.sql.execute(mut db, mut s, "drop service if exists user_service")?
+        lealone.sql.execute(mut db, mut s, "create service if not exists user_service (add(user user) long, find(name varchar) user, update(user user) int, get_list() array, delete(name varchar) int) package 'com.lealone.test.service.generated' implement by 'com.lealone.test.service.impl.UserServiceImpl' generate code './src/test/java'")?
+        lealone.sql.execute(mut db, mut s, "drop service if exists all_type_service")?
+        lealone.sql.execute(mut db, mut s, "create service if not exists all_type_service (test_type(f1 int, f2 boolean, f3 byte, f4 short, f5 bigint, f6 long, f7 decimal, f8 double, f9 float, f10 time, f11 date, f12 timestamp, f13 blob, f14 object, f15 varchar, f16 varchar, f17 varchar, f18 blob, f19 clob, f20 uuid, f21 array) user, test_uuid(f1 uuid) uuid) package 'com.lealone.test.service.generated' implement by 'com.lealone.test.service.impl.AllTypeServiceImpl' generate code './src/test/java'")?
+
+        let noargs: Vec<lealone.common.Value> = Vec.new()
+        let r0 = lealone.sql.execute_service_call(mut db, mut s, "hello_world_service".clone(), "say_hello".clone(), noargs)?
+        assert r0.rows[0u64].values[0u64].clone().is_null()
+        let r1 = lealone.sql.execute_service_call(mut db, mut s, "hello_world_service".clone(), "say_goodbye_to".clone(), esv_args1("zhh".clone()))?
+        assert esv_text(r1, 0u64, 0u64) == "Bye zhh"
+        let r2 = lealone.sql.execute_service_call(mut db, mut s, "hello_world_service".clone(), "get_date".clone(), Vec.new())?
+        assert !r2.rows[0u64].values[0u64].clone().is_null()
+        let r3 = lealone.sql.execute_service_call(mut db, mut s, "hello_world_service".clone(), "get_two".clone(), esv_args2("zhh".clone(), 18i64))?
+        assert esv_text(r3, 0u64, 0u64) == "28"
+
+        let u1args = esv_args1("{\"name\":\"zhh\",\"phone\":123}".clone())
+        let ra = lealone.sql.execute_service_call(mut db, mut s, "user_service".clone(), "add".clone(), u1args)?
+        assert esv_text(ra, 0u64, 0u64) == "1"
+        let u2args = esv_args1("{\"name\":\"zhh2\",\"phone\":456}".clone())
+        let _ = lealone.sql.execute_service_call(mut db, mut s, "user_service".clone(), "add".clone(), u2args)?
+        let rf = lealone.sql.execute_service_call(mut db, mut s, "user_service".clone(), "find".clone(), esv_args1("zhh".clone()))?
+        let fjson = esv_text(rf, 0u64, 0u64)
+        assert fjson.contains("\"name\":\"zhh\"") && fjson.contains("\"phone\":123")
+        let rg = lealone.sql.execute_service_call(mut db, mut s, "user_service".clone(), "get_list".clone(), Vec.new())?
+        let list_val = rg.rows[0u64].values[0u64].clone()
+        let list_text = lealone.common.Value.to_text(list_val)
+        assert list_text.contains("zhh") && list_text.contains("zhh2")
+
+        let updargs = esv_args1("{\"name\":\"zhh\",\"notes\":\"call remote service\",\"phone\":123}".clone())
+        let ru = lealone.sql.execute_service_call(mut db, mut s, "user_service".clone(), "update".clone(), updargs)?
+        assert esv_text(ru, 0u64, 0u64) == "1"
+        let check_notes = lealone.sql.execute(mut db, mut s, "SELECT notes FROM user WHERE name = 'zhh'")?
+        assert esv_text(check_notes, 0u64, 0u64) == "call remote service"
+        let rd = lealone.sql.execute_service_call(mut db, mut s, "user_service".clone(), "delete".clone(), esv_args1("zhh".clone()))?
+        assert esv_text(rd, 0u64, 0u64) == "1"
+
+        let uuid_arg = esv_args1("550e8400-e29b-41d4-a716-446655440000".clone())
+        let ruuid = lealone.sql.execute_service_call(mut db, mut s, "all_type_service".clone(), "test_uuid".clone(), uuid_arg)?
+        assert esv_text(ruuid, 0u64, 0u64) == "550e8400-e29b-41d4-a716-446655440000"
+        let targs: Vec<lealone.common.Value> = Vec.new()
+        for i in 1..=21u64 { targs.push(lealone.common.Value.Int(i.to_i64())) }
+        let rtype = lealone.sql.execute_service_call(mut db, mut s, "all_type_service".clone(), "test_type".clone(), targs)?
+        assert esv_text(rtype, 0u64, 0u64).contains("test")
+        db.close_session(mut s)
+        db.close()
+    }
+}

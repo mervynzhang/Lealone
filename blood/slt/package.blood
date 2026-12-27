@@ -1,0 +1,15 @@
+/// sqllogictest failure signatures, file results and baseline regression classification.
+Package {
+    name: "slt"
+    caps: [.Fs, .Clock, .Scheduler]
+    test_caps: [.Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+        Dep { name: "sql", caps: [.Fs, .Clock] }
+    ]
+    batches: [
+        Batch { name: "slt", include: ["slt/*.blood"], exclude: ["slt/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["slt/*_tests.blood"] }
+    ]
+}

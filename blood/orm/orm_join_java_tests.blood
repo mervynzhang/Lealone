@@ -1,0 +1,174 @@
+namespace lealone.orm.tests;
+
+priv fn ojt_customer_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+    props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+    props.push(lealone.orm.Property.new("notes".clone(), lealone.orm.ColumnKind.Text, false, true))
+    props.push(lealone.orm.Property.new("phone".clone(), lealone.orm.ColumnKind.Int, false, true))
+    lealone.orm.ModelTable.new("customer".clone(), props)
+}
+
+priv fn ojt_order_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("order_id".clone(), lealone.orm.ColumnKind.Int, true, false))
+    props.push(lealone.orm.Property.new("customer_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+    props.push(lealone.orm.Property.new("order_date".clone(), lealone.orm.ColumnKind.Text, false, true))
+    lealone.orm.ModelTable.new("orders".clone(), props)
+}
+
+priv fn ojt_addr_table() -> lealone.orm.ModelTable {
+    let props: Vec<lealone.orm.Property> = Vec.new()
+    props.push(lealone.orm.Property.new("customer_id".clone(), lealone.orm.ColumnKind.Int, false, true))
+    props.push(lealone.orm.Property.new("city".clone(), lealone.orm.ColumnKind.Text, false, true))
+    props.push(lealone.orm.Property.new("street".clone(), lealone.orm.ColumnKind.Text, false, true))
+    lealone.orm.ModelTable.new("customer_address".clone(), props)
+}
+
+priv fn ojt_customer(id: i64, name: str, phone: i64) -> lealone.orm.OrmModel {
+    let t = ojt_customer_table()
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t), "id".clone(), lealone.common.Value.Int(id))
+    let m = lealone.orm.OrmModel.set(m, "name".clone(), lealone.common.Value.Text(name.clone()))
+    lealone.orm.OrmModel.set(m, "phone".clone(), lealone.common.Value.Int(phone))
+}
+
+priv fn ojt_order(order_id: i64, date: str) -> lealone.orm.OrmModel {
+    let t = ojt_order_table()
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t), "order_id".clone(), lealone.common.Value.Int(order_id))
+    lealone.orm.OrmModel.set(m, "order_date".clone(), lealone.common.Value.Text(date.clone()))
+}
+
+priv fn ojt_addr(cid: i64, city: str, street: str) -> lealone.orm.OrmModel {
+    let t = ojt_addr_table()
+    let m = lealone.orm.OrmModel.set(lealone.orm.OrmModel.new(t), "customer_id".clone(), lealone.common.Value.Int(cid))
+    let m = lealone.orm.OrmModel.set(m, "city".clone(), lealone.common.Value.Text(city.clone()))
+    lealone.orm.OrmModel.set(m, "street".clone(), lealone.common.Value.Text(street.clone()))
+}
+
+priv fn ojt_filter_parent_id(
+    pairs: Vec<(lealone.orm.OrmModel, Vec<lealone.orm.OrmModel>)>,
+    id: i64,
+) -> Vec<(lealone.orm.OrmModel, Vec<lealone.orm.OrmModel>)> {
+    let out: Vec<(lealone.orm.OrmModel, Vec<lealone.orm.OrmModel>)> = Vec.new()
+    for i in 0..pairs.len() {
+        let pid = lealone.orm.OrmModel.get(pairs[i].0.clone(), "id".clone())
+        if pid.as_i64() == Option.Some(id) { out.push(pairs[i].clone()) }
+    }
+    out
+}
+
+test "OrmJoinTest cascade ordered inner join filters multi-join raw SQL explain left right" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("orm_join_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS customer_address")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS orders")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS customer")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE customer(id int primary key, name varchar(10), notes varchar, phone int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE orders(order_id int primary key, customer_id int, order_date date)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE customer_address(customer_id int, city varchar, street varchar)")?
+
+        let ct = ojt_customer_table()
+        let ot = ojt_order_table()
+        let at = ojt_addr_table()
+
+        // cascade inserts: customer 100 with orders 2001/2002, customer 600 with 2003/2004
+        let o100: Vec<lealone.orm.OrmModel> = Vec.new()
+        o100.push(ojt_order(2001i64, "2018-01-01".clone()))
+        o100.push(ojt_order(2002i64, "2018-01-01".clone()))
+        assert lealone.orm.ModelTable.insert_cascade(ojt_customer(100i64, "c1".clone(), 123i64), o100, "customer_id".clone(), mut db, mut s)? == 2u64
+        let o600: Vec<lealone.orm.OrmModel> = Vec.new()
+        o600.push(ojt_order(2003i64, "2018-01-01".clone()))
+        o600.push(ojt_order(2004i64, "2018-01-01".clone()))
+        assert lealone.orm.ModelTable.insert_cascade(ojt_customer(600i64, "c2".clone(), 456i64), o600, "customer_id".clone(), mut db, mut s)? == 2u64
+
+        // inner join grouped, ordered by parent id desc
+        let ordered = lealone.orm.ModelTable.join_children_ordered(
+            ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), "id".clone(), true, mut db, mut s)?
+        assert ordered.len() == 2u64
+        assert ordered[0u64].0.values.len() > 0u64
+        assert lealone.orm.OrmModel.get(ordered[0u64].0.clone(), "id".clone()).as_i64() == Option.Some(600i64)
+        assert ordered[0u64].1.len() == 2u64
+        assert lealone.orm.OrmModel.get(ordered[1u64].0.clone(), "id".clone()).as_i64() == Option.Some(100i64)
+        assert ordered[1u64].1.len() == 2u64
+
+        // join pair + where parent id=100 (select/findOne equivalent)
+        let pairs = lealone.orm.ModelTable.pair_join(ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?
+        let p100: Vec<(lealone.orm.OrmModel, lealone.orm.OrmModel)> = Vec.new()
+        for i in 0..pairs.len() {
+            if lealone.orm.OrmModel.get(pairs[i].0.clone(), "id".clone()).as_i64() == Option.Some(100i64) { p100.push(pairs[i].clone()) }
+        }
+        assert p100.len() == 2u64
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(p100[0u64].0.clone(), "name".clone())) == "c1"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(p100[0u64].0.clone(), "phone".clone())) == "123"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(p100[0u64].1.clone(), "order_id".clone())) == "2002" || lealone.common.Value.to_text(lealone.orm.OrmModel.get(p100[0u64].1.clone(), "order_id".clone())) == "2001"
+        assert lealone.common.Value.to_text(lealone.orm.OrmModel.get(p100[0u64].1.clone(), "order_date".clone())) == "2018-01-01"
+        for i in 0..p100.len() {
+            assert lealone.orm.OrmModel.get(p100[i].1.clone(), "customer_id".clone()).as_i64() == Option.Some(100i64)
+        }
+        let jc100 = ojt_filter_parent_id(lealone.orm.ModelTable.join_children(ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?, 100i64)
+        assert jc100.len() == 1u64 && jc100[0u64].1.len() == 2u64
+
+        // duplicate order_id 2003 cascade must fail and roll back parent 200
+        let bad_kids: Vec<lealone.orm.OrmModel> = Vec.new()
+        bad_kids.push(ojt_order(2003i64, "2018-01-02".clone()))
+        let dup = try {
+            let _ = lealone.orm.ModelTable.insert_cascade(ojt_customer(200i64, "c2".clone(), 123i64), bad_kids, "customer_id".clone(), mut db, mut s)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert dup
+        assert lealone.orm.ModelTable.find_by_id(ct.clone(), mut db, mut s, lealone.common.Value.Int(200i64))? is .None
+
+        // valid order 2022 for customer 200
+        let ok_kids: Vec<lealone.orm.OrmModel> = Vec.new()
+        ok_kids.push(ojt_order(2022i64, "2018-01-02".clone()))
+        assert lealone.orm.ModelTable.insert_cascade(ojt_customer(200i64, "c2".clone(), 123i64), ok_kids, "customer_id".clone(), mut db, mut s)? == 1u64
+
+        // OR condition: parent id=100 OR child customer_id=200
+        let all_groups = lealone.orm.ModelTable.join_children(ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?
+        let or_groups: Vec<(lealone.orm.OrmModel, Vec<lealone.orm.OrmModel>)> = Vec.new()
+        for i in 0..all_groups.len() {
+            let pid = lealone.orm.OrmModel.get(all_groups[i].0.clone(), "id".clone()).as_i64()
+            let keep = pid == Option.Some(100i64) || pid == Option.Some(200i64)
+            if keep { or_groups.push(all_groups[i].clone()) }
+        }
+        assert or_groups.len() == 2u64
+        let g100 = ojt_filter_parent_id(or_groups.clone(), 100i64)
+        let g200 = ojt_filter_parent_id(or_groups.clone(), 200i64)
+        assert g100.len() == 1u64 && g100[0u64].1.len() == 2u64
+        assert g200.len() == 1u64 && g200[0u64].1.len() == 1u64
+
+        // customer 300 with 2 orders and 2 addresses, multi relation joins + raw SQL + explain
+        let kids300: Vec<lealone.orm.OrmModel> = Vec.new()
+        kids300.push(ojt_order(2014i64, "2018-01-03".clone()))
+        kids300.push(ojt_order(2015i64, "2018-01-03".clone()))
+        assert lealone.orm.ModelTable.insert_cascade(ojt_customer(300i64, "c3".clone(), 300i64), kids300, "customer_id".clone(), mut db, mut s)? == 2u64
+        let a1 = ojt_addr(300i64, "c1".clone(), "s1".clone())
+        let a2 = ojt_addr(300i64, "c2".clone(), "s2".clone())
+        let _ = lealone.orm.OrmModel.insert(a1, mut db, mut s)?
+        let _ = lealone.orm.OrmModel.insert(a2, mut db, mut s)?
+        let j300 = ojt_filter_parent_id(lealone.orm.ModelTable.join_children(ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?, 300i64)
+        assert j300.len() == 1u64 && j300[0u64].1.len() == 2u64
+        let a300 = ojt_filter_parent_id(lealone.orm.ModelTable.join_children(ct.clone(), at.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?, 300i64)
+        assert a300.len() == 1u64 && a300[0u64].1.len() == 2u64
+        let multi_sql = "SELECT count(*) FROM customer c JOIN orders o ON c.id = o.customer_id JOIN customer_address a ON c.id = a.customer_id WHERE c.id = 300"
+        let cnt = lealone.sql.execute(mut db, mut s, multi_sql)?
+        assert lealone.common.Value.to_text(cnt.rows[0u64].values[0u64].clone()) == "4"
+        let plan = lealone.sql.execute(mut db, mut s, "EXPLAIN ${multi_sql}")?
+        assert plan.rows.len() == 1u64
+
+        // inner / left / right join with customer 900 having no orders
+        let _ = lealone.orm.OrmModel.insert(ojt_customer(900i64, "c900".clone(), 900i64), mut db, mut s)?
+        let inner900 = ojt_filter_parent_id(lealone.orm.ModelTable.join_children(ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?, 900i64)
+        assert inner900.len() == 0u64
+        let left900 = ojt_filter_parent_id(lealone.orm.ModelTable.left_join_children(ct.clone(), ot.clone(), "customer_id".clone(), mut db, mut s)?, 900i64)
+        assert left900.len() == 1u64 && left900[0u64].1.len() == 0u64
+        let right900 = ojt_filter_parent_id(lealone.orm.ModelTable.right_join_children(ct.clone(), ot.clone(), "id".clone(), "customer_id".clone(), mut db, mut s)?, 900i64)
+        assert right900.len() == 0u64
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

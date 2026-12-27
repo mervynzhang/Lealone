@@ -1,0 +1,53 @@
+namespace lealone.sql.tests;
+
+priv fn spt_try_exec(mut db: lealone.db.Database, sql: str) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    let s = db.create_session()
+    let ok = try {
+        let _ = lealone.sql.execute(mut db, mut s, sql.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    db.close_session(mut s)
+    ok
+}
+
+priv fn spt_worker(shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>, sql: str) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.db.Database>(move h)
+    h.with_mutex(|mut db: lealone.db.Database| -> bool {
+        spt_try_exec(mut db, sql.clone())
+    })
+}
+
+test "StatementPriorityTest concurrent delete and insert priority" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("statement_priority_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS StatementPriorityTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE StatementPriorityTest(pk varchar primary key, f1 varchar, f2 varchar, f3 int)")?
+        for i in 1000..2000u64 {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO StatementPriorityTest(pk, f1, f2, f3) VALUES('${i}', 'a1', 'b', 51)")?
+        }
+        db.close_session(mut s)
+
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let ok: bool = scope {
+            let t1 = fork { spt_worker(shared, "DELETE FROM StatementPriorityTest".clone()) }
+            let t2 = fork { spt_worker(shared, "INSERT INTO StatementPriorityTest(pk, f1, f2, f3) VALUES('25', 'a2', 'b', 51)".clone()) }
+            let j1 = t1.join_ok()
+            let j2 = t2.join_ok()
+            j1 && j2
+        }
+        let valid = shared.with_mutex(|mut mdb: lealone.db.Database| -> bool {
+            let qs = mdb.create_session()
+            let r = try { lealone.sql.execute(mut mdb, mut qs, "SELECT COUNT(*) FROM StatementPriorityTest")? } catch { _ => lealone.sql.empty_result() }
+            mdb.close_session(mut qs)
+            if r.rows.len() == 0u64 { return false }
+            let cnt = lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone())
+            cnt == "0" || cnt == "1"
+        })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok && valid
+    }
+}

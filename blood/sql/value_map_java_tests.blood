@@ -1,0 +1,229 @@
+namespace lealone.sql.tests;
+
+fn vmj_release_major(text: str) -> u64 {
+    let marker = "JAVA_VERSION=\""
+    let found = u64.MAX
+    for i in 0..text.len() {
+        if i + marker.len() <= text.len() {
+            let same = true
+            for j in 0..marker.len() {
+                if text.byte(i + j) != marker.byte(j) { same = false; break }
+            }
+            if same {
+                found = i
+                break
+            }
+        }
+    }
+    if found == u64.MAX { return 0u64 }
+    let p = found + marker.len()
+    let v = 0u64
+    while p < text.len() && text.byte(p) >= '0' && text.byte(p) <= '9' {
+        v = v * 10u64 + (text.byte(p) - '0').to_u64()
+        p += 1u64
+    }
+    if v == 1u64 && p < text.len() && text.byte(p) == '.' {
+        p += 1u64
+        let v2 = 0u64
+        while p < text.len() && text.byte(p) >= '0' && text.byte(p) <= '9' {
+            v2 = v2 * 10u64 + (text.byte(p) - '0').to_u64()
+            p += 1u64
+        }
+        if v2 > 0u64 { return v2 }
+    }
+    v
+}
+
+priv fn vmj_java_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_names: Vec<str> = Vec.new()
+    env_names.push("BLOOD_JAVA_HOME".clone())
+    env_names.push("JAVA_HOME".clone())
+    env_names.push("JDK_HOME".clone())
+    for i in 0..env_names.len() {
+        match std.sys.Env.var(env_names[i].clone()) {
+            Option.Some(home) => {
+                if home.len() > 0u64 {
+                    let p = "${home}/bin/${name}"
+                    let ok = try { std.sys.Fs.exists(p.clone())? } catch { _ => false }
+                    if ok { return p }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    let roots: Vec<str> = Vec.new()
+    roots.push("/usr/lib/jvm".clone())
+    roots.push("/usr/lib64/jvm".clone())
+    roots.push("/opt/java".clone())
+    let best = ""
+    let best_major = 0u64
+    for r in 0..roots.len() {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(roots[r].clone())? } catch { _ => Vec.new() }
+        for i in 0..entries.len() {
+            let nm = entries[i].name.clone()
+            if nm != "." && nm != ".." {
+                let base = "${roots[r]}/${nm}"
+                let bin = "${base}/bin/${name}"
+                let ok = try { std.sys.Fs.exists(bin.clone())? } catch { _ => false }
+                if ok {
+                    let major = try { vmj_release_major(std.sys.Fs.read_text("${base}/release")?) } catch { _ => 0u64 }
+                    if best.len() == 0u64 || major > best_major {
+                        best = bin
+                        best_major = major
+                    }
+                }
+            }
+        }
+    }
+    if best.len() > 0u64 { best } else { name.clone() }
+}
+
+priv fn vmj_classpath() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("LEALONE_JAVA_CLASSPATH".clone()) {
+        Option.Some(v) => { if v.len() > 0u64 { return v } },
+        Option.None => {},
+    }
+    match std.sys.Env.var("BLOOD_JAVA_CLASSPATH".clone()) {
+        Option.Some(v) => { if v.len() > 0u64 { return v } },
+        Option.None => {},
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("..".clone())? } catch { _ => Vec.new() }
+    let paths: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        if nm.starts_with("lealone-".clone()) {
+            let dir = "../${nm}/target/classes"
+            let ok = try { std.sys.Fs.exists(dir.clone())? } catch { _ => false }
+            if ok { paths.push(dir) }
+        }
+    }
+    let out = ""
+    for i in 0..paths.len() {
+        if i > 0u64 { std.text.push(mut out, ":") }
+        std.text.push(mut out, paths[i].clone())
+    }
+    out
+}
+
+priv fn vmj_run(cmd: std.sys.Command) -> (str, str, bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let res = std.sys.run_bytes(cmd, 4_000_000u64)?
+    let ok = match res.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    (std.sys.decode_utf8_lossy(res.stdout), std.sys.decode_utf8_lossy(res.stderr), ok)
+}
+
+priv fn vmj_compile(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let outdir = std.path.join(dir.clone(), "jclasses".clone())
+    std.sys.Fs.make_dir_all(outdir.clone())?
+    let cmd = std.sys.command(vmj_java_tool("javac".clone()))
+    std.sys.arg(mut cmd, "-proc:none".clone())
+    std.sys.arg(mut cmd, "-encoding".clone())
+    std.sys.arg(mut cmd, "UTF-8".clone())
+    std.sys.arg(mut cmd, "-cp".clone())
+    std.sys.arg(mut cmd, vmj_classpath())
+    std.sys.arg(mut cmd, "-d".clone())
+    std.sys.arg(mut cmd, outdir.clone())
+    std.sys.arg(mut cmd, "aose/fixtures/JavaValueMapOpen.java".clone())
+    let (out, err, ok) = vmj_run(cmd)?
+    assert ok
+    let _ = out
+    let _ = err
+    outdir
+}
+
+priv fn vmj_java(cp: str, storage_path: str, map_name: str, mode: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(vmj_java_tool("java".clone()))
+    std.sys.arg(mut cmd, "-cp".clone())
+    std.sys.arg(mut cmd, cp)
+    std.sys.arg(mut cmd, "JavaValueMapOpen".clone())
+    std.sys.arg(mut cmd, storage_path)
+    std.sys.arg(mut cmd, map_name)
+    std.sys.arg(mut cmd, mode)
+    let (out, err, ok) = vmj_run(cmd)?
+    assert ok
+    let _ = err
+    out
+}
+
+test "Java opens Blood KeyValuePage multi-page value map directory" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/blood-java-kv-read-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let s = lealone.aose.AOStorage.new(cfg)
+        let m = lealone.aose.AOStorage.open_map(mut s, "kv_blood".clone())
+        for i in 1i64..=100i64 {
+            lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(i), lealone.common.Value.Text("v${i}"))?
+        }
+        let arr: Vec<lealone.common.Value> = Vec.new()
+        arr.push(lealone.common.Value.Int(7i64))
+        arr.push(lealone.common.Value.Text("x".clone()))
+        arr.push(lealone.common.Value.Enum { ordinal: 2i64, label: "GREEN".clone() })
+        lealone.aose.AOStorage.put(mut s, m, lealone.common.Value.Int(101i64), lealone.common.Value.Array(arr))?
+        lealone.aose.AOStorage.save(s)?
+        let outdir = vmj_compile(dir.clone())?
+        let cp = "${outdir}:${vmj_classpath()}"
+        let storage_path = std.path.join(dir.clone(), "aose/db_1".clone())
+        let out = vmj_java(cp, storage_path, "t_1_8".clone(), "read".clone())?
+        assert out.contains("K1=s:v1\n".clone())
+        assert out.contains("K50=s:v50\n".clone())
+        assert out.contains("K100=s:v100\n".clone())
+        assert out.contains("K101=a:3:l:7:e:2\n".clone())
+    }
+}
+
+test "Blood reopens Java-written KeyValuePage value map directory" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/blood-java-kv-write-${std.sys.Clock.now()}"
+        let storage_path = std.path.join(dir.clone(), "aose/db_1".clone())
+        std.sys.Fs.make_dir_all(storage_path.clone())?
+        let outdir = vmj_compile(dir.clone())?
+        let cp = "${outdir}:${vmj_classpath()}"
+        let out = vmj_java(cp, storage_path, "t_1_8".clone(), "write".clone())?
+        assert out.contains("WROTE=3".clone())
+        // Blood catalog points at map id 0 -> db_1/t_1_8; Java wrote c_1_1.db there.
+        let meta = lealone.aose.NativeRowLeafPage.new()
+        meta.keys.push(0i64)
+        let row: Vec<lealone.aose.NativeValue> = Vec.new()
+        row.push(lealone.aose.NativeValue.Int(0i32))
+        row.push(lealone.aose.NativeValue.Int(1i32))
+        row.push(lealone.aose.NativeValue.Text("javamap".clone()))
+        meta.rows.push(row)
+        let meta_raw = lealone.aose.encode_row_map_chunk_bytes(meta, 2u32)
+        let meta_dir = std.path.join(dir.clone(), "aose/db_1/t_1_0".clone())
+        std.sys.Fs.make_dir_all(meta_dir.clone())?
+        std.sys.Fs.write_atomic(std.path.join(meta_dir, "c_2_2.db".clone()), meta_raw.view_of())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let s = lealone.aose.AOStorage.open(cfg)?
+        let m = lealone.aose.AOStorage.open_map(mut s, "javamap".clone())
+        assert lealone.aose.AOStorage.map_len(s, m)? == 3u64
+        match lealone.aose.AOStorage.get(s, m, lealone.common.Value.Int(1i64))? {
+            Option.Some(v) => match v { lealone.common.Value.Text(t) => assert t == "one", _ => assert false },
+            Option.None => assert false,
+        }
+        match lealone.aose.AOStorage.get(s, m, lealone.common.Value.Int(2i64))? {
+            Option.Some(v) => match v {
+                lealone.common.Value.Array(items) => {
+                    assert items.len() == 3u64
+                    assert items[0u64].as_i64() == Option.Some(7i64)
+                    assert items[1u64].as_str() == Option.Some("x".clone())
+                    match items[2u64].clone() {
+                        lealone.common.Value.Enum { ordinal, .. } => assert ordinal == 2i64,
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            Option.None => assert false,
+        }
+        match lealone.aose.AOStorage.get(s, m, lealone.common.Value.Int(3i64))? {
+            Option.Some(v) => match v {
+                lealone.common.Value.Bytes(b) => assert b.len() == 3u64 && b[0u64] == 1u8 && b[2u64] == 3u8,
+                _ => assert false,
+            },
+            Option.None => assert false,
+        }
+    }
+}

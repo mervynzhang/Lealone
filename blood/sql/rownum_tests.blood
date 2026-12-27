@@ -1,0 +1,25 @@
+namespace lealone.sql.tests;
+
+priv fn rn_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "Rownum ROWNUM and ROW_NUMBER OVER projections" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("rownum1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE RownumTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 int, f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO RownumTest(pk, f1, f2) VALUES('01', 'a1', 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO RownumTest(pk, f1, f2) VALUES('02', 'a2', 50)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO RownumTest(pk, f1, f2) VALUES('03', 'a3', 30)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO RownumTest(pk, f1, f2) VALUES('04', 'a4', 40)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO RownumTest(pk, f1, f2) VALUES('05', 'a5', 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO RownumTest(pk, f1, f2) VALUES('06', 'a6', 60)")?
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT ROWNUM,pk FROM RownumTest")?
+        assert r1.rows.len() == 6u64 && rn_text(r1.clone(), 0u64, 0u64) == "1" && rn_text(r1, 5u64, 0u64) == "6"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER()OVER(),pk FROM RownumTest")?
+        assert r2.rows.len() == 6u64 && rn_text(r2.clone(), 0u64, 0u64) == "1" && rn_text(r2, 5u64, 0u64) == "6"
+        db.close_session(mut s)
+        db.close()
+    }
+}

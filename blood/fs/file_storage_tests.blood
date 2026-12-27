@@ -1,0 +1,98 @@
+namespace lealone.fs.tests;
+
+priv fn fs_make_text(unit: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        std.text.push(mut out, unit.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn fs_stream_case(path: str, compressed: bool) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let text = fs_make_text("1234567890".clone(), 500u64)
+    let raw = std.bytes.of_str(text.clone())
+    let extra = std.bytes.of_str("abc1234567890def")
+    let fs0 = lealone.fs.FileStorage.open(path.clone(), "rw")?
+    let alg: Option<str> = if compressed { Option.Some("LZF".clone()) } else { Option.None }
+    let out = lealone.fs.FileStorageOutputStream.new(fs0.clone(), alg.clone())
+    lealone.fs.FileStorageOutputStream.write(mut out, raw.view_of())
+    lealone.fs.FileStorageOutputStream.write(mut out, extra.view_of())
+    lealone.fs.FileStorageOutputStream.close(out)?
+    lealone.fs.FileStorage.close(fs0)
+    let fs1 = lealone.fs.FileStorage.open(path.clone(), "r")?
+    let inp = lealone.fs.FileStorageInputStream.new(fs1.clone(), alg)
+    let b1 = lealone.fs.FileStorageInputStream.read(mut inp, raw.len())
+    let b2 = lealone.fs.FileStorageInputStream.read(mut inp, extra.len())
+    assert std.bytes.eq(b1.view_of(), raw.view_of())
+    assert std.bytes.eq(b2.view_of(), extra.view_of())
+    lealone.fs.FileStorageInputStream.close(inp)
+    lealone.fs.FileStorage.close(fs1)
+}
+
+test "FileStorage read length encrypted write/read and streams" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-fs-storage-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let text = fs_make_text("1234567890".clone(), 500u64)
+        let bytes = std.bytes.of_str(text.clone())
+        // open existing file and verify length > 0
+        let existing = std.path.join(base.clone(), "lealone-test.sql".clone())
+        std.sys.Fs.write_atomic(existing.clone(), bytes.view_of())?
+        let fsIn = lealone.fs.FileStorage.open("nio:${existing}", "r")?
+        assert lealone.fs.FileStorage.length(fsIn.clone()) > 0u64
+        lealone.fs.FileStorage.close(fsIn)
+
+        // encrypted writeFully/readFully roundtrip
+        let encFile = std.path.join(base.clone(), "EncryptFileStorageTest.dat".clone())
+        let key1 = lealone.fs.FileStorage.key_password_hash("FileStorageTest".clone(), "mypassword".clone())
+        let fsEnc = lealone.fs.FileStorage.open_encrypted(encFile.clone(), "rw", "XTEA", key1)?
+        lealone.fs.FileStorage.write_fully(mut fsEnc, 0u64, bytes.view_of())?
+        lealone.fs.FileStorage.close(fsEnc)
+        let key2 = lealone.fs.FileStorage.key_password_hash("FileStorageTest".clone(), "mypassword".clone())
+        let fsEnc2 = lealone.fs.FileStorage.open_encrypted(encFile.clone(), "r", "XTEA", key2)?
+        let got = lealone.fs.FileStorage.read_fully(fsEnc2.clone(), 0u64, bytes.len())?
+        assert std.bytes.eq(got.view_of(), bytes.view_of())
+        assert lealone.fs.FileStorage.length(fsEnc2.clone()) == bytes.len()
+        lealone.fs.FileStorage.close(fsEnc2)
+
+        // stream roundtrip with and without compression flag
+        let streamPlain = std.path.join(base.clone(), "FileStorageStreamPlain.dat".clone())
+        let streamLzf = std.path.join(base.clone(), "LZFFileStorageStream.dat".clone())
+        fs_stream_case(streamPlain, false)?
+        fs_stream_case(streamLzf, true)?
+    }
+}
+
+test "FileStorageInputStream treats corrupted chunk lengths as EOF" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-fs-corrupt-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        // huge 0x7fffffff little-endian chunk length
+        let f1 = std.path.join(base.clone(), "CorruptedChunkLength.dat".clone())
+        let b1 = std.bytes.Bytes.new()
+        b1.push_u32_le(0x7fffffffu32)
+        for _ in 0..60u64 { b1.push_byte(0u8) }
+        let raw1 = std.bytes.Bytes.into_vec(move b1)
+        std.sys.Fs.write_atomic(f1.clone(), raw1.view_of())?
+        let fs1 = lealone.fs.FileStorage.open(f1.clone(), "r")?
+        let in1 = lealone.fs.FileStorageInputStream.new(fs1.clone(), Option.None)
+        assert lealone.fs.FileStorageInputStream.read_byte(mut in1) == -1i64
+        lealone.fs.FileStorageInputStream.close(in1)
+        lealone.fs.FileStorage.close(fs1)
+        // chunk length positive but exceeds remaining file size
+        let f2 = std.path.join(base.clone(), "ChunkLengthTooLarge.dat".clone())
+        let b2 = std.bytes.Bytes.new()
+        b2.push_u32_le(0x00040000u32)
+        for _ in 0..60u64 { b2.push_byte(0u8) }
+        let raw2 = std.bytes.Bytes.into_vec(move b2)
+        std.sys.Fs.write_atomic(f2.clone(), raw2.view_of())?
+        let fs2 = lealone.fs.FileStorage.open(f2.clone(), "r")?
+        let in2 = lealone.fs.FileStorageInputStream.new(fs2.clone(), Option.None)
+        assert lealone.fs.FileStorageInputStream.read_byte(mut in2) == -1i64
+        assert lealone.fs.FileStorageInputStream.read(mut in2, 10u64).len() == 0u64
+        lealone.fs.FileStorageInputStream.close(in2)
+        lealone.fs.FileStorage.close(fs2)
+    }
+}

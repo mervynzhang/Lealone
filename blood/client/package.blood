@@ -1,0 +1,19 @@
+/// Lealone client layer, Blood core form: connection info and ClientSession.
+Package {
+    name: "client"
+    caps: [.Net, .Clock, .Scheduler, .Fs]
+    test_caps: [.Net, .Clock, .Scheduler, .Stdio, .Fs]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "net", caps: [.Net, .Clock, .Scheduler] }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+        Dep { name: "sql", caps: [.Fs, .Clock] }
+    ]
+    test_deps: [
+        Dep { name: "server", caps: [.Net, .Clock, .Scheduler, .Fs] }
+    ]
+    batches: [
+        Batch { name: "client", include: ["client/*.blood"], exclude: ["client/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["client/*_tests.blood"] }
+    ]
+}

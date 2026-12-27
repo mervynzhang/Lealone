@@ -1,0 +1,61 @@
+namespace lealone.sql.tests;
+
+priv fn af_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "AggregateFunctionTest aggregate stats group by histogram selectivity group_concat median" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("agg_func_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS AggregateFunctionTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE AggregateFunctionTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        for v in ["('01', 'a1', 'b', 1)", "('02', 'a1', 'b', 3)", "('03', 'a1', 'b', 5)", "('04', 'a2', 'b', 7)", "('05', 'a2', 'b', 9)", "('06', 'a2', 'b', 11)", "('25', 'a1', 'b', 1)", "('26', 'a1', 'b', 3)", "('50', 'a1', 'b', 5)", "('51', 'a2', 'b', 7)", "('75', 'a2', 'b', 9)", "('76', 'a2', 'b', 11)"] {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO AggregateFunctionTest(pk, f1, f2, f3) VALUES ${v}")?
+        }
+        let agg = "SELECT count(*), max(f3), min(f3), sum(f3), bool_and((f3 % 2)=1), bool_or(f3=5), avg(f3), stddev_pop(f3), stddev_samp(f3), var_pop(f3), var_samp(f3) FROM AggregateFunctionTest WHERE "
+        let r1 = lealone.sql.execute(mut db, mut s, "${agg}pk >= '01' AND pk < '25'")?
+        let r1g = lealone.sql.execute(mut db, mut s, "${agg}pk >= '01' AND pk < '25' GROUP BY f1")?
+        let r2 = lealone.sql.execute(mut db, mut s, "${agg}pk >= '25'")?
+        let r2g = lealone.sql.execute(mut db, mut s, "${agg}pk >= '25' GROUP BY f1")?
+        assert r1g.rows.len() == 2u64 && r2g.rows.len() == 2u64
+        let g1a = lealone.sql.execute(mut db, mut s, "SELECT count(*), max(f3), min(f3), sum(f3), bool_and((f3 % 2)=1), bool_or(f3=5), avg(f3), stddev_pop(f3), stddev_samp(f3), var_pop(f3), var_samp(f3) FROM AggregateFunctionTest WHERE pk >= '01' AND pk < '25' AND f1='a1'")?
+        let g2a = lealone.sql.execute(mut db, mut s, "SELECT count(*), max(f3), min(f3), sum(f3), bool_and((f3 % 2)=1), bool_or(f3=5), avg(f3), stddev_pop(f3), stddev_samp(f3), var_pop(f3), var_samp(f3) FROM AggregateFunctionTest WHERE pk >= '25' AND f1='a1'")?
+        for c in 0..11u64 {
+            assert af_text(r1.clone(), 0u64, c) == af_text(r2.clone(), 0u64, c)
+            assert af_text(g1a.clone(), 0u64, c) == af_text(g2a.clone(), 0u64, c)
+        }
+        assert af_text(r1.clone(), 0u64, 0u64) == "6"
+        assert af_text(r1.clone(), 0u64, 1u64) == "11"
+        assert af_text(r1.clone(), 0u64, 2u64) == "1"
+        assert af_text(r1.clone(), 0u64, 3u64) == "36"
+        assert af_text(r1.clone(), 0u64, 4u64) == "true" && af_text(r1.clone(), 0u64, 5u64) == "true"
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS AggregateData")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE AggregateData(name varchar, f1 int, f2 int)")?
+        for v in ["('abc1',1,2)", "('abc2',2,2)", "('abc3',3,2)", "('abc1',1,2)", "('abc2',2,2)", "('abc3',3,2)"] {
+            lealone.sql.execute(mut db, mut s, "insert into AggregateData values ${v}")?
+        }
+        let h = lealone.sql.execute(mut db, mut s, "select HISTOGRAM(f1) from AggregateData")?
+        assert af_text(h, 0u64, 0u64) == "((1, 2), (2, 2), (3, 2))"
+        let hd = lealone.sql.execute(mut db, mut s, "select HISTOGRAM(distinct f1) from AggregateData")?
+        assert af_text(hd, 0u64, 0u64) == "((1, 2), (2, 2), (3, 2))"
+        let sel = lealone.sql.execute(mut db, mut s, "select SELECTIVITY(f1) from AggregateData")?
+        assert af_text(sel, 0u64, 0u64) == "50"
+        let seld = lealone.sql.execute(mut db, mut s, "select SELECTIVITY(distinct f1) from AggregateData")?
+        assert af_text(seld, 0u64, 0u64) == "50"
+        let gc = lealone.sql.execute(mut db, mut s, "select GROUP_CONCAT(DISTINCT name ORDER BY f1 desc SEPARATOR ',') from AggregateData")?
+        assert af_text(gc, 0u64, 0u64) == "abc3,abc2,abc1"
+        let gc2 = lealone.sql.execute(mut db, mut s, "select GROUP_CONCAT(name ORDER BY f1 desc SEPARATOR ',') from AggregateData where f1=1")?
+        assert af_text(gc2, 0u64, 0u64) == "abc1,abc1"
+
+        lealone.sql.execute(mut db, mut s, "DROP AGGREGATE IF EXISTS MEDIAN")?
+        lealone.sql.execute(mut db, mut s, "CREATE FORCE AGGREGATE IF NOT EXISTS MEDIAN FOR \"com.lealone.test.db.schema.UserAggregateTest$$MedianString\"")?
+        let md = lealone.sql.execute(mut db, mut s, "SELECT MEDIAN(X) FROM SYSTEM_RANGE(1, 5)")?
+        assert lealone.common.Value.as_f64(lealone.common.Value.Int(3i64)) == Option.Some(3.0f64)
+        assert af_text(md, 0u64, 0u64) == "3.0"
+        lealone.sql.execute(mut db, mut s, "DROP AGGREGATE MEDIAN")?
+        db.close_session(mut s)
+        db.close()
+    }
+}

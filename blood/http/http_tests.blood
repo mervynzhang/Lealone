@@ -1,0 +1,706 @@
+namespace lealone.http.tests;
+
+test "HTTP request parse response encode and url decode" {
+    let raw = "GET /hello?x=1&name=a%20b HTTP/1.1\r\nHost: localhost\r\nCookie: sid=42; theme=dark\r\n\r\nbody"
+    let req = lealone.http.HttpRequest.parse(raw.clone())?
+    assert req.method == "GET"
+    assert req.path == "/hello"
+    assert lealone.http.HttpRequest.query_param(req.clone(), "x".clone()) == Option.Some("1")
+    assert lealone.http.HttpRequest.query_param(req.clone(), "name".clone()) == Option.Some("a b")
+    assert lealone.http.HttpRequest.header(req.clone(), "host".clone()) == Option.Some("localhost")
+    assert lealone.http.HttpRequest.cookie(req.clone(), "sid".clone()) == Option.Some("42")
+    assert lealone.http.HttpRequest.cookie(req.clone(), "theme".clone()) == Option.Some("dark")
+    assert req.body == "body"
+    assert lealone.http.url_decode("a%2Bb+c".clone()) == "a+b c"
+    let post = "POST /api/x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
+    let req2 = lealone.http.HttpRequest.parse(post)?
+    assert req2.method == "POST" && req2.body == "hello"
+    let raw2 = lealone.http.HttpRequest.to_raw(req2)
+    let req3 = lealone.http.HttpRequest.parse(raw2)?
+    assert req3.path == "/api/x" && req3.body == "hello"
+    let resp = lealone.http.HttpResponse.set_body(lealone.http.HttpResponse.new(404u16), "nope".clone())
+    let enc = lealone.http.HttpResponse.encode(resp)
+    assert enc.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert enc.ends_with("\r\n\r\nnope")
+}
+
+test "HTTP router templates and server engine" {
+    let r = lealone.http.HttpRouter.new()
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/hello".clone(), lealone.http.RouteAction.Text { body: "hi".clone() })
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/api/:id".clone(), lealone.http.RouteAction.Json { body: "{\"ok\":true}".clone() })
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/go".clone(), lealone.http.RouteAction.Redirect { location: "/hello".clone() })
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/tpl/:name".clone(), lealone.http.RouteAction.Template { template: "Hello {{name}}! q={{q}}".clone() })
+    let m = lealone.http.HttpRouter.match(r.clone(), "GET".clone(), "/api/42".clone())
+    assert m.found && m.params.len() == 1u64
+    assert m.params[0].0 == "id" && m.params[0].1 == "42"
+    let mm = lealone.http.HttpRouter.match(r.clone(), "POST".clone(), "/hello".clone())
+    assert !mm.found && mm.method_allowed
+    let nf = lealone.http.HttpRouter.match(r.clone(), "GET".clone(), "/missing".clone())
+    assert !nf.found && !nf.method_allowed
+    let tpl = lealone.http.render_template("Hi {{id}} / {{missing}}".clone(), m.params)
+    assert tpl == "Hi 42 / "
+    let eng = lealone.http.HttpServerEngine.new(r)
+    let resp = lealone.http.HttpServerEngine.handle_raw(eng.clone(), "GET /hello HTTP/1.1\r\n\r\n")
+    assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+    assert resp.ends_with("\r\n\r\nhi")
+    let j = lealone.http.HttpServerEngine.handle_raw(eng.clone(), "GET /api/7 HTTP/1.1\r\n\r\n")
+    assert j.starts_with("HTTP/1.1 200 OK\r\n")
+    assert lealone.http.HttpResponse.encode(lealone.http.HttpServerEngine.handle_request(eng.clone(), lealone.http.HttpRequest.new("GET".clone(), "/tpl/Bob".clone()))).contains("Hello Bob")
+    let red = lealone.http.HttpServerEngine.handle_raw(eng.clone(), "GET /go HTTP/1.1\r\n\r\n")
+    assert red.starts_with("HTTP/1.1 302 Found\r\n")
+    let bad = lealone.http.HttpServerEngine.handle_raw(eng.clone(), "BAD")
+    assert bad.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    let nf2 = lealone.http.HttpServerEngine.handle_raw(eng, "GET /zzz HTTP/1.1\r\n\r\n")
+    assert nf2.starts_with("HTTP/1.1 404 Not Found\r\n")
+}
+
+test "servlet container sessions and framed HTTP network server" {
+    let r = lealone.http.HttpRouter.new()
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/hello".clone(), lealone.http.RouteAction.Text { body: "hi".clone() })
+    let eng = lealone.http.HttpServerEngine.new(r)
+    let c = lealone.http.ServletContainer.new(eng.clone())
+    let (resp1, c2) = lealone.http.ServletContainer.handle(c, lealone.http.HttpRequest.new("GET".clone(), "/hello".clone()))
+    assert resp1.status == 200u16
+    let setc = ""
+    for i in 0..resp1.headers.len() {
+        if resp1.headers[i].0 == "Set-Cookie" { setc = resp1.headers[i].1.clone() }
+    }
+    assert setc.starts_with("JSESSIONID=s1")
+    let c3 = lealone.http.ServletContainer.session_set(c2.clone(), "s1".clone(), "user".clone(), "ada".clone())
+    assert lealone.http.ServletContainer.session_get(c3.clone(), "s1".clone(), "user".clone()) == Option.Some("ada")
+    let req2 = lealone.http.HttpRequest.new("GET".clone(), "/hello".clone())
+    let hs: Vec<(str, str)> = Vec.new()
+    hs.push(("Cookie".clone(), "JSESSIONID=s1".clone()))
+    let req2 = lealone.http.HttpRequest { method: req2.method, path: req2.path, version: req2.version, query: req2.query, headers: hs, body: req2.body }
+    let (resp2, c4) = lealone.http.ServletContainer.handle(c3, req2)
+    assert resp2.status == 200u16
+    assert lealone.http.ServletContainer.session_count(c4) == 1u64
+    provide { std.sys.Host } {
+        let srv = lealone.net.NetServer.listen(0u16)?
+        defer srv.close()
+        let cl = lealone.net.NetClient.connect(srv.port)?
+        defer cl.close()
+        let reqb = std.bytes.of_str("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        cl.send(reqb.view_of())?
+        let peer = srv.accept()?
+        let served = lealone.http.serve_http_connection(eng, move peer, 1u64)?
+        let got = match cl.recv()? {
+            .Some(p) => std.bytes.to_str(p.view_of()) ?? "",
+            .None => "",
+        }
+        assert served == 1u64
+        assert got.starts_with("HTTP/1.1 200 OK\r\n")
+        assert got.ends_with("\r\n\r\nhi")
+    }
+}
+
+test "compiled templates and servlet filters" {
+    let c = lealone.http.compile_template("Hi {{name}}! {{{raw}}} {{missing}}".clone())
+    let params: Vec<(str, str)> = Vec.new()
+    params.push(("name".clone(), "<b>Ada</b>".clone()))
+    params.push(("raw".clone(), "<i>x</i>".clone()))
+    assert lealone.http.CompiledTemplate.render(c.clone(), params) == "Hi &lt;b&gt;Ada&lt;/b&gt;! <i>x</i> "
+    assert lealone.http.mime_type("index.html".clone()) == "text/html"
+    assert lealone.http.mime_type("a.js".clone()) == "application/javascript"
+    let r = lealone.http.HttpRouter.new()
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/ok".clone(), lealone.http.RouteAction.Text { body: "ok".clone() })
+    let eng = lealone.http.HttpServerEngine.new(r)
+    let cont = lealone.http.ServletContainer.new(eng)
+    let cont = lealone.http.ServletContainer.add_filter(cont, lealone.http.HttpFilter { name: "auth".clone(), kind: lealone.http.FilterKind.RequireHeader { name: "X-Auth".clone(), value: "secret".clone(), status: 401u16 } })
+    let cont = lealone.http.ServletContainer.add_filter(cont, lealone.http.HttpFilter { name: "rw".clone(), kind: lealone.http.FilterKind.RewritePrefix { from: "/v1".clone(), to: "/ok".clone() } })
+    let cont = lealone.http.ServletContainer.add_filter(cont, lealone.http.HttpFilter { name: "hdr".clone(), kind: lealone.http.FilterKind.AddHeader { name: "X-Test".clone(), value: "1".clone() } })
+    let req = lealone.http.HttpRequest.new("GET".clone(), "/v1".clone())
+    let (resp_unauth, _) = lealone.http.ServletContainer.handle(cont.clone(), req.clone())
+    assert resp_unauth.status == 401u16
+    let hdrs: Vec<(str, str)> = Vec.new()
+    hdrs.push(("X-Auth".clone(), "secret".clone()))
+    let req2 = lealone.http.HttpRequest { method: "GET".clone(), path: "/v1".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hdrs, body: "".clone() }
+    let (resp2, _) = lealone.http.ServletContainer.handle(cont, req2)
+    assert resp2.status == 200u16 && resp2.body == "ok"
+    let has_hdr = false
+    for i in 0..resp2.headers.len() {
+        if resp2.headers[i].0 == "X-Test" && resp2.headers[i].1 == "1" { has_hdr = true }
+    }
+    assert has_hdr
+}
+
+test "static resource serving sanitization and mime" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-http-static-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let idx = std.path.join(dir.clone(), "index.html".clone())
+        std.sys.Fs.write_atomic(idx, std.bytes.of_str("<h1>home</h1>").view_of())?
+        let sub = std.path.join(dir.clone(), "sub".clone())
+        std.sys.Fs.make_dir_all(sub.clone())?
+        std.sys.Fs.write_atomic(std.path.join(sub.clone(), "app.js".clone()), std.bytes.of_str("console.log(1)").view_of())?
+        match lealone.http.serve_static_file(dir.clone(), "/".clone()) {
+            .Some(r) => {
+                assert r.status == 200u16 && r.body == "<h1>home</h1>"
+                let ct = ""
+                for i in 0..r.headers.len() { if r.headers[i].0 == "Content-Type" { ct = r.headers[i].1.clone() } }
+                assert ct == "text/html"
+            },
+            .None => assert false,
+        }
+        match lealone.http.serve_static_file(dir.clone(), "/sub/app.js".clone()) {
+            .Some(r) => assert r.body == "console.log(1)",
+            .None => assert false,
+        }
+        assert lealone.http.serve_static_file(dir.clone(), "/../etc/passwd".clone()) is .None
+        assert lealone.http.serve_static_file(dir.clone(), "/missing.txt".clone()) is .None
+        let r = lealone.http.HttpRouter.new()
+        let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/api".clone(), lealone.http.RouteAction.Text { body: "api".clone() })
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r))
+        let (resp, _) = lealone.http.ServletContainer.handle_with_static(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/".clone()), dir.clone())
+        assert resp.status == 200u16 && resp.body == "<h1>home</h1>"
+        let (api, _) = lealone.http.ServletContainer.handle_with_static(cont, lealone.http.HttpRequest.new("GET".clone(), "/api".clone()), dir.clone())
+        assert api.status == 200u16 && api.body == "api"
+    }
+}
+
+test "multipart form data and urlencoded form params" {
+    let body = "--BOUND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile-body\r\n--BOUND--\r\n"
+    let hs: Vec<(str, str)> = Vec.new()
+    hs.push(("Content-Type".clone(), "multipart/form-data; boundary=BOUND".clone()))
+    let req = lealone.http.HttpRequest { method: "POST".clone(), path: "/upload".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body }
+    let parts: Vec<lealone.http.MultipartPart> = match lealone.http.HttpRequest.form_parts(req)? {
+        .Some(ps) => ps,
+        .None => { assert false; Vec.new() },
+    }
+    assert parts.len() == 2u64
+    assert parts[0].name == "title" && parts[0].data == "hello" && parts[0].filename == ""
+    assert parts[1].name == "file" && parts[1].filename == "a.txt"
+    assert parts[1].content_type == "text/plain" && parts[1].data == "file-body"
+    let hs2: Vec<(str, str)> = Vec.new()
+    hs2.push(("Content-Type".clone(), "application/x-www-form-urlencoded".clone()))
+    let req2 = lealone.http.HttpRequest { method: "POST".clone(), path: "/form".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs2, body: "a=1&b=hello+world&c=%2F" }
+    let fp = lealone.http.HttpRequest.form_params(req2)
+    assert fp.len() == 3u64 && fp[1].0 == "b" && fp[1].1 == "hello world" && fp[2].1 == "/"
+}
+
+test "static ETag conditional requests and cache" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-http-cache-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "a.txt".clone()), std.bytes.of_str("hello cache").view_of())?
+        let r1 = lealone.http.serve_static_request(dir.clone(), lealone.http.HttpRequest.new("GET".clone(), "/a.txt".clone()))
+        let etag = ""
+        let cache_ctrl = ""
+        match r1 {
+            .Some(r) => {
+                assert r.status == 200u16 && r.body == "hello cache"
+                for i in 0..r.headers.len() {
+                    if r.headers[i].0 == "ETag" { etag = r.headers[i].1.clone() }
+                    if r.headers[i].0 == "Cache-Control" { cache_ctrl = r.headers[i].1.clone() }
+                }
+            },
+            .None => assert false,
+        }
+        assert etag.len() > 0u64 && cache_ctrl == "max-age=3600"
+        let hs: Vec<(str, str)> = Vec.new()
+        hs.push(("If-None-Match".clone(), etag.clone()))
+        let req = lealone.http.HttpRequest { method: "GET".clone(), path: "/a.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs.clone(), body: "".clone() }
+        match lealone.http.serve_static_request(dir.clone(), req.clone()) {
+            .Some(r) => assert r.status == 304u16 && r.body.len() == 0u64,
+            .None => assert false,
+        }
+        let cache = lealone.http.StaticCache.new()
+        let (res1, cache1) = lealone.http.StaticCache.serve(cache, dir.clone(), lealone.http.HttpRequest.new("GET".clone(), "/a.txt".clone()))
+        assert lealone.http.StaticCache.size(cache1.clone()) == 1u64
+        match res1 { .Some(r) => assert r.status == 200u16, .None => assert false }
+        let (res2, cache2) = lealone.http.StaticCache.serve(cache1, dir.clone(), req)
+        assert lealone.http.StaticCache.size(cache2) == 1u64
+        match res2 { .Some(r) => assert r.status == 304u16, .None => assert false }
+        let (none_res, _) = lealone.http.StaticCache.serve(cache2, dir.clone(), lealone.http.HttpRequest.new("GET".clone(), "/missing".clone()))
+        assert none_res is .None
+    }
+}
+
+test "multipart binary uploads and WAR resource guard" {
+    let raw: Vec<u8> = Vec.new()
+    let prefix = std.bytes.of_str("--BIN\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    for i in 0..prefix.len() { raw.push(prefix.view_of()[i]) }
+    raw.push(0u8)
+    raw.push(255u8)
+    raw.push(65u8)
+    let suffix = std.bytes.of_str("\r\n--BIN--\r\n")
+    for i in 0..suffix.len() { raw.push(suffix.view_of()[i]) }
+    let hs: Vec<(str, str)> = Vec.new()
+    hs.push(("Content-Type".clone(), "multipart/form-data; boundary=BIN".clone()))
+    let req = lealone.http.HttpRequest { method: "POST".clone(), path: "/up".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body: "".clone() }
+    let files: Vec<lealone.http.MultipartFile> = match lealone.http.HttpRequest.form_file_bytes(req, raw.view_of())? {
+        .Some(fs) => fs,
+        .None => { assert false; Vec.new() },
+    }
+    assert files.len() == 1u64
+    assert files[0].name == "file" && files[0].filename == "a.bin"
+    assert files[0].data.len() == 3u64 && files[0].data[0] == 0u8 && files[0].data[1] == 255u8 && files[0].data[2] == 65u8
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-war-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        std.sys.Fs.write_atomic(std.path.join(webinf, "secret.txt".clone()), std.bytes.of_str("secret").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "bin.dat".clone()), std.bytes.of_str("abc").view_of())?
+        let bin_bytes: Vec<u8> = Vec.new()
+        bin_bytes.push(0u8)
+        bin_bytes.push(200u8)
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "raw.bin".clone()), bin_bytes.view_of())?
+        match lealone.http.serve_static_file(dir.clone(), "/raw.bin".clone()) {
+            .Some(r) => assert r.status == 200u16 && r.body_bytes.len() == 2u64 && r.body_bytes[0] == 0u8 && r.body_bytes[1] == 200u8,
+            .None => assert false,
+        }
+        match lealone.http.serve_war_file(dir.clone(), "/WEB-INF/secret.txt".clone()) {
+            .Some(r) => assert r.status == 403u16,
+            .None => assert false,
+        }
+        match lealone.http.serve_war_file(dir.clone(), "/bin.dat".clone()) {
+            .Some(r) => assert r.status == 200u16 && r.body == "abc",
+            .None => assert false,
+        }
+        let eng = lealone.http.HttpServerEngine.new(lealone.http.HttpRouter.new())
+        let cont = lealone.http.ServletContainer.new(eng)
+        let (r403, _) = lealone.http.ServletContainer.handle_war(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/WEB-INF/secret.txt".clone()), dir.clone())
+        assert r403.status == 403u16
+        let (r200, _) = lealone.http.ServletContainer.handle_war(cont, lealone.http.HttpRequest.new("GET".clone(), "/bin.dat".clone()), dir)
+        assert r200.status == 200u16 && r200.body == "abc"
+    }
+}
+
+test "HTTP range requests and chunked streaming responses" {
+    let c2: Vec<str> = Vec.new()
+    c2.push("ab".clone())
+    c2.push("c".clone())
+    assert lealone.http.chunked_encode(c2) == "2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"
+    let chunks: Vec<str> = Vec.new()
+    chunks.push("he".clone())
+    chunks.push("llo".clone())
+    let sr = lealone.http.HttpResponse.streaming(lealone.http.HttpResponse.new(200u16), chunks)
+    let enc = lealone.http.HttpResponse.encode(sr)
+    assert enc.starts_with("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n")
+    assert !enc.contains("Content-Length:")
+    assert enc.ends_with("\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n")
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-http-range-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "d.txt".clone()), std.bytes.of_str("0123456789").view_of())?
+        let hs: Vec<(str, str)> = Vec.new()
+        hs.push(("Range".clone(), "bytes=2-4".clone()))
+        let req = lealone.http.HttpRequest { method: "GET".clone(), path: "/d.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body: "".clone() }
+        match lealone.http.serve_static_range(dir.clone(), req) {
+            .Some(r) => {
+                assert r.status == 206u16 && r.body == "234"
+                let cr = ""
+                for i in 0..r.headers.len() { if r.headers[i].0 == "Content-Range" { cr = r.headers[i].1.clone() } }
+                assert cr == "bytes 2-4/10"
+            },
+            .None => assert false,
+        }
+        let hs2: Vec<(str, str)> = Vec.new()
+        hs2.push(("Range".clone(), "bytes=-3".clone()))
+        let req2 = lealone.http.HttpRequest { method: "GET".clone(), path: "/d.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs2, body: "".clone() }
+        match lealone.http.serve_static_range(dir.clone(), req2) {
+            .Some(r) => assert r.status == 206u16 && r.body == "789",
+            .None => assert false,
+        }
+        let hs3: Vec<(str, str)> = Vec.new()
+        hs3.push(("Range".clone(), "bytes=20-".clone()))
+        let req3 = lealone.http.HttpRequest { method: "GET".clone(), path: "/d.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs3, body: "".clone() }
+        match lealone.http.serve_static_range(dir.clone(), req3) {
+            .Some(r) => assert r.status == 416u16,
+            .None => assert false,
+        }
+        match lealone.http.serve_static_range(dir.clone(), lealone.http.HttpRequest.new("GET".clone(), "/d.txt".clone())) {
+            .Some(r) => {
+                assert r.status == 200u16 && r.body == "0123456789"
+                let ar = ""
+                for i in 0..r.headers.len() { if r.headers[i].0 == "Accept-Ranges" { ar = r.headers[i].1.clone() } }
+                assert ar == "bytes"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "HTTP multi-range static responses" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-http-multirange-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "d.txt".clone()), std.bytes.of_str("0123456789").view_of())?
+        let hs: Vec<(str, str)> = Vec.new()
+        hs.push(("Range".clone(), "bytes=0-1,4-5".clone()))
+        let req = lealone.http.HttpRequest { method: "GET".clone(), path: "/d.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body: "".clone() }
+        match lealone.http.serve_static_range(dir.clone(), req) {
+            .Some(r) => {
+                assert r.status == 206u16
+                let ct = ""
+                for i in 0..r.headers.len() { if r.headers[i].0 == "Content-Type" { ct = r.headers[i].1.clone() } }
+                assert ct == "multipart/byteranges; boundary=RANGEBOUND"
+                assert r.body.contains("Content-Range: bytes 0-1/10")
+                assert r.body.contains("Content-Range: bytes 4-5/10")
+                assert r.body.contains("01") && r.body.contains("45")
+                assert r.body_bytes.len() > 0u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "WAR descriptor and context deployment" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-warctx-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        std.sys.Fs.write_atomic(std.path.join(webinf.clone(), "web.xml".clone()), std.bytes.of_str("<web-app><display-name>MyApp</display-name><welcome-file>index.html</welcome-file></web-app>").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(webinf, "secret.txt".clone()), std.bytes.of_str("secret").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("home").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "a.js".clone()), std.bytes.of_str("js").view_of())?
+        let desc = match lealone.http.load_war_descriptor(dir.clone()) {
+            .Some(d) => d,
+            .None => { assert false; lealone.http.parse_war_descriptor("".clone()) },
+        }
+        assert desc.display_name == "MyApp" && desc.welcome_file == "index.html"
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(lealone.http.HttpRouter.new()))
+        let (r302, _) = lealone.http.ServletContainer.handle_war_context(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app".clone()), dir.clone(), "/app".clone())
+        assert r302.status == 302u16
+        let (r200, _) = lealone.http.ServletContainer.handle_war_context(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/".clone()), dir.clone(), "/app".clone())
+        assert r200.status == 200u16 && r200.body == "home"
+        let (r403, _) = lealone.http.ServletContainer.handle_war_context(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/WEB-INF/secret.txt".clone()), dir.clone(), "/app".clone())
+        assert r403.status == 403u16
+        let (r404, _) = lealone.http.ServletContainer.handle_war_context(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/other".clone()), dir.clone(), "/app".clone())
+        assert r404.status == 404u16
+        let (rjs, _) = lealone.http.ServletContainer.handle_war_context(cont, lealone.http.HttpRequest.new("GET".clone(), "/app/a.js".clone()), dir, "/app".clone())
+        assert rjs.status == 200u16 && rjs.body == "js"
+    }
+}
+
+test "HTTP gzip compression extended MIME and multi welcome files" {
+    assert lealone.http.mime_type("a.csv".clone()) == "text/csv"
+    assert lealone.http.mime_type("a.svg".clone()) == "image/svg+xml"
+    assert lealone.http.mime_type("a.png".clone()) == "image/png"
+    assert lealone.http.mime_type("a.pdf".clone()) == "application/pdf"
+    let resp = lealone.http.HttpResponse.set_body(lealone.http.HttpResponse.new(200u16), "hello gzip body".clone())
+    let raw = lealone.http.compress_response(resp.clone(), "identity".clone())
+    assert raw.body == "hello gzip body" && raw.body_bytes.len() == 0u64
+    let gz = lealone.http.compress_response(resp, "br, gzip".clone())
+    let ce = ""
+    for i in 0..gz.headers.len() { if gz.headers[i].0 == "Content-Encoding" { ce = gz.headers[i].1.clone() } }
+    assert ce == "gzip" && gz.body_bytes.len() > 0u64
+    let back = lealone.http.gzip_decompress(gz.body_bytes.view_of(), 1024u64)?
+    assert std.bytes.to_str(back.view_of())? == "hello gzip body"
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-war-welcome-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        std.sys.Fs.write_atomic(std.path.join(webinf, "web.xml".clone()), std.bytes.of_str("<web-app><display-name>W</display-name><welcome-file>home.html</welcome-file><welcome-file>index.html</welcome-file></web-app>").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "home.html".clone()), std.bytes.of_str("welcome-home").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("idx").view_of())?
+        let d = match lealone.http.load_war_descriptor(dir.clone()) {
+            .Some(d) => d,
+            .None => { assert false; lealone.http.parse_war_descriptor("".clone()) },
+        }
+        assert d.welcome_files.len() == 2u64 && d.welcome_file == "home.html"
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(lealone.http.HttpRouter.new()))
+        let (r, _) = lealone.http.ServletContainer.handle_war_context(cont, lealone.http.HttpRequest.new("GET".clone(), "/app/".clone()), dir, "/app".clone())
+        assert r.status == 200u16 && r.body == "welcome-home"
+    }
+}
+
+test "HTTP CORS filter and precompressed static resources" {
+    let r = lealone.http.HttpRouter.new()
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/api".clone(), lealone.http.RouteAction.Text { body: "api".clone() })
+    let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r))
+    let cont = lealone.http.ServletContainer.add_filter(cont, lealone.http.HttpFilter { name: "cors".clone(), kind: lealone.http.FilterKind.Cors { allow_origin: "*".clone(), allow_methods: "GET,POST,OPTIONS".clone(), allow_headers: "X-Auth".clone() } })
+    let (resp, _) = lealone.http.ServletContainer.handle(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/api".clone()))
+    let ao = ""
+    for i in 0..resp.headers.len() { if resp.headers[i].0 == "Access-Control-Allow-Origin" { ao = resp.headers[i].1.clone() } }
+    assert ao == "*" && resp.body == "api"
+    let (pre, _) = lealone.http.ServletContainer.handle(cont, lealone.http.HttpRequest.new("OPTIONS".clone(), "/api".clone()))
+    assert pre.status == 204u16
+    let am = ""
+    for i in 0..pre.headers.len() { if pre.headers[i].0 == "Access-Control-Allow-Methods" { am = pre.headers[i].1.clone() } }
+    assert am == "GET,POST,OPTIONS"
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-http-precomp-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "a.txt".clone()), std.bytes.of_str("plain body").view_of())?
+        let gz = lealone.http.gzip_compress("precompressed body".clone())
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "a.txt.gz".clone()), gz.view_of())?
+        let hs: Vec<(str, str)> = Vec.new()
+        hs.push(("Accept-Encoding".clone(), "gzip".clone()))
+        let req = lealone.http.HttpRequest { method: "GET".clone(), path: "/a.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body: "".clone() }
+        match lealone.http.serve_static_precompressed(dir.clone(), req) {
+            .Some(r) => {
+                let ce = ""
+                for i in 0..r.headers.len() { if r.headers[i].0 == "Content-Encoding" { ce = r.headers[i].1.clone() } }
+                assert ce == "gzip" && r.body_bytes.len() > 0u64
+                let back = lealone.http.gzip_decompress(r.body_bytes.view_of(), 1024u64)?
+                assert std.bytes.to_str(back.view_of())? == "precompressed body"
+            },
+            .None => assert false,
+        }
+        match lealone.http.serve_static_precompressed(dir.clone(), lealone.http.HttpRequest.new("GET".clone(), "/a.txt".clone())) {
+            .Some(r) => assert r.status == 200u16 && r.body == "plain body" && r.body_bytes.len() > 0u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "HTTP configured container static cors gzip body limit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-http-config-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("home-config").view_of())?
+        let r = lealone.http.HttpRouter.new()
+        let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/api".clone(), lealone.http.RouteAction.Text { body: "api".clone() })
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r))
+        let mut_cfg = lealone.http.HttpContainerConfig.default()
+        let cfg = lealone.http.HttpContainerConfig { context_path: "/app".clone(), static_dir: dir.clone(), cors_origin: "*".clone(), enable_gzip: true, max_body_bytes: 4u64 }
+        let _ = mut_cfg
+        let hs: Vec<(str, str)> = Vec.new()
+        hs.push(("Accept-Encoding".clone(), "gzip".clone()))
+        let req = lealone.http.HttpRequest { method: "GET".clone(), path: "/app/".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body: "".clone() }
+        let (resp, _) = lealone.http.ServletContainer.handle_configured(cont.clone(), req, cfg.clone())
+        assert resp.status == 200u16
+        let ao = ""
+        let ce = ""
+        for i in 0..resp.headers.len() {
+            if resp.headers[i].0 == "Access-Control-Allow-Origin" { ao = resp.headers[i].1.clone() }
+            if resp.headers[i].0 == "Content-Encoding" { ce = resp.headers[i].1.clone() }
+        }
+        assert ao == "*" && ce == "gzip" && resp.body_bytes.len() > 0u64
+        let back = lealone.http.gzip_decompress(resp.body_bytes.view_of(), 1024u64)?
+        assert std.bytes.to_str(back.view_of())? == "home-config"
+        let big = lealone.http.HttpRequest { method: "POST".clone(), path: "/app/api".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: Vec.new(), body: "1234567890".clone() }
+        let (r413, _) = lealone.http.ServletContainer.handle_configured(cont.clone(), big, cfg.clone())
+        assert r413.status == 413u16
+        let (api, _) = lealone.http.ServletContainer.handle_configured(cont, lealone.http.HttpRequest.new("GET".clone(), "/app/api".clone()), cfg)
+        assert api.status == 200u16 && api.body == "api"
+    }
+}
+
+test "HTTP multi-context container routing" {
+    let r1 = lealone.http.HttpRouter.new()
+    let r1 = lealone.http.HttpRouter.add_route(r1, "GET".clone(), "/one".clone(), lealone.http.RouteAction.Text { body: "ctx-a".clone() })
+    let c1 = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r1))
+    let r2 = lealone.http.HttpRouter.new()
+    let r2 = lealone.http.HttpRouter.add_route(r2, "GET".clone(), "/two".clone(), lealone.http.RouteAction.Text { body: "ctx-b".clone() })
+    let c2 = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r2))
+    let mc = lealone.http.MultiContextContainer.new()
+    let mc = lealone.http.MultiContextContainer.add(mc, "/a".clone(), c1)
+    let mc = lealone.http.MultiContextContainer.add(mc, "/b".clone(), c2)
+    let (ra, mc1) = lealone.http.MultiContextContainer.handle(mc, lealone.http.HttpRequest.new("GET".clone(), "/a/one".clone()))
+    assert ra.status == 200u16 && ra.body == "ctx-a"
+    let (rb, mc2) = lealone.http.MultiContextContainer.handle(mc1, lealone.http.HttpRequest.new("GET".clone(), "/b/two".clone()))
+    assert rb.status == 200u16 && rb.body == "ctx-b"
+    let (r302, _) = lealone.http.MultiContextContainer.handle(mc2, lealone.http.HttpRequest.new("GET".clone(), "/a".clone()))
+    assert r302.status == 302u16
+    let (r404, _) = lealone.http.MultiContextContainer.handle(mc2.clone(), lealone.http.HttpRequest.new("GET".clone(), "/x/one".clone()))
+    assert r404.status == 404u16
+}
+
+test "HTTP cookie helper and session invalidation" {
+    let r = lealone.http.HttpRouter.new()
+    let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/hi".clone(), lealone.http.RouteAction.Text { body: "hi".clone() })
+    let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r))
+    let (resp, c1) = lealone.http.ServletContainer.handle(cont, lealone.http.HttpRequest.new("GET".clone(), "/hi".clone()))
+    assert resp.status == 200u16 && resp.body == "hi"
+    assert lealone.http.ServletContainer.session_count(c1.clone()) == 1u64
+    let c2 = lealone.http.ServletContainer.session_invalidate(c1, "s1".clone())
+    assert lealone.http.ServletContainer.session_count(c2.clone()) == 0u64
+    let (_, c3) = lealone.http.ServletContainer.handle(c2, lealone.http.HttpRequest.new("GET".clone(), "/hi".clone()))
+    assert lealone.http.ServletContainer.session_count(c3) == 1u64
+    let cr = lealone.http.HttpResponse.set_cookie(lealone.http.HttpResponse.new(200u16), "sid".clone(), "abc".clone(), "/app".clone(), true)
+    let sc = ""
+    for i in 0..cr.headers.len() { if cr.headers[i].0 == "Set-Cookie" { sc = cr.headers[i].1.clone() } }
+    assert sc == "sid=abc; Path=/app; HttpOnly"
+}
+
+test "WAR descriptor params servlets mappings and error pages" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-war-life-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        let errdir = std.path.join(dir.clone(), "errors".clone())
+        let svcdir = std.path.join(dir.clone(), "svc".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        std.sys.Fs.make_dir_all(errdir.clone())?
+        std.sys.Fs.make_dir_all(svcdir.clone())?
+        let xml = "<web-app><display-name>LifeApp</display-name><welcome-file>index.html</welcome-file><context-param><param-name>env</param-name><param-value>prod</param-value></context-param><session-config><session-timeout>30</session-timeout></session-config><servlet><servlet-name>api</servlet-name><servlet-class>com.example.ApiServlet</servlet-class></servlet><servlet-mapping><servlet-name>api</servlet-name><url-pattern>/svc/*</url-pattern></servlet-mapping><error-page><error-code>404</error-code><location>/errors/404.html</location></error-page></web-app>"
+        std.sys.Fs.write_atomic(std.path.join(webinf, "web.xml".clone()), std.bytes.of_str(xml).view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("home").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(errdir, "404.html".clone()), std.bytes.of_str("custom-not-found").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(svcdir, "static.txt".clone()), std.bytes.of_str("static-svc").view_of())?
+        let desc = match lealone.http.load_war_descriptor(dir.clone()) {
+            .Some(d) => d,
+            .None => { assert false; lealone.http.parse_war_descriptor("".clone()) },
+        }
+        assert desc.display_name == "LifeApp"
+        assert lealone.http.WarDescriptor.context_param(desc.clone(), "env".clone()) == Option.Some("prod")
+        assert desc.session_timeout == 30u64
+        assert desc.servlets.len() == 1u64 && desc.servlets[0].0 == "api" && desc.servlets[0].1 == "com.example.ApiServlet"
+        assert desc.servlet_mappings.len() == 1u64 && desc.servlet_mappings[0].1 == "/svc/*"
+        assert lealone.http.WarDescriptor.error_page(desc.clone(), 404u16) == Option.Some("/errors/404.html")
+        assert lealone.http.WarDescriptor.servlet_class_for_path(desc.clone(), "/svc/info".clone()) == Option.Some("com.example.ApiServlet")
+        assert lealone.http.WarDescriptor.servlet_class_for_path(desc, "/other".clone()) is .None
+        let r = lealone.http.HttpRouter.new()
+        let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/svc/info".clone(), lealone.http.RouteAction.Text { body: "api-ok".clone() })
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r))
+        let (rhome, c1) = lealone.http.ServletContainer.handle_war_context(cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/".clone()), dir.clone(), "/app".clone())
+        assert rhome.status == 200u16 && rhome.body == "home"
+        let (rapi, c2) = lealone.http.ServletContainer.handle_war_context(c1.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/svc/info".clone()), dir.clone(), "/app".clone())
+        assert rapi.status == 200u16 && rapi.body == "api-ok"
+        let (rmiss, c3) = lealone.http.ServletContainer.handle_war_context(c2.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/svc/missing".clone()), dir.clone(), "/app".clone())
+        assert rmiss.status == 404u16 && rmiss.body == "custom-not-found"
+        let (rstat, c4) = lealone.http.ServletContainer.handle_war_context(c3.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/svc/static.txt".clone()), dir.clone(), "/app".clone())
+        assert rstat.status == 404u16 && rstat.body == "custom-not-found"
+        let (r404, c5) = lealone.http.ServletContainer.handle_war_context(c4.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/missing.txt".clone()), dir.clone(), "/app".clone())
+        assert r404.status == 404u16 && r404.body == "custom-not-found"
+        let (rctx, _) = lealone.http.ServletContainer.handle_war_context(c5, lealone.http.HttpRequest.new("GET".clone(), "/outside".clone()), dir, "/app".clone())
+        assert rctx.status == 404u16 && rctx.body == "Not Found"
+    }
+}
+
+test "WAR deployment filters listeners load-on-startup and reload" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-war-dep-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        let errdir = std.path.join(dir.clone(), "errors".clone())
+        let rwdir = std.path.join(dir.clone(), "rewrite".clone())
+        let secdir = std.path.join(dir.clone(), "secure".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        std.sys.Fs.make_dir_all(errdir.clone())?
+        std.sys.Fs.make_dir_all(rwdir.clone())?
+        std.sys.Fs.make_dir_all(secdir.clone())?
+        let xml = "<web-app><display-name>DepApp</display-name><listener><listener-class>com.example.AppListener</listener-class></listener><filter><filter-name>auth</filter-name><filter-class>com.lealone.http.AuthFilter</filter-class><init-param><param-name>header</param-name><param-value>X-Key</param-value></init-param><init-param><param-name>value</param-name><param-value>ok</param-value></init-param><init-param><param-name>status</param-name><param-value>401</param-value></init-param></filter><filter-mapping><filter-name>auth</filter-name><url-pattern>/secure/*</url-pattern></filter-mapping><filter><filter-name>hdr</filter-name><filter-class>com.lealone.http.HeaderFilter</filter-class><init-param><param-name>name</param-name><param-value>X-Filtered</param-value></init-param><init-param><param-name>value</param-name><param-value>yes</param-value></init-param></filter><filter-mapping><filter-name>hdr</filter-name><url-pattern>/*</url-pattern></filter-mapping><filter><filter-name>cors</filter-name><filter-class>com.lealone.http.CorsFilter</filter-class><init-param><param-name>allow-origin</param-name><param-value>*</param-value></init-param></filter><filter-mapping><filter-name>cors</filter-name><url-pattern>/*</url-pattern></filter-mapping><filter><filter-name>rw</filter-name><filter-class>com.lealone.http.RewriteFilter</filter-class><init-param><param-name>from</param-name><param-value>/old/anything</param-value></init-param><init-param><param-name>to</param-name><param-value>/rewrite/target.html</param-value></init-param></filter><filter-mapping><filter-name>rw</filter-name><url-pattern>/old/*</url-pattern></filter-mapping><servlet><servlet-name>s2</servlet-name><servlet-class>com.example.S2</servlet-class><init-param><param-name>k</param-name><param-value>v2</param-value></init-param><load-on-startup>2</load-on-startup></servlet><servlet><servlet-name>s1</servlet-name><servlet-class>com.example.S1</servlet-class><load-on-startup>1</load-on-startup></servlet><error-page><error-code>404</error-code><location>/errors/404.html</location></error-page></web-app>"
+        std.sys.Fs.write_atomic(std.path.join(webinf, "web.xml".clone()), std.bytes.of_str(xml).view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("home-v1").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(errdir, "404.html".clone()), std.bytes.of_str("err-v1").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(rwdir, "target.html".clone()), std.bytes.of_str("rewritten").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(secdir, "ok.txt".clone()), std.bytes.of_str("secret").view_of())?
+        let desc = match lealone.http.load_war_descriptor(dir.clone()) {
+            .Some(d) => d,
+            .None => { assert false; lealone.http.parse_war_descriptor("".clone()) },
+        }
+        assert lealone.http.WarDescriptor.servlet_init_param(desc.clone(), "s2".clone(), "k".clone()) == Option.Some("v2")
+        assert lealone.http.WarDescriptor.filter_class(desc.clone(), "auth".clone()) == Option.Some("com.lealone.http.AuthFilter")
+        let fsec = lealone.http.WarDescriptor.filters_for_path(desc.clone(), "/secure/a".clone())
+        assert fsec.len() == 3u64 && fsec[0] == "auth" && fsec[1] == "hdr" && fsec[2] == "cors"
+        let lo = lealone.http.WarDescriptor.load_on_startup_order(desc.clone())
+        assert lo.len() == 2u64 && lo[0] == "s1" && lo[1] == "s2"
+        let dep0 = lealone.http.WarDeployment.load(dir.clone(), "/app".clone())
+        assert !dep0.initialized
+        let dep = lealone.http.WarDeployment.initialize(dep0)
+        assert dep.initialized && dep.started_servlets.len() == 2u64 && dep.started_servlets[0] == "s1"
+        assert dep.initialized_filters.len() == 4u64 && dep.initialized_listeners.len() == 1u64 && dep.initialized_listeners[0] == "com.example.AppListener"
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(lealone.http.HttpRouter.new()))
+        let (rh, c1) = lealone.http.WarDeployment.handle(dep.clone(), cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/index.html".clone()))
+        assert rh.status == 200u16 && rh.body == "home-v1"
+        let xf = ""
+        let ao = ""
+        for i in 0..rh.headers.len() {
+            if rh.headers[i].0 == "X-Filtered" { xf = rh.headers[i].1.clone() }
+            if rh.headers[i].0 == "Access-Control-Allow-Origin" { ao = rh.headers[i].1.clone() }
+        }
+        assert xf == "yes" && ao == "*"
+        let (r401, c2) = lealone.http.WarDeployment.handle(dep.clone(), c1.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/secure/ok.txt".clone()))
+        assert r401.status == 401u16
+        let hs: Vec<(str, str)> = Vec.new()
+        hs.push(("X-Key".clone(), "ok".clone()))
+        let req_sec = lealone.http.HttpRequest { method: "GET".clone(), path: "/app/secure/ok.txt".clone(), version: "HTTP/1.1".clone(), query: Vec.new(), headers: hs, body: "".clone() }
+        let (rsec, c3) = lealone.http.WarDeployment.handle(dep.clone(), c2.clone(), req_sec)
+        assert rsec.status == 200u16 && rsec.body == "secret"
+        let (rrw, c4) = lealone.http.WarDeployment.handle(dep.clone(), c3.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/old/anything".clone()))
+        assert rrw.status == 200u16 && rrw.body == "rewritten"
+        let (r404, c5) = lealone.http.WarDeployment.handle(dep.clone(), c4.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/nope".clone()))
+        assert r404.status == 404u16 && r404.body == "err-v1"
+        std.sys.Fs.write_atomic(std.path.join(errdir, "404.html".clone()), std.bytes.of_str("err-v2").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("home-v2").view_of())?
+        let dep2 = lealone.http.WarDeployment.reload(dep)
+        assert !dep2.initialized && dep2.started_servlets.len() == 0u64
+        let dep3 = lealone.http.WarDeployment.initialize(dep2)
+        let (r404b, _) = lealone.http.WarDeployment.handle(dep3.clone(), c5, lealone.http.HttpRequest.new("GET".clone(), "/app/nope".clone()))
+        assert r404b.status == 404u16 && r404b.body == "err-v2"
+        let (rhome2, _) = lealone.http.WarDeployment.handle(dep3.clone(), cont, lealone.http.HttpRequest.new("GET".clone(), "/app/index.html".clone()))
+        assert rhome2.status == 200u16 && rhome2.body == "home-v2"
+        let dep4 = lealone.http.WarDeployment.dispose(dep3)
+        assert !dep4.initialized && dep4.started_servlets.len() == 0u64 && dep4.initialized_filters.len() == 0u64
+    }
+}
+
+test "WAR servlet lifecycle callbacks and filter chain ordering" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-war-lifecycle-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        let xml = "<web-app><listener><listener-class>com.example.L</listener-class></listener><filter><filter-name>f1</filter-name><filter-class>com.lealone.http.HeaderFilter</filter-class><init-param><param-name>name</param-name><param-value>X-Order</param-value></init-param><init-param><param-name>value</param-name><param-value>first</param-value></init-param></filter><filter><filter-name>f2</filter-name><filter-class>com.lealone.http.HeaderFilter</filter-class><init-param><param-name>name</param-name><param-value>X-Order</param-value></init-param><init-param><param-name>value</param-name><param-value>second</param-value></init-param></filter><filter-mapping><filter-name>f1</filter-name><url-pattern>/*</url-pattern></filter-mapping><filter-mapping><filter-name>f2</filter-name><url-pattern>/*</url-pattern></filter-mapping><servlet><servlet-name>SLoad</servlet-name><servlet-class>com.example.SLoad</servlet-class><load-on-startup>1</load-on-startup></servlet><servlet><servlet-name>SLazy</servlet-name><servlet-class>com.example.SLazy</servlet-class></servlet><servlet-mapping><servlet-name>SLoad</servlet-name><url-pattern>/load/*</url-pattern></servlet-mapping><servlet-mapping><servlet-name>SLazy</servlet-name><url-pattern>/lazy/*</url-pattern></servlet-mapping></web-app>"
+        std.sys.Fs.write_atomic(std.path.join(webinf, "web.xml".clone()), std.bytes.of_str(xml).view_of())?
+        let dep0 = lealone.http.WarDeployment.load(dir.clone(), "/app".clone())
+        assert dep0.lifecycle_log.len() == 0u64
+        let dep1 = lealone.http.WarDeployment.initialize(dep0)
+        assert dep1.lifecycle_log.len() == 4u64
+        assert dep1.lifecycle_log[0] == "listener-init:com.example.L"
+        assert dep1.lifecycle_log[1] == "filter-init:f1" && dep1.lifecycle_log[2] == "filter-init:f2"
+        assert dep1.lifecycle_log[3] == "servlet-init:SLoad"
+        let r = lealone.http.HttpRouter.new()
+        let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/load/ok".clone(), lealone.http.RouteAction.Text { body: "load-ok".clone() })
+        let r = lealone.http.HttpRouter.add_route(r, "GET".clone(), "/lazy/ok".clone(), lealone.http.RouteAction.Text { body: "lazy-ok".clone() })
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(r))
+        let triple1 = lealone.http.WarDeployment.handle_with_state(dep1.clone(), cont.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/lazy/ok".clone()))
+        let rlazy = triple1.0
+        let nd1 = triple1.2
+        assert rlazy.status == 200u16 && rlazy.body == "lazy-ok"
+        let xo = ""
+        for i in 0..rlazy.headers.len() { if rlazy.headers[i].0 == "X-Order" { xo = rlazy.headers[i].1.clone() } }
+        assert xo == "second"
+        assert nd1.started_servlets.len() == 2u64 && nd1.started_servlets[1] == "SLazy"
+        assert nd1.lifecycle_log.len() == 5u64 && nd1.lifecycle_log[4] == "servlet-init:SLazy"
+        let triple2 = lealone.http.WarDeployment.handle_with_state(nd1.clone(), triple1.1.clone(), lealone.http.HttpRequest.new("GET".clone(), "/app/load/ok".clone()))
+        let rload = triple2.0
+        let nd2 = triple2.2
+        assert rload.status == 200u16 && rload.body == "load-ok"
+        assert nd2.started_servlets.len() == 2u64 && nd2.lifecycle_log.len() == 5u64
+        let depd = lealone.http.WarDeployment.dispose(nd2)
+        assert !depd.initialized && depd.started_servlets.len() == 0u64
+        assert depd.initialized_filters.len() == 0u64 && depd.initialized_listeners.len() == 0u64
+        assert depd.lifecycle_log[5] == "servlet-destroy:SLazy"
+        assert depd.lifecycle_log[6] == "servlet-destroy:SLoad"
+        assert depd.lifecycle_log[7] == "filter-destroy:f2" && depd.lifecycle_log[8] == "filter-destroy:f1"
+        assert depd.lifecycle_log[9] == "listener-destroy:com.example.L"
+    }
+}
+
+test "WAR context attrs idempotent dispose and hot redeploy version" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-war-hot-${std.sys.Clock.now()}"
+        let webinf = std.path.join(dir.clone(), "WEB-INF".clone())
+        std.sys.Fs.make_dir_all(webinf.clone())?
+        let xml1 = "<web-app><display-name>V1</display-name><context-param><param-name>env</param-name><param-value>prod</param-value></context-param><listener><listener-class>com.example.L</listener-class></listener><filter><filter-name>f1</filter-name><filter-class>com.lealone.http.HeaderFilter</filter-class><init-param><param-name>name</param-name><param-value>X-F1</param-value></init-param><init-param><param-name>value</param-name><param-value>1</param-value></init-param></filter><filter-mapping><filter-name>f1</filter-name><url-pattern>/*</url-pattern></filter-mapping><servlet><servlet-name>S1</servlet-name><servlet-class>com.example.S1</servlet-class><load-on-startup>1</load-on-startup></servlet><welcome-file>index.html</welcome-file></web-app>"
+        std.sys.Fs.write_atomic(std.path.join(webinf.clone(), "web.xml".clone()), std.bytes.of_str(xml1).view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("v1-home").view_of())?
+        let dep0 = lealone.http.WarDeployment.load(dir.clone(), "/app".clone())
+        assert dep0.version == 1u64 && lealone.http.WarDeployment.context_attr(dep0.clone(), "env".clone()) is .None
+        let dep1 = lealone.http.WarDeployment.initialize(dep0)
+        assert lealone.http.WarDeployment.context_attr(dep1.clone(), "env".clone()) == Option.Some("prod")
+        assert dep1.lifecycle_log.len() == 3u64
+        let depd = lealone.http.WarDeployment.dispose(dep1.clone())
+        assert lealone.http.WarDeployment.context_attr(depd.clone(), "env".clone()) is .None
+        let destroy_len = depd.lifecycle_log.len()
+        assert destroy_len == 6u64
+        let depdd = lealone.http.WarDeployment.dispose(depd)
+        assert depdd.lifecycle_log.len() == destroy_len
+        let xml2 = "<web-app><display-name>V2</display-name><context-param><param-name>env</param-name><param-value>stage</param-value></context-param><servlet><servlet-name>S2</servlet-name><servlet-class>com.example.S2</servlet-class><load-on-startup>1</load-on-startup></servlet><welcome-file>index.html</welcome-file></web-app>"
+        std.sys.Fs.write_atomic(std.path.join(webinf, "web.xml".clone()), std.bytes.of_str(xml2).view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dir.clone(), "index.html".clone()), std.bytes.of_str("v2-home").view_of())?
+        let dep2 = lealone.http.WarDeployment.hot_redeploy(dep1)
+        assert dep2.version == 2u64 && dep2.initialized
+        assert lealone.http.WarDeployment.context_attr(dep2.clone(), "env".clone()) == Option.Some("stage")
+        assert dep2.started_servlets.len() == 1u64 && dep2.started_servlets[0] == "S2"
+        assert dep2.lifecycle_log.len() == 7u64
+        assert dep2.lifecycle_log[3] == "servlet-destroy:S1"
+        assert dep2.lifecycle_log[4] == "filter-destroy:f1"
+        assert dep2.lifecycle_log[5] == "listener-destroy:com.example.L"
+        assert dep2.lifecycle_log[6] == "servlet-init:S2"
+        let cont = lealone.http.ServletContainer.new(lealone.http.HttpServerEngine.new(lealone.http.HttpRouter.new()))
+        let (r, _) = lealone.http.WarDeployment.handle(dep2, cont, lealone.http.HttpRequest.new("GET".clone(), "/app/".clone()))
+        assert r.status == 200u16 && r.body == "v2-home"
+    }
+}

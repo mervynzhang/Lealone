@@ -1,0 +1,133 @@
+namespace lealone.sql.tests;
+
+priv fn fj_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "NumericFunctionTest abs on filtered row" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("num_func_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS NumericFunctionTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE NumericFunctionTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO NumericFunctionTest(pk, f1, f2, f3) VALUES('01', 'a1', 'b', -1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO NumericFunctionTest(pk, f1, f2, f3) VALUES('02', 'a1', 'b', 3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO NumericFunctionTest(pk, f1, f2, f3) VALUES('03', 'a1', 'b', 5)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO NumericFunctionTest(pk, f1, f2, f3) VALUES('04', 'a2', 'b', 7)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO NumericFunctionTest(pk, f1, f2, f3) VALUES('05', 'a2', 'b', 9)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO NumericFunctionTest(pk, f1, f2, f3) VALUES('06', 'a2', 'b', 11)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT abs(f3) FROM NumericFunctionTest WHERE pk = '01'")?
+        assert r.rows.len() == 1u64 && fj_text(r, 0u64, 0u64) == "1"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "StringFunctionTest length upper lower on filtered row" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("str_func_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS StringFunctionTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE StringFunctionTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StringFunctionTest(pk, f1, f2, f3) VALUES('01', 'a1', 'b', -1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StringFunctionTest(pk, f1, f2, f3) VALUES('02', 'a1', 'b', 3)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StringFunctionTest(pk, f1, f2, f3) VALUES('03', 'a1', 'b', 5)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StringFunctionTest(pk, f1, f2, f3) VALUES('04', 'a2', 'b', 7)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StringFunctionTest(pk, f1, f2, f3) VALUES('05', 'a2', 'b', 9)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO StringFunctionTest(pk, f1, f2, f3) VALUES('06', 'a2', 'b', 11)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT LENGTH(f1), UPPER(f1), LOWER(f1) FROM StringFunctionTest WHERE pk = '01'")?
+        assert r.rows.len() == 1u64
+        assert fj_text(r.clone(), 0u64, 0u64) == "2"
+        assert fj_text(r.clone(), 0u64, 1u64) == "A1"
+        assert fj_text(r, 0u64, 2u64) == "a1"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+priv fn fj_val(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let r = lealone.sql.execute(mut db, mut s, sql) ?? lealone.sql.empty_result()
+    if r.rows.len() == 0u64 || r.rows[0u64].values.len() == 0u64 { return "".clone() }
+    lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone())
+}
+
+test "StringFunctionMatrixTest active string function assertions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("str_matrix_java", lealone.common.default_config())
+        let s = db.create_session()
+        assert fj_val(mut db, mut s, "SELECT ASCII('A')".clone()) == "65"
+        assert fj_val(mut db, mut s, "SELECT ASCII('abc')".clone()) == "97"
+        assert fj_val(mut db, mut s, "SELECT ASCII('')".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT ASCII(NULL)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT LEFT('abcdef', 3)".clone()) == "abc"
+        assert fj_val(mut db, mut s, "SELECT LEFT('ab', 5)".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT LEFT('abc', 0)".clone()) == ""
+        assert fj_val(mut db, mut s, "SELECT LEFT('abcdef', 100)".clone()) == "abcdef"
+        assert fj_val(mut db, mut s, "SELECT LEFT(NULL, 2)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT RIGHT('abcdef', 3)".clone()) == "def"
+        assert fj_val(mut db, mut s, "SELECT RIGHT('ab', 5)".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT RIGHT('abc', 0)".clone()) == ""
+        assert fj_val(mut db, mut s, "SELECT RIGHT(NULL, 2)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT LPAD('x', 4, '0')".clone()) == "000x"
+        assert fj_val(mut db, mut s, "SELECT RPAD('x', 4, '0')".clone()) == "x000"
+        assert fj_val(mut db, mut s, "SELECT LPAD('ab', 4, ' ')".clone()) == "  ab"
+        assert fj_val(mut db, mut s, "SELECT RPAD('ab', 4, ' ')".clone()) == "ab  "
+        assert fj_val(mut db, mut s, "SELECT LPAD('abc', 2, '0')".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT RPAD('abc', 2, '0')".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT LPAD(NULL, 3, '0')".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT RPAD(NULL, 3, '0')".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT TRIM('  ab  ')".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT LTRIM('  ab  ')".clone()) == "ab  "
+        assert fj_val(mut db, mut s, "SELECT RTRIM('  ab  ')".clone()) == "  ab"
+        assert fj_val(mut db, mut s, "SELECT TRIM(BOTH 'x' FROM 'xxabxx')".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT TRIM(LEADING 'x' FROM 'xxabxx')".clone()) == "abxx"
+        assert fj_val(mut db, mut s, "SELECT TRIM(TRAILING 'x' FROM 'xxabxx')".clone()) == "xxab"
+        assert fj_val(mut db, mut s, "SELECT TRIM(LEADING FROM '  ab')".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT TRIM(NULL)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT SUBSTRING('abcdef', 2, 3)".clone()) == "bcd"
+        assert fj_val(mut db, mut s, "SELECT SUBSTRING('abcdef', 2)".clone()) == "bcdef"
+        assert fj_val(mut db, mut s, "SELECT SUBSTRING('abcdef' FROM 2 FOR 3)".clone()) == "bcd"
+        assert fj_val(mut db, mut s, "SELECT SUBSTRING('abcdef', 2, 0)".clone()) == ""
+        assert fj_val(mut db, mut s, "SELECT SUBSTRING('abcdef', 1, 100)".clone()) == "abcdef"
+        assert fj_val(mut db, mut s, "SELECT SUBSTRING(NULL, 2, 3)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT LOCATE('cd', 'abcdef')".clone()) == "3"
+        assert fj_val(mut db, mut s, "SELECT LOCATE('zz', 'abcdef')".clone()) == "0"
+        assert fj_val(mut db, mut s, "SELECT LOCATE('c', 'abcabc', 4)".clone()) == "6"
+        assert fj_val(mut db, mut s, "SELECT POSITION('b' IN 'abc')".clone()) == "2"
+        assert fj_val(mut db, mut s, "SELECT POSITION('z' IN 'abc')".clone()) == "0"
+        assert fj_val(mut db, mut s, "SELECT REPLACE('abcabc', 'b', 'X')".clone()) == "aXcaXc"
+        assert fj_val(mut db, mut s, "SELECT REPLACE('abc', 'z', 'X')".clone()) == "abc"
+        assert fj_val(mut db, mut s, "SELECT REPEAT('ab', 3)".clone()) == "ababab"
+        assert fj_val(mut db, mut s, "SELECT REPEAT('ab', 0)".clone()) == ""
+        assert fj_val(mut db, mut s, "SELECT SPACE(3) || 'x'".clone()) == "   x"
+        assert fj_val(mut db, mut s, "SELECT INSERT('abcdef', 2, 3, 'X')".clone()) == "aXef"
+        assert fj_val(mut db, mut s, "SELECT CONCAT_WS('-', 'a', NULL, 'b')".clone()) == "a-b"
+        assert fj_val(mut db, mut s, "SELECT CONCAT_WS('-', 'a', 'b')".clone()) == "a-b"
+        assert fj_val(mut db, mut s, "SELECT CONCAT('a', NULL, 'b')".clone()) == "ab"
+        assert fj_val(mut db, mut s, "SELECT 'a' || 'x' || 'b'".clone()) == "axb"
+        assert fj_val(mut db, mut s, "SELECT 'a' || NULL".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT CHAR_LENGTH('abc')".clone()) == "3"
+        assert fj_val(mut db, mut s, "SELECT LENGTH('abc')".clone()) == "3"
+        assert fj_val(mut db, mut s, "SELECT LENGTH('')".clone()) == "0"
+        assert fj_val(mut db, mut s, "SELECT LENGTH(NULL)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT LOWER('AbC')".clone()) == "abc"
+        assert fj_val(mut db, mut s, "SELECT UPPER('abc')".clone()) == "ABC"
+        assert fj_val(mut db, mut s, "SELECT UPPER(NULL)".clone()) == "NULL"
+        assert fj_val(mut db, mut s, "SELECT CHAR(65)".clone()) == "A"
+        assert fj_val(mut db, mut s, "SELECT REGEXP_REPLACE('abc', 'b', 'X')".clone()) == "aXc"
+        assert fj_val(mut db, mut s, "SELECT OCTET_LENGTH('abc')".clone()) == "3"
+        assert fj_val(mut db, mut s, "SELECT BIT_LENGTH('abc')".clone()) == "24"
+        assert fj_val(mut db, mut s, "SELECT OCTET_LENGTH('中')".clone()) == "3"
+        assert fj_val(mut db, mut s, "SELECT BIT_LENGTH('中')".clone()) == "24"
+        assert fj_val(mut db, mut s, "SELECT OCTET_LENGTH(CAST(X'41' AS BINARY))".clone()) == "1"
+        assert fj_val(mut db, mut s, "SELECT BIT_LENGTH(CAST(X'41' AS BINARY))".clone()) == "8"
+        assert fj_val(mut db, mut s, "SELECT OCTET_LENGTH(CAST(X'00FF' AS BLOB))".clone()) == "2"
+        assert fj_val(mut db, mut s, "SELECT BIT_LENGTH(CAST(X'00FF' AS BLOB))".clone()) == "16"
+        assert fj_val(mut db, mut s, "SELECT OCTET_LENGTH('中文')".clone()) == "6"
+        assert fj_val(mut db, mut s, "SELECT BIT_LENGTH('中文')".clone()) == "48"
+        assert fj_val(mut db, mut s, "SELECT QUOTE_IDENT('a\"b')".clone()) == "\"a\"\"b\""
+        assert fj_val(mut db, mut s, "SELECT QUOTE_IDENT('abc')".clone()) == "\"abc\""
+        db.close_session(mut s)
+        db.close()
+    }
+}

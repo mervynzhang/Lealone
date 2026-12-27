@@ -1,0 +1,81 @@
+namespace lealone.sql.tests;
+
+priv fn srt_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { std.text.push_byte(mut out, b + 32u8) }
+        else { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn srt_count(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    let r = lealone.sql.execute(mut db, mut s, sql.clone()) ?? lealone.sql.empty_result()
+    lealone.common.Value.to_text(r.rows[0u64].values[0u64].clone())
+}
+
+test "ScriptRoundTripTest plain encrypted script export and wrong password isolation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-script-roundtrip-java"
+        lealone.fs.FileUtils.delete_recursive(dir.clone())?
+        lealone.fs.FileUtils.create_directories(dir.clone())?
+        let plain = std.path.join(dir.clone(), "dump.sql".clone())
+        let encrypted = std.path.join(dir.clone(), "dump_enc.sql".clone())
+
+        let db1 = lealone.db.Database.open("script_rt_java1", lealone.common.default_config())
+        let s1 = db1.create_session()
+        lealone.sql.execute(mut db1, mut s1, "CREATE TABLE t_user(id int primary key, name varchar(50))")?
+        lealone.sql.execute(mut db1, mut s1, "INSERT INTO t_user VALUES(1, 'alice'), (2, 'bob')")?
+        lealone.sql.execute(mut db1, mut s1, "CREATE TABLE t_order(id int primary key, amount int)")?
+        lealone.sql.execute(mut db1, mut s1, "INSERT INTO t_order VALUES(7, 700)")?
+        lealone.sql.execute(mut db1, mut s1, "SCRIPT TO '${plain}'")?
+        lealone.sql.execute(mut db1, mut s1, "SCRIPT TO '${encrypted}' CIPHER AES PASSWORD 'secret'")?
+        db1.close_session(mut s1)
+        db1.close()
+
+        let plain_raw = std.sys.Fs.read(plain.clone())?
+        let script = std.bytes.to_str(plain_raw.view_of()) ?? ""
+        let lower_script = srt_lower(script.clone())
+        assert !lower_script.contains("information_schema")
+        assert lower_script.contains("t_user")
+
+        let db2 = lealone.db.Database.open("script_rt_java2", lealone.common.default_config())
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "RUNSCRIPT FROM '${plain}'")?
+        assert srt_count(mut db2, mut s2, "SELECT count(*) FROM t_user") == "2"
+        assert srt_count(mut db2, mut s2, "SELECT count(*) FROM t_order") == "1"
+        db2.close_session(mut s2)
+        db2.close()
+
+        let encrypted_raw = std.sys.Fs.read(encrypted.clone())?
+        let encrypted_text = std.bytes.to_str(encrypted_raw.clone().view_of()) ?? ""
+        assert encrypted_text.starts_with("LealoneEncrypt")
+        assert !encrypted_text.contains("t_user") && !encrypted_text.contains("T_USER")
+        assert !encrypted_text.contains("alice")
+        assert encrypted_raw.len() >= plain_raw.len() + 4096u64
+
+        let db3 = lealone.db.Database.open("script_rt_java3", lealone.common.default_config())
+        let s3 = db3.create_session()
+        let wrong = try {
+            lealone.sql.execute(mut db3, mut s3, "RUNSCRIPT FROM '${encrypted}' CIPHER AES PASSWORD 'wrong-password'")?
+            false
+        } catch { _ => true }
+        assert wrong
+        let no_table = try {
+            let _ = lealone.sql.execute(mut db3, mut s3, "SELECT count(*) FROM t_user")?
+            false
+        } catch { _ => true }
+        assert no_table
+        db3.close_session(mut s3)
+        db3.close()
+
+        let db4 = lealone.db.Database.open("script_rt_java4", lealone.common.default_config())
+        let s4 = db4.create_session()
+        lealone.sql.execute(mut db4, mut s4, "RUNSCRIPT FROM '${encrypted}' CIPHER AES PASSWORD 'secret'")?
+        assert srt_count(mut db4, mut s4, "SELECT count(*) FROM t_user") == "2"
+        assert srt_count(mut db4, mut s4, "SELECT name FROM t_user WHERE id = 1") == "alice"
+        db4.close_session(mut s4)
+        db4.close()
+    }
+}

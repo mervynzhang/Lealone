@@ -1,0 +1,24 @@
+namespace lealone.slt.tests;
+
+test "SLT runner md5 hash comparison and label consistency" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-slt-hash-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "hash_label.test".clone())
+        let script = "query I\nselect 1\n----\n1 values hashing to b026324c6904b2a9cb4b88d6d61c81d1\n\nquery II\nselect 1, 2\n----\n2 values hashing to 6ddb4095eb719e2a9f0a3f95677d24e0\n\nquery I\nselect 1\n----\n1 values hashing to 00000000000000000000000000000000\n\nquery I label-a\nselect 1\n----\n1\n\nquery I label-a\nselect 2\n----\n2\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let r = lealone.slt.SltRunner.run_file(file, "hash_label.test".clone(), "slt_hash_label_${std.sys.Clock.now()}")
+        assert r.q_total == 5i64 && r.q_pass == 4i64 && r.q_fail == 1i64
+        assert r.q_hash == 1i64
+        assert r.label_checks == 2i64 && r.label_fails == 1i64
+        assert r.failures.len() == 2u64
+        let has_hash = false
+        let has_label = false
+        for i in 0..r.failures.len() {
+            let f = r.failures[i].clone()
+            if f.kind == "query" && f.subtype == "hash_mismatch" { has_hash = true }
+            if f.kind == "label" && f.subtype == "label_mismatch" { has_label = true }
+        }
+        assert has_hash && has_label
+    }
+}

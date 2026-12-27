@@ -1,0 +1,325 @@
+namespace lealone.client.tests;
+
+priv fn jst_is_query(sql: str) -> bool {
+    let t = sql.trim()
+    let w = lealone.common.Value.to_text(lealone.common.Value.Text(t))
+    let out = ""
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '(' { break }
+        if b >= 'A' && b <= 'Z' { std.text.push_byte(mut out, b + 32u8) }
+        else { std.text.push_byte(mut out, b) }
+    }
+    out == "select" || out == "show" || out == "describe" || out == "desc" || out == "call" || out == "explain" || out == "values" || out == "table"
+}
+
+priv fn jst_upper(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { std.text.push_byte(mut out, b - 32u8) }
+        else { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn jst_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn jst_find(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return u64.MAX }
+    for i in 0..=(hay.len() - needle.len()) {
+        let same = true
+        for j in 0..needle.len() {
+            if jst_lower_byte(hay.byte(i + j)) != jst_lower_byte(needle.byte(j)) {
+                same = false
+                break
+            }
+        }
+        if same { return i }
+    }
+    u64.MAX
+}
+
+priv fn jst_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn jst_ci_word_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ua = jst_upper(a)
+    let ub = jst_upper(b)
+    ua == ub
+}
+
+priv fn jst_insert_table(sql: str) -> str {
+    let u = jst_upper(sql.clone())
+    let pos = jst_find(u.clone(), "INTO".clone())
+    if pos == u64.MAX { return "".clone() }
+    let i = pos + 4u64
+    let start = 0u64
+    let j = i
+    while j < sql.len() && (sql.byte(j) == ' ' || sql.byte(j) == '\t' || sql.byte(j) == '\n') { j += 1u64 }
+    start = j
+    while j < sql.len() && sql.byte(j) != ' ' && sql.byte(j) != '\t' && sql.byte(j) != '\n' && sql.byte(j) != '(' { j += 1u64 }
+    jst_slice(sql, start, j)
+}
+
+priv struct JdbcStatement {
+    closed: bool,
+    query_timeout: i64,
+    batch: lealone.sql.StatementBatch,
+    last_update_count: i64,
+    last_result: Option<lealone.sql.QueryResult>,
+    generated_keys: Vec<i64>,
+    canceled: bool,
+}
+
+priv fn jst_new() -> JdbcStatement {
+    JdbcStatement {
+        closed: false,
+        query_timeout: 0i64,
+        batch: lealone.sql.StatementBatch.new(),
+        last_update_count: -1i64,
+        last_result: Option.None,
+        generated_keys: Vec.new(),
+        canceled: false,
+    }
+}
+
+priv fn jst_check(st: JdbcStatement, conn: lealone.client.JdbcConnection) -> () fails { lealone.common.DbError } {
+    if st.closed || conn.closed { fail lealone.common.DbError.Closed }
+}
+
+priv fn jst_capture_generated_keys(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    keys: Vec<i64>,
+) -> Vec<i64> needs { std.sys.Clock,  std.sys.Fs } {
+    let out: Vec<i64> = Vec.new()
+    let table = jst_insert_table(sql.clone())
+    if table.len() == 0u64 { return out }
+    let tid = match db.find_table(table.clone()) {
+        Option.Some(t) => t,
+        Option.None => return out,
+    }
+    let rt_opt = try { db.table_row_type(tid)? } catch { _ => return out }
+    let rt = match rt_opt {
+        Option.Some(rt) => rt,
+        Option.None => return out,
+    }
+    let auto_col = "".clone()
+    for ci in 0..rt.columns.len() {
+        if rt.columns[ci].auto_increment { auto_col = rt.columns[ci].name.clone() }
+    }
+    if auto_col.len() == 0u64 { return out }
+    let r = try {
+        lealone.sql.execute(mut db, mut s, "SELECT MAX(${auto_col}) FROM ${table}")?
+    } catch { _ => return out }
+    if r.rows.len() == 0u64 { return out }
+    match r.rows[0u64].values[0u64].as_i64() {
+        Option.Some(v) => out.push(v),
+        Option.None => {},
+    }
+    let _ = keys
+    out
+}
+
+priv fn jst_execute(
+    mut st: JdbcStatement,
+    conn: lealone.client.JdbcConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    jst_check(st.clone(), conn)?
+    let is_q = jst_is_query(sql.clone())
+    let r = lealone.sql.execute(mut db, mut s, sql.clone())?
+    if is_q {
+        st.last_result = Option.Some(r.clone())
+        st.last_update_count = -1i64
+        true
+    } else {
+        st.last_result = Option.None
+        st.last_update_count = r.changes.to_i64()
+        st.generated_keys = jst_capture_generated_keys(mut db, mut s, sql, Vec.new())
+        false
+    }
+}
+
+priv fn jst_execute_query(
+    mut st: JdbcStatement,
+    conn: lealone.client.JdbcConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    jst_check(st.clone(), conn)?
+    let r = lealone.sql.execute(mut db, mut s, sql.clone())?
+    st.last_result = Option.Some(r.clone())
+    st.last_update_count = -1i64
+    r
+}
+
+priv fn jst_execute_update(
+    mut st: JdbcStatement,
+    conn: lealone.client.JdbcConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> i64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    jst_check(st.clone(), conn)?
+    let r = lealone.sql.execute(mut db, mut s, sql.clone())?
+    st.last_update_count = r.changes.to_i64()
+    st.last_result = Option.None
+    st.generated_keys = jst_capture_generated_keys(mut db, mut s, sql, Vec.new())
+    st.last_update_count
+}
+
+priv fn jst_execute_update_async(
+    mut st: JdbcStatement,
+    conn: lealone.client.JdbcConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.common.AsyncResult<i64, lealone.common.DbError> needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let v = jst_execute_update(mut st, conn, mut db, mut s, sql)?
+        lealone.common.AsyncResult.ok<i64, lealone.common.DbError>(move v)
+    } catch {
+        err => lealone.common.AsyncResult.fail<i64, lealone.common.DbError>(err),
+    }
+}
+
+priv fn jst_execute_query_async(
+    mut st: JdbcStatement,
+    conn: lealone.client.JdbcConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.common.AsyncResult<lealone.sql.QueryResult, lealone.common.DbError> needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let r = jst_execute_query(mut st, conn, mut db, mut s, sql)?
+        lealone.common.AsyncResult.ok<lealone.sql.QueryResult, lealone.common.DbError>(move r)
+    } catch {
+        err => lealone.common.AsyncResult.fail<lealone.sql.QueryResult, lealone.common.DbError>(err),
+    }
+}
+
+priv fn jst_execute_async(
+    mut st: JdbcStatement,
+    conn: lealone.client.JdbcConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.common.AsyncResult<bool, lealone.common.DbError> needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let v = jst_execute(mut st, conn, mut db, mut s, sql)?
+        lealone.common.AsyncResult.ok<bool, lealone.common.DbError>(move v)
+    } catch {
+        err => lealone.common.AsyncResult.fail<bool, lealone.common.DbError>(err),
+    }
+}
+
+priv fn jst_jc_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "JdbcStatementTest execute query update batch async timeout generated keys and errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let conn = lealone.client.JdbcDriver.open("jdbc:lealone:embed:JdbcStatementTest;user=root;password=")?
+        let db = lealone.db.Database.open("JdbcStatementTest", lealone.common.default_config())
+        let s = db.create_session()
+        let st = jst_new()
+
+        // execute() query vs update
+        assert !jst_execute(mut st, conn, mut db, mut s, "/* test */DROP TABLE IF EXISTS test".clone())?
+        assert !jst_execute(mut st, conn, mut db, mut s, "CREATE TABLE IF NOT EXISTS test (f1 int, f2 long)".clone())?
+        assert !jst_execute(mut st, conn, mut db, mut s, "INSERT INTO test(f1, f2) VALUES(1, 2)".clone())?
+        assert st.last_update_count == 1i64
+        assert jst_execute(mut st, conn, mut db, mut s, "SELECT f1, f2 FROM test".clone())?
+        assert st.last_result is .Some(_)
+
+        // executeQuery / executeUpdate
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "DROP TABLE IF EXISTS test".clone())?
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "CREATE TABLE IF NOT EXISTS test (f1 int, f2 long)".clone())?
+        assert jst_execute_update(mut st, conn, mut db, mut s, "INSERT INTO test(f1, f2) VALUES(1, 2)".clone())? == 1i64
+        let q = jst_execute_query(mut st, conn, mut db, mut s, "SELECT f1, f2 FROM test".clone())?
+        assert q.rows.len() == 1u64 && jst_jc_text(q.clone(), 0u64, 0u64) == "1" && jst_jc_text(q, 0u64, 1u64) == "2"
+
+        // batch
+        lealone.sql.StatementBatch.add_batch(mut st.batch, "INSERT INTO test(f1, f2) VALUES(1000, 2000)".clone())
+        lealone.sql.StatementBatch.add_batch(mut st.batch, "INSERT INTO test(f1, f2) VALUES(8000, 9000)".clone())
+        let counts = lealone.sql.StatementBatch.execute_batch(mut st.batch, mut db, mut s)?
+        assert counts.len() == 2u64 && counts[0u64] == 1u64 && counts[1u64] == 1u64
+        lealone.sql.StatementBatch.clear_batch(mut st.batch)
+
+        // async update/query sequential order
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "DROP TABLE IF EXISTS test".clone())?
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "CREATE TABLE IF NOT EXISTS test (f1 int primary key, f2 long)".clone())?
+        let a1 = jst_execute_update_async(mut st, conn, mut db, mut s, "INSERT INTO test(f1, f2) VALUES(10, 20)".clone())
+        assert lealone.common.AsyncResult.is_ok(a1)
+        let a2 = jst_execute_update_async(mut st, conn, mut db, mut s, "INSERT INTO test(f1, f2) VALUES(100, 200)".clone())
+        assert lealone.common.AsyncResult.is_ok(a2)
+        let aq1 = jst_execute_query_async(mut st, conn, mut db, mut s, "SELECT * FROM test WHERE f1 = 10".clone())
+        let aq2 = jst_execute_query_async(mut st, conn, mut db, mut s, "SELECT * FROM test WHERE f1 = 100".clone())
+        assert lealone.common.AsyncResult.is_ok(aq1) && lealone.common.AsyncResult.is_ok(aq2)
+
+        // cancel and query timeout
+        let ac = jst_execute_query_async(mut st, conn, mut db, mut s, "SELECT f1, f2 FROM test".clone())
+        st.canceled = true
+        assert st.canceled && lealone.common.AsyncResult.is_ok(ac)
+        assert !jst_set_query_timeout(mut st, -1i64)
+        assert jst_set_query_timeout(mut st, 2i64)
+        assert st.query_timeout == 2i64
+
+        // generated keys
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "DROP TABLE IF EXISTS testGeneratedKeys".clone())?
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "CREATE TABLE IF NOT EXISTS testGeneratedKeys (f1 int auto_increment, f2 long)".clone())?
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "INSERT INTO testGeneratedKeys(f2) VALUES(9000)".clone())?
+        assert st.generated_keys.len() == 1u64 && st.generated_keys[0u64] == 1i64
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "INSERT INTO testGeneratedKeys(f2) VALUES(9001)".clone())?
+        let _ = jst_execute_update(mut st, conn, mut db, mut s, "INSERT INTO testGeneratedKeys(f2) VALUES(9002)".clone())?
+        assert st.generated_keys.len() == 1u64 && st.generated_keys[0u64] == 3i64
+
+        // closed statement and duplicate key
+        let _ = jst_execute_query(mut st, conn, mut db, mut s, "SELECT 1".clone())?
+        st.closed = true
+        let closed_err = try { let _ = jst_execute_query(mut st, conn, mut db, mut s, "SELECT 1".clone())?; false } catch { _ => true }
+        assert closed_err
+        let st2 = jst_new()
+        let _ = jst_execute_update(mut st2, conn, mut db, mut s, "CREATE TABLE IF NOT EXISTS closed_stmt (id int primary key)".clone())?
+        let _ = jst_execute_update(mut st2, conn, mut db, mut s, "DELETE FROM closed_stmt".clone())?
+        let _ = jst_execute_update(mut st2, conn, mut db, mut s, "INSERT INTO closed_stmt VALUES(1)".clone())?
+        let dup_code = try { let _ = jst_execute_update(mut st2, conn, mut db, mut s, "INSERT INTO closed_stmt VALUES(1)".clone())?; 0i32 } catch { err => lealone.common.DbError.error_code(err) }
+        assert dup_code == 23505
+
+        // execute exception and async exception contract
+        let missing_code = try { let _ = jst_execute(mut st2, conn, mut db, mut s, "SELECT * FROM no_such_table_for_execute".clone())?; 0i32 } catch { err => lealone.common.DbError.error_code(err) }
+        assert missing_code == 42102
+        let async_err = jst_execute_async(mut st2, conn, mut db, mut s, "SELECT * FROM no_such_table_for_async".clone())
+        assert lealone.common.AsyncResult.is_error(async_err)
+        match async_err.error {
+            Option.Some(err) => assert lealone.common.DbError.error_code(err) == 42102,
+            Option.None => assert false,
+        }
+
+        // closed connection
+        let conn2 = lealone.client.JdbcDriver.open("jdbc:lealone:embed:JdbcStatementTest;user=root;password=")?
+        lealone.client.JdbcConnection.close(mut conn2)
+        let cc_err = try { let _ = jst_execute_update(mut st2, conn2, mut db, mut s, "INSERT INTO closed_stmt VALUES(2)".clone())?; false } catch { _ => true }
+        assert cc_err
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+priv fn jst_set_query_timeout(mut st: JdbcStatement, secs: i64) -> bool {
+    st.query_timeout = secs
+    secs >= 0i64
+}

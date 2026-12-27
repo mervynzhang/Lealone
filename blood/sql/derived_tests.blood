@@ -1,0 +1,53 @@
+namespace lealone.sql.tests;
+
+priv fn dv_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "derived tables in FROM nested and with aggregation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("derv1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE sales (id INT PRIMARY KEY, cat TEXT, amount INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sales VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', 15), (5, 'c', 1)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT d.cat, d.total FROM (SELECT cat, SUM(amount) AS total FROM sales GROUP BY cat) AS d WHERE d.total >= 10 ORDER BY d.total DESC")?
+        assert r.rows.len() == 2u64
+        assert dv_text(r, 0u64, 0u64) == "a"
+        assert dv_text(r, 0u64, 1u64) == "30"
+        assert dv_text(r, 1u64, 0u64) == "b"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT x.id FROM (SELECT * FROM (SELECT id, amount * 2 AS amt FROM sales WHERE amount < 20) AS innerq WHERE innerq.amt > 2) AS x ORDER BY x.id")?
+        assert r2.rows.len() == 3u64
+        assert dv_text(r2, 0u64, 0u64) == "1"
+        assert dv_text(r2, 2u64, 0u64) == "4"
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM (SELECT cat FROM sales WHERE amount >= 10) AS big")?
+        assert dv_text(r3, 0u64, 0u64) == "3"
+        db.close()
+    }
+}
+
+test "derived tables joined with base tables and INSERT SELECT" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("derv2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dept (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT, salary INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'hr')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (1, 1, 100), (2, 1, 200), (3, 2, 50)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT d.name, t.total FROM dept d JOIN (SELECT dept_id, SUM(salary) AS total FROM emp GROUP BY dept_id) AS t ON d.id = t.dept_id ORDER BY d.id")?
+        assert r.rows.len() == 2u64
+        assert dv_text(r, 0u64, 0u64) == "eng"
+        assert dv_text(r, 0u64, 1u64) == "300"
+        assert dv_text(r, 1u64, 1u64) == "50"
+        let l = lealone.sql.execute(mut db, mut s, "SELECT d.name, t.total FROM dept d LEFT JOIN (SELECT dept_id, SUM(salary) AS total FROM emp GROUP BY dept_id) AS t ON d.id = t.dept_id ORDER BY d.id")?
+        assert l.rows.len() == 3u64
+        assert dv_text(l, 2u64, 1u64) == "NULL"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE summary (name TEXT PRIMARY KEY, total INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO summary SELECT d.name, t.total FROM dept d JOIN (SELECT dept_id, SUM(salary) AS total FROM emp GROUP BY dept_id) AS t ON d.id = t.dept_id")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT total FROM summary WHERE name = 'eng'")?
+        assert dv_text(r2, 0u64, 0u64) == "300"
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v AS SELECT q.name, q.total FROM (SELECT d.name, t.total FROM dept d JOIN (SELECT dept_id, SUM(salary) AS total FROM emp GROUP BY dept_id) AS t ON d.id = t.dept_id) AS q")?
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT total FROM v WHERE name = 'sales'")?
+        assert dv_text(r3, 0u64, 0u64) == "50"
+        db.close()
+    }
+}

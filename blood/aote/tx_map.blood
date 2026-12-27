@@ -1,0 +1,137 @@
+/// User-facing TransactionMap operations over AOTransactionEngine.
+namespace lealone.aote;
+
+pub struct TransactionMap {
+    pub map: AOTransactionMap,
+    pub value_type: str,
+}
+
+pub fn TransactionMap.open(mut e: AOTransactionEngine, name: str) -> TransactionMap {
+    TransactionMap { map: e.open_map(name), value_type: "".clone() }
+}
+
+pub fn TransactionMap.open_with_types(
+    mut e: AOTransactionEngine,
+    name: str,
+    key_type: str,
+    value_type: str,
+) -> TransactionMap {
+    let t = TransactionMap.open(mut e, name)
+    let _ = key_type
+    t.value_type = value_type.clone()
+    t
+}
+
+pub fn TransactionMap.get_value_type(m: TransactionMap) -> str { m.value_type.clone() }
+
+pub fn TransactionMap.get_instance(m: TransactionMap, tx: AOTransaction) -> TransactionMap {
+    let _ = tx
+    m.clone()
+}
+
+pub fn TransactionMap.clear(mut e: AOTransactionEngine, m: TransactionMap) -> () {
+    AOTransactionEngine.clear_storage_map(mut e, m.map)
+}
+
+pub fn TransactionMap.size(e: AOTransactionEngine, tx: AOTransaction, m: TransactionMap) -> u64 {
+    AOTransactionEngine.scan(e, tx, m.map).len()
+}
+
+pub fn TransactionMap.get(
+    mut e: AOTransactionEngine,
+    tx: AOTransaction,
+    m: TransactionMap,
+    key: lealone.common.Value,
+) -> Option<lealone.common.Value> fails { lealone.common.DbError } {
+    if tx.status is TxStatus.RolledBack || tx.status is TxStatus.Closed {
+        let rtx = AOTransactionEngine.begin(mut e, IsolationLevel.ReadCommitted)
+        let v = AOTransactionEngine.get(e, rtx, m.map, key)?
+        AOTransactionEngine.rollback(mut e, mut rtx)
+        return v
+    }
+    AOTransactionEngine.get(e, tx, m.map, key)?
+}
+
+pub fn TransactionMap.put(
+    mut e: AOTransactionEngine,
+    m: TransactionMap,
+    mut tx: AOTransaction,
+    key: lealone.common.Value,
+    value: lealone.common.Value,
+) -> () fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    if !AOTransactionEngine.try_acquire_lock(mut e, m.map.map_id, key.clone(), tx.id) {
+        fail lealone.common.timeout("lock busy")
+    }
+    tx.put(m.map, key.clone(), value.clone())?
+}
+
+pub fn TransactionMap.remove(
+    mut e: AOTransactionEngine,
+    m: TransactionMap,
+    mut tx: AOTransaction,
+    key: lealone.common.Value,
+) -> () fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    if !AOTransactionEngine.try_acquire_lock(mut e, m.map.map_id, key.clone(), tx.id) {
+        fail lealone.common.timeout("lock busy")
+    }
+    tx.delete(m.map, key.clone())?
+}
+
+pub fn TransactionMap.put_if_absent(
+    mut e: AOTransactionEngine,
+    m: TransactionMap,
+    mut tx: AOTransaction,
+    key: lealone.common.Value,
+    value: lealone.common.Value,
+) -> bool fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    match AOTransactionEngine.get(e, tx, m.map, key.clone())? {
+        Option.Some(_) => return false,
+        Option.None => {},
+    }
+    if !AOTransactionEngine.try_acquire_lock(mut e, m.map.map_id, key.clone(), tx.id) { return false }
+    tx.put(m.map, key.clone(), value.clone())?
+    true
+}
+
+pub fn TransactionMap.try_update(
+    mut e: AOTransactionEngine,
+    m: TransactionMap,
+    mut tx: AOTransaction,
+    key: lealone.common.Value,
+    value: lealone.common.Value,
+) -> i64 fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    if !AOTransactionEngine.try_acquire_lock(mut e, m.map.map_id, key.clone(), tx.id) {
+        return 3i64
+    }
+    tx.put(m.map, key.clone(), value.clone())?
+    1i64
+}
+
+pub fn TransactionMap.try_remove(
+    mut e: AOTransactionEngine,
+    m: TransactionMap,
+    mut tx: AOTransaction,
+    key: lealone.common.Value,
+) -> i64 fails { lealone.common.DbError } {
+    if !(tx.status is TxStatus.Open) { fail lealone.common.DbError.Closed }
+    if !AOTransactionEngine.try_acquire_lock(mut e, m.map.map_id, key.clone(), tx.id) {
+        return 3i64
+    }
+    tx.delete(m.map, key.clone())?
+    1i64
+}
+
+pub fn TransactionMap.remove_map(mut e: AOTransactionEngine, m: TransactionMap) -> () {
+    AOTransactionEngine.remove_storage_map(mut e, m.map)
+}
+
+pub fn TransactionMap.disk_space_used(
+    e: AOTransactionEngine,
+    m: TransactionMap,
+) -> u64 fails { lealone.common.DbError } {
+    AOTransactionEngine.storage_len(e, m.map)?
+}

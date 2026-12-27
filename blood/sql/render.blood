@@ -1,0 +1,422 @@
+/// SQL text rendering for AST statements (used to persist view definitions).
+namespace lealone.sql;
+
+fn render_value_sql(v: lealone.common.Value) -> str {
+    match v {
+        lealone.common.Value.Null => "NULL",
+        lealone.common.Value.Bool(b) => if b { "TRUE" } else { "FALSE" },
+        lealone.common.Value.Int(i) => {
+            let out = ""
+            std.text.push_i64(mut out, i)
+            out
+        },
+        lealone.common.Value.Real(f) => lealone.common.Value.to_text(lealone.common.Value.Real(f)),
+        lealone.common.Value.Decimal { .. } => lealone.common.decimal_to_text(v.clone()),
+        lealone.common.Value.Text(s) => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte('\'')
+            for i in 0..s.len() {
+                let b = s.byte(i)
+                if b == '\'' { buf.push_byte('\'') }
+                buf.push_byte(b)
+            }
+            buf.push_byte('\'')
+            std.bytes.to_str(buf.view_of()) ?? ""
+        },
+        lealone.common.Value.Enum { label, .. } => render_value_sql(lealone.common.Value.Text(label.clone())),
+        lealone.common.Value.Bytes(b) => {
+            let hex = "0123456789abcdef"
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte('X')
+            buf.push_byte('\'')
+            for i in 0..b.len() {
+                let x = b[i]
+                buf.push_byte(hex.byte(((x >> 4u8) & 15u8).to_u64()))
+                buf.push_byte(hex.byte((x & 15u8).to_u64()))
+            }
+            buf.push_byte('\'')
+            std.bytes.to_str(buf.view_of()) ?? ""
+        },
+        lealone.common.Value.Array(_) => "NULL",
+    }
+}
+
+fn render_operand_sql(op: Operand) -> str fails { lealone.common.DbError } {
+    match op {
+        Operand.Column { name } => name.clone(),
+        Operand.QualifiedColumn { table, name } => "${table}.${name}",
+        Operand.Aggregate { kind, column } => agg_display(kind, column),
+        Operand.Literal { value } => render_value_sql(value),
+        Operand.Unary { op: _, expr } => "(-${render_operand_sql(std.Box.get(expr).clone())?})",
+        Operand.Binary { op, left, right } => {
+            let sym = match op {
+                BinaryOp.Add => "+",
+                BinaryOp.Sub => "-",
+                BinaryOp.Mul => "*",
+                BinaryOp.Div => "/",
+                BinaryOp.Mod => "%",
+                BinaryOp.Concat => "||",
+            }
+            "(${render_operand_sql(std.Box.get(left).clone())?} ${sym} ${render_operand_sql(std.Box.get(right).clone())?})"
+        },
+        Operand.Func { name, args } => {
+            let out = "${name}("
+            for i in 0..args.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, render_operand_sql(args[i].clone())?)
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let tn = if type_spec.contains("(") { type_spec.clone() } else { match kind {
+                lealone.db.ColumnKind.Int => "INT".clone(),
+                lealone.db.ColumnKind.Real => "REAL".clone(),
+                lealone.db.ColumnKind.Text => "TEXT".clone(),
+                lealone.db.ColumnKind.Bool => "BOOL".clone(),
+                lealone.db.ColumnKind.Bytes => "BLOB".clone(),
+            } }
+            "CAST(${render_operand_sql(std.Box.get(expr).clone())?} AS ${tn})"
+        },
+        Operand.Case { whens, else_expr } => {
+            let out = "CASE"
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                std.text.push(mut out, " WHEN ")
+                std.text.push(mut out, render_expr_sql(std.Box.get(cb).clone())?)
+                std.text.push(mut out, " THEN ")
+                std.text.push(mut out, render_operand_sql(std.Box.get(vb).clone())?)
+            }
+            match else_expr {
+                .Some(eb) => {
+                    std.text.push(mut out, " ELSE ")
+                    std.text.push(mut out, render_operand_sql(std.Box.get(eb).clone())?)
+                },
+                .None => {},
+            }
+            std.text.push(mut out, " END")
+            out
+        },
+        Operand.Subquery { query } => "(${render_statement_sql(std.Box.get(query).clone())?})",
+        Operand.SequenceNext { name } => "NEXT VALUE FOR ${name}",
+        Operand.SequenceCurrent { name } => "CURRVAL(${name})",
+        Operand.Array { items } => {
+            let out = "("
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, render_operand_sql(items[i].clone())?)
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+        Operand.BoolExpr { expr } => render_expr_sql(std.Box.get(expr).clone())?,
+    }
+}
+
+fn render_expr_sql(e: Expr) -> str fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, op, right } => {
+            let sym = match op {
+                CompareOp.Eq => "=",
+                CompareOp.Ne => "<>",
+                CompareOp.Lt => "<",
+                CompareOp.Le => "<=",
+                CompareOp.Gt => ">",
+                CompareOp.Ge => ">=",
+            }
+            "${render_operand_sql(left)?} ${sym} ${render_operand_sql(right)?}"
+        },
+        Expr.IsNull { left, negated } => {
+            if negated {
+                "${render_operand_sql(left)?} IS NOT NULL"
+            } else {
+                "${render_operand_sql(left)?} IS NULL"
+            }
+        },
+        Expr.Like { left, pattern, escape, negated } => {
+            let esc = match escape {
+                .Some(e) => " ESCAPE ${render_operand_sql(e)?}".clone(),
+                .None => "".clone(),
+            }
+            if negated {
+                "${render_operand_sql(left)?} NOT LIKE ${render_operand_sql(pattern)?}${esc}"
+            } else {
+                "${render_operand_sql(left)?} LIKE ${render_operand_sql(pattern)?}${esc}"
+            }
+        },
+        Expr.InList { left, values, negated } => {
+            let out = render_operand_sql(left)?
+            if negated { std.text.push(mut out, " NOT IN (") } else { std.text.push(mut out, " IN (") }
+            for i in 0..values.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, render_operand_sql(values[i].clone())?)
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+        Expr.InSubquery { left, query, negated } => {
+            let out = render_operand_sql(left)?
+            if negated { std.text.push(mut out, " NOT IN (") } else { std.text.push(mut out, " IN (") }
+            std.text.push(mut out, render_statement_sql(std.Box.get(query).clone())?)
+            std.text.push(mut out, ")")
+            out
+        },
+        Expr.Exists { query, negated } => {
+            if negated {
+                "NOT EXISTS (${render_statement_sql(std.Box.get(query).clone())?})"
+            } else {
+                "EXISTS (${render_statement_sql(std.Box.get(query).clone())?})"
+            }
+        },
+        Expr.QuantifiedSubquery { left, op, query, all } => {
+            let sym = match op {
+                CompareOp.Eq => "=",
+                CompareOp.Ne => "<>",
+                CompareOp.Lt => "<",
+                CompareOp.Le => "<=",
+                CompareOp.Gt => ">",
+                CompareOp.Ge => ">=",
+            }
+            let qw = if all { "ALL" } else { "ANY" }
+            "${render_operand_sql(left)?} ${sym} ${qw} (${render_statement_sql(std.Box.get(query).clone())?})"
+        },
+        Expr.Between { left, low, high, negated } => {
+            if negated {
+                "${render_operand_sql(left)?} NOT BETWEEN ${render_operand_sql(low)?} AND ${render_operand_sql(high)?}"
+            } else {
+                "${render_operand_sql(left)?} BETWEEN ${render_operand_sql(low)?} AND ${render_operand_sql(high)?}"
+            }
+        },
+        Expr.Truthy { expr } => render_operand_sql(expr)?,
+        Expr.And { left, right } => "(${render_expr_sql(left)?} AND ${render_expr_sql(right)?})",
+        Expr.Or { left, right } => "(${render_expr_sql(left)?} OR ${render_expr_sql(right)?})",
+        Expr.Not { expr } => "(NOT ${render_expr_sql(expr)?})",
+    }
+}
+
+fn render_select_item_sql(item: SelectItem) -> str fails { lealone.common.DbError } {
+    let base = match item.clone() {
+        SelectItem.Star => "*".clone(),
+        SelectItem.Column { name, .. } => name.clone(),
+        SelectItem.QualifiedColumn { table, name, .. } => "${table}.${name}",
+        SelectItem.Aggregate { kind, column, .. } => agg_display(kind, column),
+        SelectItem.Expr { expr, .. } => render_operand_sql(expr)?,
+        SelectItem.Window { kind, arg, offset, partition_by, order_by, .. } => {
+            let out = if (kind is WindowKind.Lag || kind is WindowKind.Lead) && offset != 1u64 { "${window_kind_name(kind)}(${arg}, ${offset}) OVER (" } else { "${window_kind_name(kind)}(${arg}) OVER (" }
+            if partition_by.len() > 0u64 {
+                std.text.push(mut out, "PARTITION BY ")
+                for i in 0..partition_by.len() {
+                    if i > 0u64 { std.text.push(mut out, ", ") }
+                    std.text.push(mut out, partition_by[i].clone())
+                }
+            }
+            if order_by.len() > 0u64 {
+                if partition_by.len() > 0u64 { std.text.push(mut out, " ") }
+                std.text.push(mut out, "ORDER BY ")
+                for i in 0..order_by.len() {
+                    if i > 0u64 { std.text.push(mut out, ", ") }
+                    std.text.push(mut out, order_by[i].column.clone())
+                    if order_by[i].descending { std.text.push(mut out, " DESC") }
+                }
+            }
+            std.text.push(mut out, ")")
+            out
+        },
+    }
+    let alias: Option<str> = match item {
+        SelectItem.Column { alias, .. } => alias,
+        SelectItem.QualifiedColumn { alias, .. } => alias,
+        SelectItem.Aggregate { alias, .. } => alias,
+        SelectItem.Expr { alias, .. } => alias,
+        SelectItem.Window { alias, .. } => alias,
+        SelectItem.Star => Option.None,
+    }
+    match alias {
+        .Some(a) => "${base} AS ${a}",
+        .None => base,
+    }
+}
+
+fn render_statement_sql(stmt: Statement) -> str fails { lealone.common.DbError } {
+    match stmt {
+        Statement.Select { table, columns, filter } => {
+            let items: Vec<SelectItem> = Vec.new()
+            for i in 0..columns.len() {
+                if columns[i] == "*" {
+                    items.push(SelectItem.Star)
+                } else {
+                    items.push(SelectItem.Column { name: columns[i].clone(), alias: Option.None })
+                }
+            }
+            let mut_sql = "SELECT "
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut mut_sql, ",") }
+                std.text.push(mut mut_sql, render_select_item_sql(items[i].clone())?)
+            }
+            std.text.push(mut mut_sql, " FROM ${table}")
+            match filter {
+                .Some(f) => {
+                    std.text.push(mut mut_sql, " WHERE ")
+                    std.text.push(mut mut_sql, render_expr_sql(expr_of_filter(f))?)
+                },
+                .None => {},
+            }
+            mut_sql
+        },
+        Statement.SelectQuery {
+            table,
+            table_alias,
+            derived,
+            joins,
+            items,
+            distinct,
+            filter,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+        } => {
+            let mut_sql = if distinct { "SELECT DISTINCT " } else { "SELECT " }
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut mut_sql, ",") }
+                std.text.push(mut mut_sql, render_select_item_sql(items[i].clone())?)
+            }
+            if table.len() > 0u64 || derived is .Some(_) {
+                match derived.clone() {
+                    .Some(dq) => {
+                        std.text.push(mut mut_sql, " FROM (")
+                        std.text.push(mut mut_sql, render_statement_sql(std.Box.get(dq).clone())?)
+                        std.text.push(mut mut_sql, ") AS ${table_alias}")
+                    },
+                    .None => {
+                        std.text.push(mut mut_sql, " FROM ${table}")
+                        if table_alias.len() > 0u64 && table_alias != table {
+                            std.text.push(mut mut_sql, " AS ${table_alias}")
+                        }
+                    },
+                }
+                for i in 0..joins.len() {
+                    let j = joins[i].clone()
+                    let kw = if j.natural {
+                        match j.kind {
+                            JoinKind.Inner => " NATURAL JOIN ",
+                            JoinKind.Left => " NATURAL LEFT JOIN ",
+                            JoinKind.Right => " NATURAL RIGHT JOIN ",
+                            JoinKind.Full => " NATURAL FULL JOIN ",
+                            JoinKind.Cross => " NATURAL CROSS JOIN ",
+                        }
+                    } else {
+                        match j.kind {
+                            JoinKind.Inner => " JOIN ",
+                            JoinKind.Left => " LEFT JOIN ",
+                            JoinKind.Right => " RIGHT JOIN ",
+                            JoinKind.Full => " FULL JOIN ",
+                            JoinKind.Cross => " CROSS JOIN ",
+                        }
+                    }
+                    match j.query.clone() {
+                        .Some(jq) => {
+                            std.text.push(mut mut_sql, "${kw}(")
+                            std.text.push(mut mut_sql, render_statement_sql(std.Box.get(jq).clone())?)
+                            std.text.push(mut mut_sql, ") AS ${j.alias}")
+                        },
+                        .None => {
+                            std.text.push(mut mut_sql, "${kw}${j.table}")
+                            if j.alias.len() > 0u64 && j.alias != j.table {
+                                std.text.push(mut mut_sql, " AS ${j.alias}")
+                            }
+                        },
+                    }
+                    match j.on {
+                        .Some(e) => {
+                            std.text.push(mut mut_sql, " ON ")
+                            std.text.push(mut mut_sql, render_expr_sql(e)?)
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            match filter {
+                .Some(e) => {
+                    std.text.push(mut mut_sql, " WHERE ")
+                    std.text.push(mut mut_sql, render_expr_sql(e)?)
+                },
+                .None => {},
+            }
+            if group_by.len() > 0u64 {
+                std.text.push(mut mut_sql, " GROUP BY ")
+                for i in 0..group_by.len() {
+                    if i > 0u64 { std.text.push(mut mut_sql, ",") }
+                    std.text.push(mut mut_sql, group_by[i].clone())
+                }
+            }
+            match having {
+                .Some(e) => {
+                    std.text.push(mut mut_sql, " HAVING ")
+                    std.text.push(mut mut_sql, render_expr_sql(e)?)
+                },
+                .None => {},
+            }
+            if order_by.len() > 0u64 {
+                std.text.push(mut mut_sql, " ORDER BY ")
+                for i in 0..order_by.len() {
+                    if i > 0u64 { std.text.push(mut mut_sql, ",") }
+                    std.text.push(mut mut_sql, order_by[i].column.clone())
+                    if order_by[i].descending { std.text.push(mut mut_sql, " DESC") }
+                }
+            }
+            match limit {
+                .Some(l) => {
+                    std.text.push(mut mut_sql, " LIMIT ")
+                    std.text.push_u64(mut mut_sql, l)
+                    if offset > 0u64 {
+                        std.text.push(mut mut_sql, " OFFSET ")
+                        std.text.push_u64(mut mut_sql, offset)
+                    }
+                },
+                .None => {},
+            }
+            mut_sql
+        },
+        Statement.Union { left, right, all } => {
+            let l = render_statement_sql(std.Box.get(left).clone())?
+            let r = render_statement_sql(std.Box.get(right).clone())?
+            if all { "${l} UNION ALL ${r}" } else { "${l} UNION ${r}" }
+        },
+        Statement.With { recursive, ctes, body } => {
+            let out = if recursive { "WITH RECURSIVE " } else { "WITH " }
+            for i in 0..ctes.len() {
+                if i > 0u64 { std.text.push(mut out, ", ") }
+                let c = ctes[i].clone()
+                std.text.push(mut out, c.name.clone())
+                if c.columns.len() > 0u64 {
+                    std.text.push(mut out, "(")
+                    for j in 0..c.columns.len() {
+                        if j > 0u64 { std.text.push(mut out, ",") }
+                        std.text.push(mut out, c.columns[j].clone())
+                    }
+                    std.text.push(mut out, ")")
+                }
+                std.text.push(mut out, " AS (")
+                std.text.push(mut out, render_statement_sql(std.Box.get(c.query).clone())?)
+                std.text.push(mut out, ")")
+            }
+            std.text.push(mut out, " ")
+            std.text.push(mut out, render_statement_sql(std.Box.get(body).clone())?)
+            out
+        },
+        Statement.Intersect { left, right, all } => {
+            let l = render_statement_sql(std.Box.get(left).clone())?
+            let r = render_statement_sql(std.Box.get(right).clone())?
+            if all { "${l} INTERSECT ALL ${r}" } else { "${l} INTERSECT ${r}" }
+        },
+        Statement.Except { left, right, all } => {
+            let l = render_statement_sql(std.Box.get(left).clone())?
+            let r = render_statement_sql(std.Box.get(right).clone())?
+            if all { "${l} EXCEPT ALL ${r}" } else { "${l} EXCEPT ${r}" }
+        },
+        _ => fail lealone.common.unsupported("only SELECT can be rendered as SQL"),
+    }
+}

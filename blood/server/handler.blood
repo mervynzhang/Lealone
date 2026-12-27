@@ -1,0 +1,54 @@
+/// Request packet handler, mirroring PacketHandlers.
+namespace lealone.server;
+
+pub fn handle_request(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    req: lealone.net.Request,
+) -> lealone.net.Response needs { std.sys.Clock,  std.sys.Fs } {
+    match req {
+        lealone.net.Request.Handshake { client: _ } => {
+            lealone.net.Response.Ok { columns: Vec.new(), rows: Vec.new(), changes: 0u64 }
+        },
+        lealone.net.Request.Close => {
+            lealone.net.Response.Ok { columns: Vec.new(), rows: Vec.new(), changes: 0u64 }
+        },
+        lealone.net.Request.Execute { sql } => {
+            let res = try {
+                lealone.sql.execute(mut db, mut s, sql)?
+            } catch {
+                err => return lealone.net.Response.Error { msg: lealone.common.DbError.message(err) },
+            }
+            let rows: Vec<Vec<lealone.common.Value>> = Vec.new()
+            let n = res.rows.len()
+            for i in 0..n {
+                rows.push(res.rows[i].values.clone())
+            }
+            lealone.net.Response.Ok {
+                columns: res.columns,
+                rows,
+                changes: res.changes,
+            }
+        },
+        lealone.net.Request.Batch { sql, params } => {
+            let res = try {
+                lealone.sql.execute_wire_batch(mut db, mut s, sql, params)?
+            } catch {
+                err => return lealone.net.Response.Error { msg: lealone.common.DbError.message(err) },
+            }
+            let columns: Vec<str> = Vec.new()
+            columns.push("COUNT".clone())
+            let rows: Vec<Vec<lealone.common.Value>> = Vec.new()
+            for i in 0..res.counts.len() {
+                let row: Vec<lealone.common.Value> = Vec.new()
+                row.push(lealone.common.Value.Int(res.counts[i].to_i64()))
+                rows.push(row)
+            }
+            lealone.net.Response.Ok {
+                columns,
+                rows,
+                changes: res.changes,
+            }
+        },
+    }
+}

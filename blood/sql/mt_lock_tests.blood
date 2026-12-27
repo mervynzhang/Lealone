@@ -1,0 +1,244 @@
+namespace lealone.sql.tests;
+
+priv fn mt_resp_msg(resp: lealone.net.Response) -> str {
+    match resp {
+        .Error { msg } => msg.clone(),
+        .Ok { .. } => "".clone(),
+    }
+}
+
+priv fn mt_try_submit(inbox: std.sync.Channel<lealone.server.ServerJob>, sql: str) -> lealone.net.Response needs { std.sys.Fs } {
+    try {
+        lealone.server.submit_sql(inbox, sql)?
+    } catch {
+        err => {
+            let _ = err
+            lealone.net.Response.Error { msg: "submit failed".clone() }
+        },
+    }
+}
+
+priv fn mt_try_exec(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, sql: str) -> lealone.net.Response needs { std.sys.Fs } {
+    try {
+        lealone.server.execute_session(inbox, sid, sql)?
+    } catch {
+        err => {
+            let _ = err
+            lealone.net.Response.Error { msg: "exec failed".clone() }
+        },
+    }
+}
+
+priv fn mt_try_recv(move reply: std.sync.Channel<lealone.net.Response>) -> lealone.net.Response needs { std.sys.Fs } {
+    try {
+        lealone.server.recv_response(move reply)?
+    } catch {
+        err => {
+            let _ = err
+            lealone.net.Response.Error { msg: "recv failed".clone() }
+        },
+    }
+}
+
+priv fn mt_shutdown(inbox: std.sync.Channel<lealone.server.ServerJob>) {
+    match inbox.send(lealone.server.ServerJob.Shutdown) {
+        .Ok(_) => {},
+        .Err(err) => match err {
+            std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item),
+        },
+    }
+}
+
+priv fn mt_insert_batch(inbox: std.sync.Channel<lealone.server.ServerJob>, start: i64, count: i64) -> bool needs { std.sys.Fs } {
+    let i = 0i64
+    while i < count {
+        let id = start + i
+        let sql = "INSERT INTO mt2 VALUES (${id}, ${id})"
+        let resp = mt_try_submit(inbox, sql)
+        match resp {
+            .Ok { changes, .. } => if changes != 1u64 { return false },
+            .Error { .. } => return false,
+        }
+        i += 1i64
+    }
+    true
+}
+
+test "multithreaded scheduler deadlock contention and rollback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("mtlock1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let _ = mt_try_submit(in0, "CREATE TABLE mt (id INT PRIMARY KEY, v INT)")
+            let _ = mt_try_submit(in0, "INSERT INTO mt VALUES (1, 0)")
+            let _ = mt_try_submit(in0, "INSERT INTO mt VALUES (2, 0)")
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let _ = mt_try_exec(in0, sid0, "SET LOCK_TIMEOUT = 300")
+            let _ = mt_try_exec(in1, sid1, "SET LOCK_TIMEOUT = 300")
+            let _ = mt_try_exec(in0, sid0, "BEGIN")
+            let _ = mt_try_exec(in1, sid1, "BEGIN")
+            let _ = mt_try_exec(in0, sid0, "UPDATE mt SET v = 1 WHERE id = 1")
+            let _ = mt_try_exec(in1, sid1, "UPDATE mt SET v = 1 WHERE id = 2")
+            let ra = try {
+                lealone.server.execute_session_async(in0, sid0, "UPDATE mt SET v = 2 WHERE id = 2")?
+            } catch {
+                err => {
+                    let _ = err
+                    std.sync.Channel.new<lealone.net.Response>(1u64)
+                },
+            }
+            let rb = try {
+                lealone.server.execute_session_async(in1, sid1, "UPDATE mt SET v = 2 WHERE id = 1")?
+            } catch {
+                err => {
+                    let _ = err
+                    std.sync.Channel.new<lealone.net.Response>(1u64)
+                },
+            }
+            let msg_a = mt_resp_msg(mt_try_recv(move ra))
+            let msg_b = mt_resp_msg(mt_try_recv(move rb))
+            let has_deadlock = msg_a.contains("deadlock") || msg_b.contains("deadlock")
+            let has_timeout = msg_a.contains("Timeout trying to lock") || msg_b.contains("Timeout trying to lock")
+            let _ = mt_try_exec(in0, sid0, "ROLLBACK")
+            let _ = mt_try_exec(in1, sid1, "ROLLBACK")
+            let sel = mt_try_exec(in0, sid0, "SELECT v FROM mt WHERE id = 1")
+            let data_ok = match sel {
+                .Ok { rows, .. } => rows.len() == 1u64,
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            has_deadlock && has_timeout && data_ok && h0 >= 1u64 && h1 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "multithreaded scheduler concurrent insert batches" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("mtlock2", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let _ = mt_try_submit(in0, "CREATE TABLE mt2 (id INT PRIMARY KEY, v INT)")
+            let c0 = fork { mt_insert_batch(in0, 0i64, 10i64) }
+            let c1 = fork { mt_insert_batch(in1, 100i64, 10i64) }
+            let c2 = fork { mt_insert_batch(in0, 200i64, 10i64) }
+            let c3 = fork { mt_insert_batch(in1, 300i64, 10i64) }
+            let j0 = c0.join_ok()
+            let j1 = c1.join_ok()
+            let j2 = c2.join_ok()
+            let j3 = c3.join_ok()
+            let sel = mt_try_submit(in1, "SELECT * FROM mt2")
+            let count_ok = match sel {
+                .Ok { rows, .. } => rows.len() == 40u64,
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            j0 && j1 && j2 && j3 && count_ok && h0 >= 1u64 && h1 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "concurrent lock waiter wakes after holder commits" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("mtlock3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE mtw (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO mtw VALUES (1, 0)")?
+        db.close_session(mut s)
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let _ = mt_try_exec(in0, sid0, "SET AUTOCOMMIT false")
+            let _ = mt_try_exec(in1, sid1, "SET AUTOCOMMIT false")
+            let _ = mt_try_exec(in1, sid1, "SET LOCK_TIMEOUT 5000")
+            let _ = mt_try_exec(in0, sid0, "BEGIN")
+            let _ = mt_try_exec(in1, sid1, "BEGIN")
+            let _ = mt_try_exec(in0, sid0, "UPDATE mtw SET v = v + 1 WHERE id = 1")
+            let reply = try {
+                lealone.server.execute_session_async(in1, sid1, "UPDATE mtw SET v = v + 1 WHERE id = 1")?
+            } catch {
+                err => {
+                    let _ = err
+                    std.sync.Channel.new<lealone.net.Response>(1u64)
+                },
+            }
+            std.time.sleep(std.time.nanos(200_000_000u64))
+            let blocked = reply.len() == 0u64
+            let commit_ok = match mt_try_exec(in0, sid0, "COMMIT") {
+                .Ok { .. } => true,
+                .Error { .. } => false,
+            }
+            let wr = mt_try_recv(move reply)
+            let waiter_ok = match wr {
+                .Ok { changes, .. } => changes == 1u64,
+                .Error { .. } => false,
+            }
+            let _ = mt_try_exec(in1, sid1, "COMMIT")
+            let sel = mt_try_exec(in0, sid0, "SELECT v FROM mtw WHERE id = 1")
+            let value_ok = match sel {
+                .Ok { rows, .. } => rows.len() == 1u64 && lealone.common.Value.to_text(rows[0][0].clone()) == "2",
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            blocked && commit_ok && waiter_ok && value_ok && h0 >= 1u64 && h1 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

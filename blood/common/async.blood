@@ -1,0 +1,52 @@
+/// Async callback/result shell mirroring Lealone's AsyncTask/AsyncCallback/AsyncResult.
+/// The Blood core starts synchronous and keeps this shape for the event-loop layers.
+namespace lealone.common;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AsyncStatus {
+    Pending,
+    Completed,
+    Failed,
+}
+
+pub struct AsyncResult<T, E> {
+    pub status: AsyncStatus,
+    pub value: Option<T>,
+    pub error: Option<E>,
+}
+
+pub fn AsyncResult.pending<T, E>() -> AsyncResult<T, E> {
+    AsyncResult<T, E> {
+        status: AsyncStatus.Pending,
+        value: Option<T>.None,
+        error: Option<E>.None,
+    }
+}
+
+pub fn AsyncResult.ok<T, E>(move value: T) -> AsyncResult<T, E> {
+    AsyncResult<T, E> {
+        status: AsyncStatus.Completed,
+        value: Option<T>.Some(move value),
+        error: Option<E>.None,
+    }
+}
+
+pub fn AsyncResult.fail<T, E>(move error: E) -> AsyncResult<T, E> {
+    AsyncResult<T, E> {
+        status: AsyncStatus.Failed,
+        value: Option<T>.None,
+        error: Option<E>.Some(move error),
+    }
+}
+
+pub fn AsyncResult.is_done<T, E>(r: AsyncResult<T, E>) -> bool {
+    r.status != AsyncStatus.Pending
+}
+
+pub fn AsyncResult.is_ok<T, E>(r: AsyncResult<T, E>) -> bool {
+    r.status is AsyncStatus.Completed
+}
+
+pub fn AsyncResult.is_error<T, E>(r: AsyncResult<T, E>) -> bool {
+    r.status is AsyncStatus.Failed
+}

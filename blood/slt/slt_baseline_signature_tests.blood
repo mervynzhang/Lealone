@@ -1,0 +1,110 @@
+namespace lealone.slt.tests;
+
+priv fn bs_has(v: Vec<str>, needle: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+priv fn bs_failure(subtype: str, sql: str, detail: str) -> lealone.slt.Failure {
+    let f = lealone.slt.Failure.new()
+    f.file = "t.test".clone()
+    f.kind = "query".clone()
+    f.subtype = subtype.clone()
+    f.line = 1i64
+    f.sql = sql.clone()
+    f.detail = detail.clone()
+    f.expected = "1 value".clone()
+    f.actual = "0 values".clone()
+    f
+}
+
+priv fn bs_result(failures: Vec<lealone.slt.Failure>) -> lealone.slt.FileResult {
+    let r = lealone.slt.FileResult.new()
+    r.file = "t.test".clone()
+    r.failures = failures.clone()
+    r.q_total = failures.len().to_i64()
+    r
+}
+
+priv fn bs_baseline_of(result: lealone.slt.FileResult) -> lealone.slt.Baseline fails { lealone.common.DbError } {
+    let results: Vec<lealone.slt.FileResult> = Vec.new()
+    results.push(result.clone())
+    let text = lealone.slt.SltBaseline.render_baseline(results)
+    lealone.slt.SltBaseline.load_baseline(text)?
+}
+
+priv fn bs_classify(current: lealone.slt.FileResult, baseline: lealone.slt.Baseline) -> lealone.slt.FileResult {
+    let results: Vec<lealone.slt.FileResult> = Vec.new()
+    results.push(current.clone())
+    lealone.slt.SltBaseline.classify(mut results, baseline)
+    results[0].clone()
+}
+
+test "SltBaseline same failure signature is OK" {
+    let a = bs_failure("hash_mismatch".clone(), "select a from t".clone(), "19 values".clone())
+    let baseline = bs_baseline_of(bs_result(vec_of(a)))?
+    let current = bs_classify(bs_result(vec_of(bs_failure("hash_mismatch".clone(), "select a from t".clone(), "detail changed".clone()))), baseline)
+    assert current.delta == 0i64
+    assert current.status == "OK"
+}
+
+priv fn vec_of(f: lealone.slt.Failure) -> Vec<lealone.slt.Failure> {
+    let v: Vec<lealone.slt.Failure> = Vec.new()
+    v.push(f.clone())
+    v
+}
+
+priv fn vec_of2(a: lealone.slt.Failure, b: lealone.slt.Failure) -> Vec<lealone.slt.Failure> {
+    let v: Vec<lealone.slt.Failure> = Vec.new()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+test "SltBaseline replaces one failure with another detects NEW and stale keys" {
+    let a = bs_failure("hash_mismatch".clone(), "select a from t".clone(), "".clone())
+    let b = bs_failure("hash_mismatch".clone(), "select b from t".clone(), "".clone())
+    let baseline = bs_baseline_of(bs_result(vec_of(a.clone())))?
+    let current = bs_classify(bs_result(vec_of(b.clone())), baseline)
+    assert current.unexpected == 1i64
+    assert current.delta == 1i64
+    assert current.status == "NEW(+1)"
+    assert bs_has(current.new_keys.clone(), lealone.slt.Failure.key(b.clone()))
+    assert bs_has(current.stale_keys.clone(), lealone.slt.Failure.key(a.clone()))
+    let results: Vec<lealone.slt.FileResult> = Vec.new()
+    results.push(current.clone())
+    assert lealone.slt.SltBaseline.regressions(results, false).len() == 1u64
+}
+
+test "SltBaseline fixed failure is reported stale and legacy count format works" {
+    let a = bs_failure("row_count".clone(), "select a from t".clone(), "".clone())
+    let baseline = bs_baseline_of(bs_result(vec_of(a.clone())))?
+    let current = bs_classify(bs_result(Vec.new()), baseline)
+    assert current.unexpected == 0i64
+    assert current.delta < 0i64
+    assert current.stale_keys.len() == 1u64
+    assert current.status.starts_with("STALE")
+    let legacy = lealone.slt.SltBaseline.load_baseline("t.test\t2\t3\n")?
+    assert lealone.slt.Baseline.count_of(legacy.clone(), "t.test".clone()) == 2i64
+    assert lealone.slt.Baseline.keys_of(legacy.clone(), "t.test".clone()).len() == 0u64
+    let current2 = bs_classify(bs_result(vec_of2(
+        bs_failure("value".clone(), "select 1".clone(), "".clone()),
+        bs_failure("value".clone(), "select 2".clone(), "".clone()),
+    )), legacy)
+    assert current2.baseline == 2i64
+    assert current2.delta == 0i64
+    assert current2.status == "OK"
+}
+
+test "SltBaseline render load round trip preserves counts and keys" {
+    let a = bs_failure("value".clone(), "select 1".clone(), "".clone())
+    let b = bs_failure("value".clone(), "select 2".clone(), "".clone())
+    let baseline = bs_baseline_of(bs_result(vec_of2(a.clone(), b.clone())))?
+    assert lealone.slt.Baseline.count_of(baseline.clone(), "t.test".clone()) == 2i64
+    let keys = lealone.slt.Baseline.keys_of(baseline.clone(), "t.test".clone())
+    assert keys.len() == 2u64
+    assert bs_has(keys.clone(), lealone.slt.Failure.key(a.clone()))
+    assert bs_has(keys, lealone.slt.Failure.key(b.clone()))
+}

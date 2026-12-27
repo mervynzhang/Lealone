@@ -1,0 +1,54 @@
+namespace lealone.client.tests;
+
+fn jc_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+fn jc_workflow(port: u16) -> bool needs { std.sys.Net } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let r0 = c.execute("CREATE ALIAS IF NOT EXISTS MY_SQRT FOR 'java.lang.Math.sqrt'")?
+        let created = jc_ok(r0)
+        let cs = lealone.client.CallableStatement.new("?= CALL MY_SQRT(?)")
+        let pc = lealone.client.CallableStatement.param_count(cs.clone()) == 2u64
+        let reg = lealone.client.CallableStatement.register_out_parameter(mut cs, 1u64)
+        let set = lealone.client.CallableStatement.set_double(mut cs, 2u64, 4.0f64)
+        let resp = lealone.client.CallableStatement.execute(mut cs, c)?
+        let executed = jc_ok(resp)
+        let val = lealone.client.CallableStatement.get_double(cs.clone(), 1u64)?
+        // Input-only callable statement path (CALL ABS(?)).
+        let cs2 = lealone.client.CallableStatement.new("CALL ABS(?)")
+        let set2 = lealone.client.CallableStatement.set_int(mut cs2, 1u64, -100i64)
+        let resp2 = lealone.client.CallableStatement.execute(mut cs2, c)?
+        let executed2 = jc_ok(resp2)
+        let val2 = lealone.client.CallableStatement.get_int(cs2.clone(), 1u64)?
+        created && pc && reg && set && executed && val == 2.0f64 && set2 && executed2 && val2 == 100i64
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+test "client callable statement out parameter and prepared input binding over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("jc_client1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { jc_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served == 3u64
+        }
+        db.close()
+        assert ok
+    }
+}

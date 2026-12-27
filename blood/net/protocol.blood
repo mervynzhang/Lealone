@@ -1,0 +1,199 @@
+/// Wire messages exchanged by NetClient / server protocol handlers.
+namespace lealone.net;
+
+@derive(std.Eq, std.Show)
+pub enum Request {
+    Handshake { client: str },
+    Execute { sql: str },
+    /// Prepared-statement batch: one SQL template plus N parameter rows.
+    Batch { sql: str, params: Vec<Vec<lealone.common.Value>> },
+    Close,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Response {
+    Ok {
+        columns: Vec<str>,
+        rows: Vec<Vec<lealone.common.Value>>,
+        changes: u64,
+    },
+    Error { msg: str },
+}
+
+fn write_value(mut o: TransferOutputStream, v: lealone.common.Value) {
+    match v {
+        lealone.common.Value.Null => o.put_byte(0u8),
+        lealone.common.Value.Bool(b) => {
+            o.put_byte(1u8)
+            o.put_byte(if b { 1u8 } else { 0u8 })
+        },
+        lealone.common.Value.Int(i) => {
+            o.put_byte(2u8)
+            o.put_i64(i)
+        },
+        lealone.common.Value.Real(f) => {
+            o.put_byte(3u8)
+            o.put_u64(f.to_bits())
+        },
+        lealone.common.Value.Decimal { digits, scale } => {
+            o.put_byte(8u8)
+            o.put_str(digits)
+            o.put_i64(scale)
+        },
+        lealone.common.Value.Text(s) => {
+            o.put_byte(4u8)
+            o.put_str(s)
+        },
+        lealone.common.Value.Bytes(bs) => {
+            o.put_byte(5u8)
+            o.put_bytes(bs.view_of())
+        },
+        lealone.common.Value.Enum { ordinal, label } => {
+            o.put_byte(7u8)
+            o.put_i64(ordinal)
+            o.put_str(label)
+        },
+        lealone.common.Value.Array(items) => {
+            o.put_byte(6u8)
+            o.put_u32(items.len().to_u32())
+            for i in 0..items.len() {
+                write_value(mut o, items[i].clone())
+            }
+        },
+    }
+}
+
+fn read_value(mut r: TransferInputStream) -> lealone.common.Value fails { lealone.common.DbError } {
+    let tag = r.read_byte()?
+    match tag {
+        0u8 => lealone.common.Value.Null,
+        1u8 => lealone.common.Value.Bool(r.read_byte()? != 0u8),
+        2u8 => lealone.common.Value.Int(r.read_i64()?),
+        3u8 => lealone.common.Value.Real(std.f64.from_bits(r.read_u64()?)),
+        4u8 => lealone.common.Value.Text(r.read_str()?),
+        5u8 => lealone.common.Value.Bytes(r.read_bytes()?),
+        6u8 => {
+            let n = r.read_u32()?.to_u64()
+            let items: Vec<lealone.common.Value> = Vec.with_capacity(n)
+            for _ in 0..n {
+                items.push(read_value(mut r)?)
+            }
+            lealone.common.Value.Array(items)
+        },
+        7u8 => {
+            let ordinal = r.read_i64()?
+            let label = r.read_str()?
+            lealone.common.Value.Enum { ordinal, label }
+        },
+        8u8 => {
+            let digits = r.read_str()?
+            let scale = r.read_i64()?
+            lealone.common.Value.Decimal { digits, scale }
+        },
+        _ => fail lealone.common.corrupt("unknown value tag"),
+    }
+}
+
+pub fn encode_request(req: Request) -> Vec<u8> {
+    let o = TransferOutputStream.new()
+    match req {
+        Request.Handshake { client } => {
+            o.put_byte(1u8)
+            o.put_str(client)
+        },
+        Request.Execute { sql } => {
+            o.put_byte(2u8)
+            o.put_str(sql)
+        },
+        Request.Batch { sql, params } => {
+            o.put_byte(4u8)
+            o.put_str(sql)
+            o.put_u32(params.len().to_u32())
+            for i in 0..params.len() {
+                let row = params[i].clone()
+                o.put_u32(row.len().to_u32())
+                for j in 0..row.len() {
+                    write_value(mut o, row[j].clone())
+                }
+            }
+        },
+        Request.Close => o.put_byte(3u8),
+    }
+    o.into_vec()
+}
+
+pub fn decode_request(move bytes: Vec<u8>) -> Request fails { lealone.common.DbError } {
+    let r = TransferInputStream.new(move bytes)
+    let tag = r.read_byte()?
+    match tag {
+        1u8 => Request.Handshake { client: r.read_str()? },
+        2u8 => Request.Execute { sql: r.read_str()? },
+        3u8 => Request.Close,
+        4u8 => {
+            let sql = r.read_str()?
+            let nrows = r.read_u32()?.to_u64()
+            let params: Vec<Vec<lealone.common.Value>> = Vec.with_capacity(nrows)
+            for _ in 0..nrows {
+                let ncols = r.read_u32()?.to_u64()
+                let row: Vec<lealone.common.Value> = Vec.with_capacity(ncols)
+                for _ in 0..ncols { row.push(read_value(mut r)?) }
+                params.push(row)
+            }
+            Request.Batch { sql, params }
+        },
+        _ => fail lealone.common.corrupt("unknown request tag"),
+    }
+}
+
+pub fn encode_response(resp: Response) -> Vec<u8> {
+    let o = TransferOutputStream.new()
+    match resp {
+        Response.Ok { columns, rows, changes } => {
+            o.put_byte(1u8)
+            o.put_u64(changes)
+            o.put_u32(columns.len().to_u32())
+            for i in 0..columns.len() {
+                o.put_str(columns[i].clone())
+            }
+            o.put_u32(rows.len().to_u32())
+            for i in 0..rows.len() {
+                let row = rows[i].clone()
+                o.put_u32(row.len().to_u32())
+                for j in 0..row.len() {
+                    write_value(mut o, row[j].clone())
+                }
+            }
+        },
+        Response.Error { msg } => {
+            o.put_byte(2u8)
+            o.put_str(msg)
+        },
+    }
+    o.into_vec()
+}
+
+pub fn decode_response(move bytes: Vec<u8>) -> Response fails { lealone.common.DbError } {
+    let r = TransferInputStream.new(move bytes)
+    let tag = r.read_byte()?
+    if tag == 2u8 {
+        return Response.Error { msg: r.read_str()? }
+    }
+    if tag != 1u8 { fail lealone.common.corrupt("unknown response tag") }
+    let changes = r.read_u64()?
+    let ncols = r.read_u32()?.to_u64()
+    let columns: Vec<str> = Vec.with_capacity(ncols)
+    for _ in 0..ncols {
+        columns.push(r.read_str()?)
+    }
+    let nrows = r.read_u32()?.to_u64()
+    let rows: Vec<Vec<lealone.common.Value>> = Vec.with_capacity(nrows)
+    for _ in 0..nrows {
+        let nvals = r.read_u32()?.to_u64()
+        let row: Vec<lealone.common.Value> = Vec.with_capacity(nvals)
+        for _ in 0..nvals {
+            row.push(read_value(mut r)?)
+        }
+        rows.push(row)
+    }
+    Response.Ok { columns, rows, changes }
+}

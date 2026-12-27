@@ -1,0 +1,17 @@
+/// Adaptive Optimization Transaction Engine (AOTE), Blood core form:
+/// isolation levels, MVCC version chains, per-scheduler transaction managers, redo log and
+/// checkpoint bookkeeping.
+Package {
+    name: "aote"
+    caps: [.Fs, .Clock]
+    test_caps: [.Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "aose", caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "db", caps: [.Fs, .Clock] }]
+    batches: [
+        Batch { name: "aote", include: ["aote/*.blood"], exclude: ["aote/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["aote/*_tests.blood"] }
+    ]
+}

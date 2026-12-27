@@ -1,0 +1,37 @@
+namespace lealone.sql.tests;
+
+priv fn slc_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "REINDEX INSERT OR REPLACE and SQLite trigger compatibility" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqlite_lang_compat", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (x INT PRIMARY KEY, y TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX ti ON t(x)")?
+        lealone.sql.execute(mut db, mut s, "REINDEX ti")?
+        let missing = try { lealone.sql.execute(mut db, mut s, "REINDEX missing_idx")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert missing
+        let before = lealone.sql.execute(mut db, mut s, "SELECT y FROM t WHERE x = 1")?
+        assert slc_text(before, 0u64, 0u64) == "a"
+        lealone.sql.execute(mut db, mut s, "INSERT OR REPLACE INTO t VALUES (2, 'b2')")?
+        lealone.sql.execute(mut db, mut s, "REPLACE INTO t VALUES (3, 'c')")?
+        let after = lealone.sql.execute(mut db, mut s, "SELECT x, y FROM t ORDER BY x")?
+        assert after.rows.len() == 3u64
+        assert slc_text(after.clone(), 1u64, 1u64) == "b2"
+        assert slc_text(after.clone(), 2u64, 0u64) == "3" && slc_text(after, 2u64, 1u64) == "c"
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE tg (v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER tr1 UPDATE ON tg BEGIN SELECT 1; END;")?
+        let dup = try { lealone.sql.execute(mut db, mut s, "CREATE TRIGGER tr1 UPDATE ON tg BEGIN SELECT 1; END;")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert dup
+        assert db.find_trigger("tr1".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "DROP TABLE tg")?
+        assert db.find_trigger("tr1".clone()) is .None
+        let gone = try { lealone.sql.execute(mut db, mut s, "DROP TRIGGER tr1")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert gone
+        db.close_session(mut s)
+        db.close()
+    }
+}

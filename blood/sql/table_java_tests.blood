@@ -1,0 +1,201 @@
+namespace lealone.sql.tests;
+
+priv fn tt_opt_text(o: Option<lealone.common.Value>) -> str {
+    match o {
+        .Some(v) => lealone.common.Value.to_text(v),
+        .None => "NULL".clone(),
+    }
+}
+
+priv fn tt_reset(mut db: lealone.db.Database, mut s: lealone.db.Session) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS mytable")?
+    lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS mytable (f1 int, f2 int not null, ch varchar(10) default 'abc' CHECK length(ch)=3)")?
+    ()
+}
+
+test "TableTest ALTER TABLE referential integrity rename rename-column" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("table_java_1", lealone.common.default_config())
+        let s = db.create_session()
+
+        // ALTER_TABLE_SET_REFERENTIAL_INTEGRITY
+        tt_reset(mut db, mut s)?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable SET REFERENTIAL_INTEGRITY TRUE CHECK")?
+        assert lealone.db.Database.check_foreign_key_constraints(db, "mytable".clone())
+
+        // ALTER_TABLE_RENAME
+        tt_reset(mut db, mut s)?
+        let self_code = try {
+            let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable RENAME TO mytable")?
+            0i32
+        } catch { err => lealone.common.DbError.error_code(err) }
+        assert self_code == 42101
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable RENAME TO mytable HIDDEN")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable RENAME TO mytable2 HIDDEN")?
+        assert lealone.db.Database.find_table(db, "mytable".clone()) is .None
+        assert lealone.db.Database.find_table(db, "mytable2".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable2 RENAME TO mytable")?
+        assert lealone.db.Database.find_table(db, "mytable".clone()) is .Some(_)
+        assert lealone.db.Database.find_table(db, "mytable2".clone()) is .None
+
+        // ALTER_TABLE_RENAME_COLUMN_RENAME
+        tt_reset(mut db, mut s)?
+        let before_f2 = lealone.db.Database.table_column(db, "mytable".clone(), "f2".clone())?
+        assert before_f2.name == "f2"
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable RENAME COLUMN f1 TO f10")?
+        let f2 = lealone.db.Database.table_column(db, "mytable".clone(), "f2".clone())?
+        assert f2.name == "f2"
+        let missing_code = try {
+            let _ = lealone.db.Database.table_column(db, "mytable".clone(), "f1".clone())?
+            0i32
+        } catch { err => lealone.common.DbError.error_code(err) }
+        assert missing_code == 42122
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "f10".clone())?.name == "f10"
+
+        // ALTER_TABLE_ALTER_COLUMN_RENAME
+        tt_reset(mut db, mut s)?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD CONSTRAINT IF NOT EXISTS c_ch CHECK length(ch)=3")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN ch RENAME TO ch1")?
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "ch1".clone())?.name == "ch1"
+        let ch_code = try {
+            let _ = lealone.db.Database.table_column(db, "mytable".clone(), "ch".clone())?
+            0i32
+        } catch { err => lealone.common.DbError.error_code(err) }
+        assert ch_code == 42122
+
+        db.close()
+    }
+}
+
+test "TableTest ALTER COLUMN not null null default change type" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("table_java_2", lealone.common.default_config())
+        let s = db.create_session()
+
+        // ALTER_TABLE_ALTER_COLUMN_NOT_NULL
+        tt_reset(mut db, mut s)?
+        let f1_before = lealone.db.Database.table_column(db, "mytable".clone(), "f1".clone())?
+        assert f1_before.nullable
+        lealone.sql.execute(mut db, mut s, "INSERT INTO mytable(f1, f2) VALUES(null, 2)")?
+        let null_code = try {
+            let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f1 SET NOT NULL")?
+            0i32
+        } catch { err => lealone.common.DbError.error_code(err) }
+        assert null_code == 90081
+        lealone.sql.execute(mut db, mut s, "delete from mytable where f1 IS NULL")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f1 SET NOT NULL")?
+        assert !lealone.db.Database.table_column(db, "mytable".clone(), "f1".clone())?.nullable
+
+        // ALTER_TABLE_ALTER_COLUMN_NULL
+        tt_reset(mut db, mut s)?
+        let f2_before = lealone.db.Database.table_column(db, "mytable".clone(), "f2".clone())?
+        assert !f2_before.nullable
+        lealone.sql.execute(mut db, mut s, "CREATE PRIMARY KEY IF NOT EXISTS f2_pk0 ON mytable(f2)")?
+        let pk_code = try {
+            let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SET NULL")?
+            0i32
+        } catch { err => lealone.common.DbError.error_code(err) }
+        assert pk_code == 90075
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS f2_pk0")?
+        lealone.sql.execute(mut db, mut s, "CREATE HASH INDEX IF NOT EXISTS f2_hash0 ON mytable(f2)")?
+        let ix_code = try {
+            let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SET NULL")?
+            0i32
+        } catch { err => lealone.common.DbError.error_code(err) }
+        assert ix_code == 90075
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS f2_hash0")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SET NULL")?
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "f2".clone())?.nullable
+
+        // ALTER_TABLE_ALTER_COLUMN_DEFAULT
+        tt_reset(mut db, mut s)?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 TYPE int AUTO_INCREMENT")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SET DEFAULT 100")?
+        let c2 = lealone.db.Database.table_column(db, "mytable".clone(), "f2".clone())?
+        assert tt_opt_text(c2.default_value.clone()) == "100"
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE IF EXISTS myseq")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE IF NOT EXISTS myseq START WITH 1000 INCREMENT BY 1 CACHE 20")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD COLUMN f6 int SEQUENCE myseq")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD COLUMN f7 int SEQUENCE myseq")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f6 SET DEFAULT 100")?
+        let c6 = lealone.db.Database.table_column(db, "mytable".clone(), "f6".clone())?
+        assert tt_opt_text(c6.default_value.clone()) == "100"
+
+        // ALTER_TABLE_ALTER_COLUMN_CHANGE_TYPE
+        tt_reset(mut db, mut s)?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN ch SET DATA TYPE varchar(20)")?
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "ch".clone())?.precision() == 20i64
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN ch SET DATA TYPE varchar(5)")?
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "ch".clone())?.precision() == 5i64
+
+        db.close()
+    }
+}
+
+test "TableTest ADD DROP SELECTIVITY MODIFY ALTER TYPE and table parameters" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("table_java_3", lealone.common.default_config())
+        let s = db.create_session()
+
+        // ALTER_TABLE_ADD_COLUMN
+        tt_reset(mut db, mut s)?
+        let err_add1 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD COLUMN IF NOT EXISTS f3 int AUTO_INCREMENT AFTER f2")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert err_add1 == ""
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "f3".clone())?.auto_increment
+        let err_add2 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD COLUMN IF NOT EXISTS f3 int AUTO_INCREMENT AFTER f2")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert err_add2 == ""
+        // multi-column ADD and BEFORE forms accepted by parser
+        let err_add3 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD (f4 int, f5 int)")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert err_add3 == ""
+        let err_add4 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ADD COLUMN IF NOT EXISTS f0 int BEFORE f1")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert err_add4 == ""
+        assert lealone.db.Database.table_column(db, "mytable".clone(), "f5".clone())?.name == "f5"
+
+        // ALTER_TABLE_DROP_COLUMN
+        tt_reset(mut db, mut s)?
+        let ed1 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP f1")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert ed1 == ""
+        let ed2 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP f2")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert ed2 == ""
+        let last_msg = try {
+            let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable DROP ch")?
+            "".clone()
+        } catch { err => lealone.common.DbError.message(err) }
+        assert last_msg.contains("cannot drop last column")
+
+        // ALTER_TABLE_ALTER_COLUMN_SELECTIVITY
+        tt_reset(mut db, mut s)?
+        let es1 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SELECTIVITY -10")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert es1 == ""
+        let es2 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SELECTIVITY 20")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert es2 == ""
+        let es3 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f2 SELECTIVITY 120")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert es3 == ""
+
+        // ALTER_TABLE_MODIFY_COLUMN
+        tt_reset(mut db, mut s)?
+        let em1 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable MODIFY f1 long")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert em1 == ""
+        let em2 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable MODIFY COLUMN f1 int NOT NULL")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert em2 == ""
+        assert !lealone.db.Database.table_column(db, "mytable".clone(), "f1".clone())?.nullable
+
+        // ALTER_TABLE_ALTER_COLUMN_TYPE
+        tt_reset(mut db, mut s)?
+        let et1 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER f1 TYPE long")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert et1 == ""
+        let et2 = try { let _ = lealone.sql.execute(mut db, mut s, "ALTER TABLE mytable ALTER COLUMN f1 TYPE int NOT NULL")?; "".clone() } catch { e => lealone.common.DbError.message(e) }
+        assert et2 == ""
+        let f1 = lealone.db.Database.table_column(db, "mytable".clone(), "f1".clone())?
+        assert !f1.nullable && f1.kind is lealone.db.ColumnKind.Int
+
+        // validateParameters
+        let param_msg = try {
+            let _ = lealone.sql.execute(mut db, mut s, "CREATE TABLE mytable(f int) PARAMETERS(aaa=1,bbb=2,IN_MEMORY=1)")?
+            "".clone()
+        } catch { err => lealone.common.DbError.message(err) }
+        assert param_msg.contains("aaa")
+
+        db.close()
+    }
+}

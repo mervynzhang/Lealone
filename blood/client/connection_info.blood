@@ -1,0 +1,277 @@
+/// ConnectionInfo URL parsing aligned with Java Lealone ConnectionInfo.
+namespace lealone.client;
+
+fn ci_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ci_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn ci_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ci_lower(a.byte(i)) != ci_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn ci_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn ci_find_byte(s: str, ch: u8) -> u64 {
+    for i in 0..s.len() {
+        if s.byte(i) == ch { return i }
+    }
+    u64.MAX
+}
+
+fn ci_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ci_known_setting(key: str) -> bool {
+    let k = ci_upper(key.clone())
+    for name in [
+        "USER", "PASSWORD", "IS_SHARED", "MAX_SHARED_SIZE", "TRACE_LEVEL_FILE",
+        "TRACE_LEVEL_SYSTEM_OUT", "PERSISTENT", "NETWORK_TIMEOUT", "NET_FACTORY_NAME",
+        "IGNORE_UNKNOWN_SETTINGS", "IS_SERVICE_CONNECTION", "SESSION_FACTORY_NAME",
+        "DATABASE_TO_UPPER", "ALIAS_COLUMN_NAME", "DEFAULT_STORAGE_ENGINE", "MODE",
+        "SCHEMA", "SCHEMA_SEARCH_PATH", "FILE_PASSWORD", "CIPHER", "AUTO_SERVER",
+        "DB_CLOSE_DELAY", "LOCK_TIMEOUT", "MAX_LENGTH_INPLACE_LOB",
+        "OPTIMIZE_REUSE_RESULTS", "REFERENTIAL_INTEGRITY", "DB_CLOSE_ON_EXIT",
+        "AUTO_RECONNECT", "SSL", "IFEXISTS",
+    ] {
+        if ci_eq_ci(k.clone(), name.clone()) { return true }
+    }
+    false
+}
+
+fn ci_prop_add(
+    mut props: Vec<(str, str)>,
+    key: str,
+    value: str,
+    check_dup: bool,
+) -> () fails { lealone.common.DbError } {
+    let uk = ci_upper(key.clone())
+    if !ci_known_setting(uk.clone()) {
+        fail lealone.common.unsupported("unsupported setting: ${key}")
+    }
+    for i in 0..props.len() {
+        if props[i].0 == uk {
+            if check_dup && props[i].1 != value {
+                fail lealone.common.duplicate("duplicate property: ${uk}")
+            }
+            if check_dup { return () }
+            props[i] = (uk.clone(), value.clone())
+            return ()
+        }
+    }
+    props.push((uk, value.clone()))
+}
+
+fn ci_prop_get(props: Vec<(str, str)>, key: str) -> Option<str> {
+    let uk = ci_upper(key.clone())
+    for i in 0..props.len() {
+        if props[i].0 == uk { return Option.Some(props[i].1.clone()) }
+    }
+    Option.None
+}
+
+fn ci_parse_bool(s: str) -> bool {
+    ci_eq_ci(s.clone(), "true".clone()) || s == "1"
+}
+
+fn ci_short_name(raw: str) -> str {
+    let last = "".clone()
+    let cur = "".clone()
+    for i in 0..=raw.len() {
+        let is_delim = if i == raw.len() {
+            true
+        } else {
+            let b = raw.byte(i)
+            b == '/' || b == '\\' || b == ':' || b == ',' || b == ';'
+        }
+        if is_delim {
+            if cur.len() > 0u64 { last = cur.clone(); cur = "".clone() }
+        } else {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(raw.byte(i))
+            std.text.push(mut cur, std.bytes.to_str(one.view_of()) ?? "")
+        }
+    }
+    if raw.len() > 0u64 && raw.byte(raw.len() - 1u64) == ':' { return "unnamed".clone() }
+    if last.len() == 0u64 { return "unnamed".clone() }
+    last
+}
+
+fn ci_parse_servers_host(s: str) -> (str, u16) {
+    let c = ci_find_byte(s.clone(), ':')
+    if c == u64.MAX { return (s.clone(), 0u16) }
+    let host = ci_slice(s.clone(), 0u64, c)
+    let pstr = ci_slice(s.clone(), c + 1u64, s.len())
+    let p = 0u64
+    for i in 0..pstr.len() {
+        let b = pstr.byte(i)
+        if b >= '0' && b <= '9' { p = p * 10u64 + (b.to_i64() - 48i64).to_u64() }
+    }
+    (host, p.to_u16())
+}
+
+fn ci_parse_impl(
+    url: str,
+    input_props: Vec<(str, str)>,
+    server_side: bool,
+    server_db_name: str,
+) -> ConnectionInfo fails { lealone.common.DbError } {
+    let prefix = "jdbc:lealone:"
+    if !ci_starts_with(url.clone(), prefix.clone()) {
+        fail lealone.common.general("invalid connection url: ${url}")
+    }
+    if server_side {
+        let rest0 = ci_slice(url.clone(), prefix.len(), url.len())
+        if ci_starts_with(rest0.clone(), "embed:".clone()) {
+            fail lealone.common.general("server backend url cannot be embedded")
+        }
+        return ConnectionInfo {
+            host: "".clone(),
+            port: 0u16,
+            db_name: server_db_name.clone(),
+            embedded: false,
+            remote: false,
+            persistent: false,
+            servers: Option.None,
+            user: "".clone(),
+        }
+    }
+
+    let props: Vec<(str, str)> = Vec.new()
+    for i in 0..input_props.len() {
+        ci_prop_add(mut props, input_props[i].0.clone(), input_props[i].1.clone(), false)?
+    }
+
+    let q = ci_find_byte(url.clone(), '?')
+    let semi = ci_find_byte(url.clone(), ';')
+    let amp = ci_find_byte(url.clone(), '&')
+    let idx = if q != u64.MAX { q } else { semi }
+    if q != u64.MAX && semi != u64.MAX {
+        fail lealone.common.general("invalid connection url separators: ${url}")
+    }
+    if q == u64.MAX && amp != u64.MAX {
+        fail lealone.common.general("invalid connection url separator '&': ${url}")
+    }
+    let split_char = if q != u64.MAX { '&' } else { ';' }
+    let base = if idx != u64.MAX { ci_slice(url.clone(), 0u64, idx) } else { url.clone() }
+    if idx != u64.MAX {
+        let params = ci_slice(url.clone(), idx + 1u64, url.len())
+        let start = 0u64
+        for i in 0..=params.len() {
+            if i == params.len() || params.byte(i) == split_char {
+                let part = ci_slice(params.clone(), start, i)
+                start = i + 1u64
+                if part.len() > 0u64 {
+                    let eq = ci_find_byte(part.clone(), '=')
+                    if eq == u64.MAX {
+                        fail lealone.common.general("invalid connection setting: ${part}")
+                    }
+                    let key = ci_slice(part.clone(), 0u64, eq)
+                    let val = ci_slice(part.clone(), eq + 1u64, part.len())
+                    ci_prop_add(mut props, key, val, true)?
+                }
+            }
+        }
+    }
+
+    let rest = ci_slice(base.clone(), prefix.len(), base.len())
+    let embedded = false
+    let remote = false
+    let db_name = "".clone()
+    let mut_servers: Option<str> = Option.None
+    let host = "".clone()
+    let port = 0u16
+    if ci_starts_with(rest.clone(), "embed:".clone()) {
+        embedded = true
+        remote = false
+        let raw_name = ci_slice(rest.clone(), 6u64, rest.len())
+        db_name = ci_short_name(raw_name)
+    } else if ci_starts_with(rest.clone(), "tcp:".clone()) || ci_starts_with(rest.clone(), "ssl:".clone()) {
+        let off = if ci_starts_with(rest.clone(), "tcp:".clone()) { 4u64 } else { 4u64 }
+        let mut_r = ci_slice(rest.clone(), off, rest.len())
+        if ci_starts_with(mut_r.clone(), "//".clone()) {
+            mut_r = ci_slice(mut_r.clone(), 2u64, mut_r.len())
+        }
+        let slash = ci_find_byte(mut_r.clone(), '/')
+        if slash == u64.MAX {
+            fail lealone.common.general("invalid connection url: ${url}")
+        }
+        let servers = ci_slice(mut_r.clone(), 0u64, slash)
+        let name = ci_slice(mut_r.clone(), slash + 1u64, mut_r.len())
+        remote = true
+        embedded = false
+        mut_servers = Option.Some(servers.clone())
+        let (h, p) = ci_parse_servers_host(servers)
+        host = h
+        port = p
+        db_name = name.trim()
+    } else {
+        fail lealone.common.general("invalid connection url: ${url}")
+    }
+    if db_name.len() == 0u64 {
+        fail lealone.common.general("invalid database name in connection url: ${url}")
+    }
+    let persistent = match ci_prop_get(props.clone(), "PERSISTENT".clone()) {
+        Option.Some(v) => ci_parse_bool(v),
+        Option.None => embedded,
+    }
+    let user = match ci_prop_get(props.clone(), "USER".clone()) {
+        Option.Some(u) => u,
+        Option.None => if embedded { "ROOT".clone() } else { "".clone() },
+    }
+    ConnectionInfo {
+        host,
+        port,
+        db_name,
+        embedded,
+        remote,
+        persistent,
+        servers: mut_servers,
+        user,
+    }
+}
+
+pub fn ConnectionInfo.parse(url: str) -> ConnectionInfo fails { lealone.common.DbError } {
+    ci_parse_impl(url, Vec.new(), false, "".clone())?
+}
+
+pub fn ConnectionInfo.parse_with_props(
+    url: str,
+    props: Vec<(str, str)>,
+) -> ConnectionInfo fails { lealone.common.DbError } {
+    ci_parse_impl(url, props, false, "".clone())?
+}
+
+pub fn ConnectionInfo.parse_server(
+    url: str,
+    db_name: str,
+) -> ConnectionInfo fails { lealone.common.DbError } {
+    ci_parse_impl(url, Vec.new(), true, db_name)?
+}
+
+pub fn ConnectionInfo.is_embedded(ci: ConnectionInfo) -> bool { ci.embedded }
+pub fn ConnectionInfo.is_remote(ci: ConnectionInfo) -> bool { ci.remote }
+pub fn ConnectionInfo.is_persistent(ci: ConnectionInfo) -> bool { ci.persistent }
+pub fn ConnectionInfo.get_database_name(ci: ConnectionInfo) -> str { ci.db_name.clone() }
+pub fn ConnectionInfo.get_servers(ci: ConnectionInfo) -> Option<str> { ci.servers.clone() }

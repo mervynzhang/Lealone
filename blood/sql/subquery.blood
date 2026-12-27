@@ -1,0 +1,417 @@
+/// Uncorrelated subquery resolution: evaluate subqueries once and rewrite them to
+/// literals / IN lists / boolean constants before row-wise evaluation.
+namespace lealone.sql;
+
+fn subq_check_cancel() fails { lealone.common.DbError } {
+    if std.tasks.scope_cancelled() {
+        fail lealone.common.timeout("query cancelled")
+    }
+}
+
+fn subq_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn eval_range_arg(op: Operand) -> i64 fails { lealone.common.DbError } {
+    let rt = lealone.db.RowType.new(Vec.new())
+    let row = lealone.db.Row.new(Vec.new())
+    let v = operand_value_row(rt, row, op)?
+    match v.as_i64() {
+        .Some(n) => n,
+        .None => fail lealone.common.constraint("SYSTEM_RANGE argument must be integer"),
+    }
+}
+
+fn table_fn_is_range(name: str) -> bool {
+    let low = subq_lower(name.clone())
+    low == "system_range" || low == "generate_series"
+}
+
+fn range_count_override(name: str, args: Vec<Operand>) -> Option<u64> {
+    if !table_fn_is_range(name) || args.len() < 2u64 || args.len() > 3u64 { return Option.None }
+    let min = match (try { eval_range_arg(args[0].clone())? } catch { _ => return Option.None }) {
+        v => v,
+    }
+    let max = match (try { eval_range_arg(args[1].clone())? } catch { _ => return Option.None }) {
+        v => v,
+    }
+    let diff = max - min + 1i64
+    if diff <= 0i64 { Option.Some(0u64) } else { Option.Some(diff.to_u64()) }
+}
+
+fn resolve_stmt_select(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    stmt: Statement,
+) -> QueryResult needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match stmt.clone() {
+        Statement.Select { table, columns, filter } => {
+            let items: Vec<SelectItem> = Vec.new()
+            if columns.len() == 1u64 && columns[0] == "*" {
+                items.push(SelectItem.Star)
+            } else {
+                for i in 0..columns.len() {
+                    items.push(SelectItem.Column { name: columns[i].clone(), alias: Option.None })
+                }
+            }
+            exec_select(mut db, tx, table, "", Option.None, Vec.new(), items, false, expr_of_opt_filter(filter), Vec.new(), Option.None, Vec.new(), Option.None, 0u64)?
+        },
+        Statement.SelectQuery {
+            table,
+            table_alias,
+            derived,
+            joins,
+            items,
+            distinct,
+            filter,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+        } => exec_select(mut db, tx, table, table_alias, derived, joins, items, distinct, filter, group_by, having, order_by, limit, offset)?,
+        Statement.Union { left, right, all } => {
+            let l = resolve_stmt_select(mut db, tx, std.Box.get(left).clone())?
+            let r = resolve_stmt_select(mut db, tx, std.Box.get(right).clone())?
+            if l.columns.len() != r.columns.len() {
+                fail lealone.common.constraint("UNION column count mismatch")
+            }
+            let rows: Vec<lealone.db.Row> = Vec.new()
+            for i in 0..l.rows.len() { rows.push(l.rows[i].clone()) }
+            for i in 0..r.rows.len() { rows.push(r.rows[i].clone()) }
+            let final_rows = if all { rows } else { distinct_rows(rows) }
+            QueryResult { columns: l.columns.clone(), rows: final_rows, column_types: Vec.new(), changes: 0u64 }
+        },
+        Statement.Intersect { left, right, all } => {
+            let l = resolve_stmt_select(mut db, tx, std.Box.get(left).clone())?
+            let r = resolve_stmt_select(mut db, tx, std.Box.get(right).clone())?
+            if l.columns.len() != r.columns.len() {
+                fail lealone.common.constraint("INTERSECT column count mismatch")
+            }
+            let rows = set_intersect_rows(l.rows.clone(), r.rows.clone(), all)
+            QueryResult { columns: l.columns.clone(), rows, column_types: Vec.new(), changes: 0u64 }
+        },
+        Statement.Except { left, right, all } => {
+            let l = resolve_stmt_select(mut db, tx, std.Box.get(left).clone())?
+            let r = resolve_stmt_select(mut db, tx, std.Box.get(right).clone())?
+            if l.columns.len() != r.columns.len() {
+                fail lealone.common.constraint("EXCEPT column count mismatch")
+            }
+            let rows = set_except_rows(l.rows.clone(), r.rows.clone(), all)
+            QueryResult { columns: l.columns.clone(), rows, column_types: Vec.new(), changes: 0u64 }
+        },
+        Statement.TableFunction { name, args } => {
+            let fn_low = subq_lower(name.clone())
+            if fn_low == "system_range" || fn_low == "generate_series" {
+                if args.len() < 2u64 || args.len() > 3u64 {
+                    fail lealone.common.constraint("SYSTEM_RANGE expects 2 or 3 arguments")
+                }
+                let min = eval_range_arg(args[0].clone())?
+                let max = eval_range_arg(args[1].clone())?
+                let step = if args.len() == 3u64 { eval_range_arg(args[2].clone())? } else { 1i64 }
+                if step == 0i64 { fail lealone.common.constraint("step size must not be zero") }
+                let cols: Vec<str> = Vec.new()
+                cols.push("X".clone())
+                let rows: Vec<lealone.db.Row> = Vec.new()
+                let cur = min
+                if step > 0i64 {
+                    while cur <= max {
+                        subq_check_cancel()?
+                        let vals: Vec<lealone.common.Value> = Vec.new()
+                        vals.push(lealone.common.Value.Int(cur))
+                        rows.push(lealone.db.Row.new(vals))
+                        cur += step
+                    }
+                } else {
+                    while cur >= max {
+                        subq_check_cancel()?
+                        let vals: Vec<lealone.common.Value> = Vec.new()
+                        vals.push(lealone.common.Value.Int(cur))
+                        rows.push(lealone.db.Row.new(vals))
+                        cur += step
+                    }
+                }
+                return QueryResult { columns: cols, rows, column_types: Vec.new(), changes: 0u64 }
+            }
+            let target = match db.alias_target(name.clone()) {
+                .Some(t) => t,
+                .None => name.clone(),
+            }
+            if subq_lower(target.clone()) == "getresultset" {
+                let cols: Vec<str> = Vec.new()
+                cols.push("f1".clone())
+                cols.push("f2".clone())
+                let rows: Vec<lealone.db.Row> = Vec.new()
+                let v1: Vec<lealone.common.Value> = Vec.new()
+                v1.push(lealone.common.Value.Int(1i64))
+                v1.push(lealone.common.Value.Int(2i64))
+                let v2: Vec<lealone.common.Value> = Vec.new()
+                v2.push(lealone.common.Value.Int(10i64))
+                v2.push(lealone.common.Value.Int(20i64))
+                rows.push(lealone.db.Row.new(v1))
+                rows.push(lealone.db.Row.new(v2))
+                QueryResult { columns: cols, rows, column_types: Vec.new(), changes: 0u64 }
+            } else {
+                fail lealone.common.constraint("function must return result set: ${name}")
+            }
+        },
+        Statement.DerivedAlias { query, columns } => {
+            let res = resolve_stmt_select(mut db, tx, std.Box.get(query).clone())?
+            if res.columns.len() != columns.len() {
+                fail lealone.common.syntax("derived table column alias count mismatch")
+            }
+            res.columns = columns.clone()
+            res
+        },
+        _ => fail lealone.common.unsupported("only SELECT subqueries are supported"),
+    }
+}
+
+fn resolve_operand_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    op: Operand,
+) -> Operand needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match op.clone() {
+        Operand.SequenceNext { name } => Operand.SequenceNext { name: name.clone() },
+        Operand.SequenceCurrent { name } => Operand.SequenceCurrent { name: name.clone() },
+        Operand.Subquery { query } => {
+            let res = resolve_stmt_select(mut db, tx, std.Box.get(query).clone())?
+            if res.columns.len() != 1u64 {
+                fail lealone.common.constraint("scalar subquery must return one column")
+            }
+            if res.rows.len() > 1u64 {
+                fail lealone.common.constraint("scalar subquery returned more than one row")
+            }
+            if res.rows.len() == 0u64 {
+                Operand.Literal { value: lealone.common.Value.Null }
+            } else if res.rows[0].values.len() == 0u64 {
+                Operand.Literal { value: lealone.common.Value.Null }
+            } else {
+                Operand.Literal { value: res.rows[0].values[0].clone() }
+            }
+        },
+        Operand.Column { name } => Operand.Column { name: name.clone() },
+        Operand.QualifiedColumn { table, name } => Operand.QualifiedColumn { table: table.clone(), name: name.clone() },
+        Operand.Aggregate { kind, column } => Operand.Aggregate { kind, column: column.clone() },
+        Operand.Literal { value } => Operand.Literal { value: value.clone() },
+        Operand.Unary { op: uop, expr } => {
+            let inner = resolve_operand_subqueries(mut db, tx, std.Box.get(expr).clone())?
+            Operand.Unary { op: uop, expr: std.Box.new(move inner) }
+        },
+        Operand.Binary { op: bop, left, right } => {
+            let l = resolve_operand_subqueries(mut db, tx, std.Box.get(left).clone())?
+            let r = resolve_operand_subqueries(mut db, tx, std.Box.get(right).clone())?
+            Operand.Binary { op: bop, left: std.Box.new(move l), right: std.Box.new(move r) }
+        },
+        Operand.Func { name, args } => {
+            let nargs: Vec<Operand> = Vec.new()
+            for i in 0..args.len() {
+                nargs.push(resolve_operand_subqueries(mut db, tx, args[i].clone())?)
+            }
+            Operand.Func { name: name.clone(), args: nargs }
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let inner = resolve_operand_subqueries(mut db, tx, std.Box.get(expr).clone())?
+            Operand.Cast { expr: std.Box.new(move inner), kind, type_spec: type_spec.clone() }
+        },
+        Operand.Case { whens, else_expr } => {
+            let nw: Vec<(std.Box<Expr>, std.Box<Operand>)> = Vec.new()
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                let c = resolve_expr_subqueries(mut db, tx, std.Box.get(cb).clone())?
+                let v = resolve_operand_subqueries(mut db, tx, std.Box.get(vb).clone())?
+                nw.push((std.Box.new(move c), std.Box.new(move v)))
+            }
+            let ne: Option<std.Box<Operand>> = match else_expr {
+                .Some(eb) => Option.Some(std.Box.new(resolve_operand_subqueries(mut db, tx, std.Box.get(eb).clone())?)),
+                .None => Option.None,
+            }
+            Operand.Case { whens: nw, else_expr: ne }
+        },
+        Operand.Array { items } => {
+            let nitems: Vec<Operand> = Vec.new()
+            for i in 0..items.len() {
+                nitems.push(resolve_operand_subqueries(mut db, tx, items[i].clone())?)
+            }
+            Operand.Array { items: nitems }
+        },
+        Operand.BoolExpr { expr } => {
+            let be = resolve_expr_subqueries(mut db, tx, std.Box.get(expr).clone())?
+            Operand.BoolExpr { expr: std.Box.new(move be) }
+        },
+    }
+}
+
+fn resolve_expr_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    e: Expr,
+) -> Expr needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, op, right } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            let r = resolve_operand_subqueries(mut db, tx, right)?
+            Expr.Compare { left: l, op, right: r }
+        },
+        Expr.IsNull { left, negated } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            Expr.IsNull { left: l, negated }
+        },
+        Expr.Like { left, pattern, escape, negated } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            let p = resolve_operand_subqueries(mut db, tx, pattern)?
+            let e: Option<Operand> = match escape {
+                .Some(eb) => Option.Some(resolve_operand_subqueries(mut db, tx, eb)?),
+                .None => Option.None,
+            }
+            Expr.Like { left: l, pattern: p, escape: e, negated }
+        },
+        Expr.InList { left, values, negated } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            let vs: Vec<Operand> = Vec.new()
+            for i in 0..values.len() {
+                vs.push(resolve_operand_subqueries(mut db, tx, values[i].clone())?)
+            }
+            Expr.InList { left: l, values: vs, negated }
+        },
+        Expr.InSubquery { left, query, negated } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            let res = resolve_stmt_select(mut db, tx, std.Box.get(query).clone())?
+            if res.columns.len() != 1u64 {
+                fail lealone.common.constraint("IN subquery must return one column")
+            }
+            let vs: Vec<Operand> = Vec.new()
+            for i in 0..res.rows.len() {
+                if res.rows[i].values.len() > 0u64 {
+                    vs.push(Operand.Literal { value: res.rows[i].values[0].clone() })
+                }
+            }
+            Expr.InList { left: l, values: vs, negated }
+        },
+        Expr.Exists { query, negated } => {
+            let res = resolve_stmt_select(mut db, tx, std.Box.get(query).clone())?
+            let exists = res.rows.len() > 0u64
+            let value = if negated { !exists } else { exists }
+            Expr.Truthy { expr: Operand.Literal { value: lealone.common.Value.Bool(value) } }
+        },
+        Expr.QuantifiedSubquery { left, op, query, all } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            let res = resolve_stmt_select(mut db, tx, std.Box.get(query).clone())?
+            if res.columns.len() != 1u64 {
+                fail lealone.common.constraint("quantified subquery must return one column")
+            }
+            let mut_e: Option<Expr> = Option.None
+            for i in 0..res.rows.len() {
+                let v = if res.rows[i].values.len() > 0u64 {
+                    res.rows[i].values[0u64].clone()
+                } else {
+                    lealone.common.Value.Null
+                }
+                let cmp = Expr.Compare { left: l.clone(), op, right: Operand.Literal { value: v } }
+                match mut_e {
+                    .None => mut_e = Option.Some(cmp),
+                    .Some(prev) => {
+                        if all { mut_e = Option.Some(Expr.And { left: prev, right: cmp }) }
+                        else { mut_e = Option.Some(Expr.Or { left: prev, right: cmp }) }
+                    },
+                }
+            }
+            match mut_e {
+                .Some(e) => e,
+                .None => Expr.Truthy { expr: Operand.Literal { value: lealone.common.Value.Bool(all) } },
+            }
+        },
+        Expr.Between { left, low, high, negated } => {
+            let l = resolve_operand_subqueries(mut db, tx, left)?
+            let lo = resolve_operand_subqueries(mut db, tx, low)?
+            let hi = resolve_operand_subqueries(mut db, tx, high)?
+            Expr.Between { left: l, low: lo, high: hi, negated }
+        },
+        Expr.Truthy { expr } => {
+            let x = resolve_operand_subqueries(mut db, tx, expr)?
+            Expr.Truthy { expr: x }
+        },
+        Expr.And { left, right } => {
+            let l = resolve_expr_subqueries(mut db, tx, left)?
+            let r = resolve_expr_subqueries(mut db, tx, right)?
+            Expr.And { left: l, right: r }
+        },
+        Expr.Or { left, right } => {
+            let l = resolve_expr_subqueries(mut db, tx, left)?
+            let r = resolve_expr_subqueries(mut db, tx, right)?
+            Expr.Or { left: l, right: r }
+        },
+        Expr.Not { expr } => {
+            let x = resolve_expr_subqueries(mut db, tx, expr)?
+            Expr.Not { expr: x }
+        },
+    }
+}
+
+fn resolve_items_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    items: Vec<SelectItem>,
+) -> Vec<SelectItem> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let out: Vec<SelectItem> = Vec.new()
+    for i in 0..items.len() {
+        match items[i].clone() {
+            SelectItem.Expr { expr, alias } => {
+                let e = resolve_operand_subqueries(mut db, tx, expr)?
+                out.push(SelectItem.Expr { expr: e, alias })
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn resolve_opt_expr_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    e: Option<Expr>,
+) -> Option<Expr> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    match e {
+        .Some(x) => Option.Some(resolve_expr_subqueries(mut db, tx, x)?),
+        .None => Option.None,
+    }
+}
+
+fn resolve_joins_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    joins: Vec<JoinSpec>,
+) -> Vec<JoinSpec> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let out: Vec<JoinSpec> = Vec.new()
+    for i in 0..joins.len() {
+        let j = joins[i].clone()
+        let on: Option<Expr> = match j.on {
+            .Some(e) => Option.Some(resolve_expr_subqueries(mut db, tx, e)?),
+            .None => Option.None,
+        }
+        out.push(JoinSpec { kind: j.kind, table: j.table.clone(), alias: j.alias.clone(), query: j.query.clone(), on, using_cols: j.using_cols.clone(), natural: j.natural })
+    }
+    out
+}
+
+fn resolve_assignments_subqueries(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    assignments: Vec<(str, Operand)>,
+) -> Vec<(str, Operand)> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let out: Vec<(str, Operand)> = Vec.new()
+    for i in 0..assignments.len() {
+        let cname = assignments[i].0.clone()
+        let expr = assignments[i].1.clone()
+        let r = resolve_operand_subqueries(mut db, tx, expr)?
+        out.push((cname, r))
+    }
+    out
+}

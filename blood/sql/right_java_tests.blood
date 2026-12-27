@@ -1,0 +1,60 @@
+namespace lealone.sql.tests;
+
+test "RightTest grant revoke table role public and system privileges" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("right_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS RightTest_t1")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS RightTest_t1 (f1 int)")?
+        lealone.sql.execute(mut db, mut s, "DROP USER IF EXISTS RightTest_u1")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS RightTest_u1 PASSWORD 'abc'")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE IF EXISTS RightTest_r1")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS RightTest_r1")?
+        assert db.find_table("RightTest_t1".clone()) is .Some(_)
+        assert db.find_user("RightTest_u1".clone()) is .Some(_)
+        assert db.find_role_id("RightTest_r1".clone()) is .Some(_)
+
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT,DELETE,INSERT ON RightTest_t1 TO RightTest_u1")?
+        assert db.has_privilege("RightTest_u1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "SELECT".clone())
+        assert db.has_privilege("RightTest_u1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "DELETE".clone())
+        assert db.has_privilege("RightTest_u1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "INSERT".clone())
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT,DELETE,INSERT ON RightTest_t1 TO RightTest_r1")?
+        assert db.has_privilege("RightTest_r1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "SELECT".clone())
+        lealone.sql.execute(mut db, mut s, "GRANT UPDATE ON RightTest_t1 TO PUBLIC")?
+        assert db.has_privilege("RightTest_u1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "UPDATE".clone())
+        assert db.grant_count() == 7u64
+        let mixed = try {
+            lealone.sql.execute(mut db, mut s, "GRANT SELECT, RightTest_r1 ON RightTest_t1 TO RightTest_u1")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert mixed
+        lealone.sql.execute(mut db, mut s, "GRANT ALTER ANY SCHEMA TO RightTest_u1")?
+        assert db.has_privilege("RightTest_u1".clone(), "SYSTEM".clone(), "*".clone(), "ALTER ANY SCHEMA".clone())
+
+        lealone.sql.execute(mut db, mut s, "REVOKE SELECT,DELETE,INSERT ON RightTest_t1 FROM RightTest_u1")?
+        assert !db.has_privilege("RightTest_u1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "SELECT".clone())
+        assert !db.has_privilege("RightTest_u1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "DELETE".clone())
+        lealone.sql.execute(mut db, mut s, "REVOKE SELECT,DELETE,INSERT ON RightTest_t1 FROM RightTest_r1")?
+        assert !db.has_privilege("RightTest_r1".clone(), "TABLE".clone(), "RightTest_t1".clone(), "SELECT".clone())
+
+        lealone.sql.execute(mut db, mut s, "GRANT RightTest_r1 TO RightTest_u1")?
+        assert db.has_role_grant("RightTest_u1".clone(), "RightTest_r1".clone())
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS RightTest_r2")?
+        lealone.sql.execute(mut db, mut s, "GRANT RightTest_r1 TO RightTest_r2")?
+        let cycle = try {
+            lealone.sql.execute(mut db, mut s, "GRANT RightTest_r2 TO RightTest_r1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert cycle
+        lealone.sql.execute(mut db, mut s, "REVOKE RightTest_r1 FROM RightTest_u1")?
+        assert !db.has_role_grant("RightTest_u1".clone(), "RightTest_r1".clone())
+        db.close_session(mut s)
+        db.close()
+    }
+}

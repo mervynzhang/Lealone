@@ -1,0 +1,168 @@
+namespace lealone.sql.tests;
+
+priv fn rl_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn rl_denied(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let _ = lealone.sql.execute(mut db, mut s, sql)?
+        false
+    } catch {
+        lealone.common.DbError.Constraint { .. } => true,
+        _ => false,
+    }
+}
+
+test "CREATE DROP ROLE validation and name conflicts" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("role1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS r1")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS r1")?
+        assert db.role_count() == 1u64
+        let dup = try {
+            lealone.sql.execute(mut db, mut s, "CREATE ROLE r1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+        lealone.sql.execute(mut db, mut s, "CREATE USER ru1 PASSWORD 'abc'")?
+        let conflict = try {
+            lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS ru1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert conflict
+        lealone.sql.execute(mut db, mut s, "DROP USER ru1")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE r1")?
+        assert db.role_count() == 0u64
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "DROP ROLE r1")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+        lealone.sql.execute(mut db, mut s, "DROP ROLE IF EXISTS r1")?
+        let pub_drop = try {
+            lealone.sql.execute(mut db, mut s, "DROP ROLE PUBLIC")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert pub_drop
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "multi privilege grants role membership PUBLIC and system privilege" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("role2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u1 PASSWORD 'p1'")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u2 PASSWORD 'p2'")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r1")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r2")?
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT,DELETE,INSERT ON t TO u1")?
+        let su1 = db.login_session("u1".clone(), "p1".clone())?
+        let r1 = lealone.sql.execute(mut db, mut su1, "SELECT v FROM t WHERE id = 1")?
+        assert rl_text(r1, 0u64, 0u64) == "a"
+        lealone.sql.execute(mut db, mut su1, "INSERT INTO t VALUES (2, 'b')")?
+        lealone.sql.execute(mut db, mut su1, "DELETE FROM t WHERE id = 2")?
+        assert rl_denied(mut db, mut su1, "UPDATE t SET v = 'c' WHERE id = 1")
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON t TO r1")?
+        lealone.sql.execute(mut db, mut s, "GRANT r1 TO u2")?
+        let su2 = db.login_session("u2".clone(), "p2".clone())?
+        let r2 = lealone.sql.execute(mut db, mut su2, "SELECT v FROM t WHERE id = 1")?
+        assert rl_text(r2, 0u64, 0u64) == "a"
+        assert rl_denied(mut db, mut su2, "INSERT INTO t VALUES (3, 'c')")
+        lealone.sql.execute(mut db, mut s, "REVOKE r1 FROM u2")?
+        assert rl_denied(mut db, mut su2, "SELECT v FROM t WHERE id = 1")
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON t TO PUBLIC")?
+        let pub2 = lealone.sql.execute(mut db, mut su2, "SELECT v FROM t WHERE id = 1")?
+        assert rl_text(pub2, 0u64, 0u64) == "a"
+        lealone.sql.execute(mut db, mut s, "REVOKE SELECT ON t FROM PUBLIC")?
+        assert rl_denied(mut db, mut su2, "SELECT v FROM t WHERE id = 1")
+        lealone.sql.execute(mut db, mut s, "GRANT r1 TO r2")?
+        let cyc = try {
+            lealone.sql.execute(mut db, mut s, "GRANT r2 TO r1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert cyc
+        lealone.sql.execute(mut db, mut s, "REVOKE r1 FROM r2")?
+        lealone.sql.execute(mut db, mut s, "GRANT ALTER ANY SCHEMA TO u1")?
+        db.close_session(mut su1)
+        db.close_session(mut su2)
+        lealone.sql.execute(mut db, mut s, "DROP ROLE r1")?
+        assert db.role_count() == 1u64
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "roles and role authorizations persist across reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-roles-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("roledb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE docs (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO docs VALUES (1, 'ok')")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE reader")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER bob PASSWORD 'pw'")?
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON docs TO reader")?
+        lealone.sql.execute(mut db, mut s, "GRANT reader TO bob")?
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("roledb", cfg)?
+        assert db2.role_count() == 1u64
+        let sb = db2.login_session("bob".clone(), "pw".clone())?
+        let r = lealone.sql.execute(mut db2, mut sb, "SELECT v FROM docs WHERE id = 1")?
+        assert rl_text(r, 0u64, 0u64) == "ok"
+        db2.close_session(mut sb)
+        db2.close()
+    }
+}
+
+test "RoleTest role id metadata and create drop conflicts" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("role_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS r1")?
+        let id1 = match db.find_role_id("r1".clone()) { .Some(v) => v, .None => 0u64 }
+        assert id1 > 0u64
+        let mt = match db.role_meta(id1) { .Some(v) => v, .None => (0u64, "".clone()) }
+        assert mt.0 == id1 && mt.1 == "r1"
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS r1")?
+        assert db.find_role_id("r1".clone()) == Option.Some(id1)
+        let dup = try { lealone.sql.execute(mut db, mut s, "CREATE ROLE r1")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert dup
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS RoleTest_u1 PASSWORD 'abc'")?
+        let conflict = try { lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS RoleTest_u1")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert conflict
+        lealone.sql.execute(mut db, mut s, "DROP USER IF EXISTS RoleTest_u1")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE r1")?
+        assert db.find_role_id("r1".clone()) is .None
+        assert db.role_meta(id1) is .None
+        let missing = try { lealone.sql.execute(mut db, mut s, "DROP ROLE r1")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert missing
+        let public_drop = try { lealone.sql.execute(mut db, mut s, "DROP ROLE PUBLIC")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert public_drop
+        db.close_session(mut s)
+        db.close()
+    }
+}

@@ -1,0 +1,427 @@
+/// File persistence for AOSE: chunks and map snapshots.
+namespace lealone.aose;
+
+fn fs_make_dir(path: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("make_dir_all failed: ${path}"),
+    }
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("exists failed: ${path}"),
+    }
+}
+
+fn fs_write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("write failed: ${path}"),
+    }
+}
+
+fn fs_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("read failed: ${path}"),
+    }
+}
+
+pub fn ChunkManager.save(m: ChunkManager, dir: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    fs_make_dir(dir)?
+    let meta = lealone.common.DataBuffer.new()
+    lealone.common.DataBuffer.put_u64(mut meta, m.chunks.len())
+    let n = m.chunks.len()
+    for i in 0..n {
+        let c = m.chunks[i]
+        lealone.common.DataBuffer.put_u64(mut meta, c.id)
+        let out = lealone.common.DataBuffer.new()
+        lealone.common.DataBuffer.put_u64(mut out, c.id)
+        lealone.common.DataBuffer.put_u64(mut out, c.capacity)
+        lealone.common.DataBuffer.put_u64(mut out, c.used)
+        lealone.common.DataBuffer.put_bytes(mut out, c.data.view_of())
+        let raw = lealone.common.bytes_of_buffer(move out)
+        let name = "chunk-${c.id}.bin"
+        fs_write_bytes(std.path.join(dir, name), raw.view_of())?
+    }
+    let meta_bytes = lealone.common.bytes_of_buffer(move meta)
+    fs_write_bytes(std.path.join(dir, "chunks.meta"), meta_bytes.view_of())?
+}
+
+pub fn ChunkManager.load(chunk_size: u64, dir: str) -> ChunkManager needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let cm = ChunkManager.new(chunk_size)
+    let meta_path = std.path.join(dir, "chunks.meta")
+    if !fs_exists(meta_path)? { return cm }
+    let raw_meta = fs_read_bytes(meta_path)?
+    let mr = lealone.common.ByteReader.new(move raw_meta)
+    let count = mr.read_u64()?
+    for _ in 0..count {
+        let cid = mr.read_u64()?
+        let name = "chunk-${cid}.bin"
+        let raw = fs_read_bytes(std.path.join(dir, name))?
+        let r = lealone.common.ByteReader.new(move raw)
+        let id = r.read_u64()?
+        let capacity = r.read_u64()?
+        let used = r.read_u64()?
+        let data = r.read_bytes()?
+        cm.chunks.push(Chunk {
+            id,
+            capacity,
+            used,
+            data,
+        })
+    }
+    cm
+}
+
+fn aose_dir(config: lealone.common.Config) -> str {
+    std.path.join(config.base_dir, "aose")
+}
+
+fn aose_write_chunk(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let slash = 0u64
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = i; found = true }
+    }
+    if found && slash > 0u64 {
+        let out = std.bytes.Bytes.with_capacity(slash)
+        for i in 0..slash { out.push_byte(path.byte(i)) }
+        let parent = std.bytes.to_str(out.view_of()) ?? ""
+        fs_make_dir(parent)?
+    }
+    fs_write_bytes(path, bytes.view_of())?
+}
+
+fn aose_root_leaf() -> NativeRowLeafPage {
+    let lp = NativeRowLeafPage.new()
+    lp.keys.push(1i64)
+    let row: Vec<NativeValue> = Vec.new()
+    row.push(NativeValue.Int(1i32))
+    row.push(NativeValue.Int(0i32))
+    row.push(NativeValue.Text("AOSE_DB_ROOT".clone()))
+    lp.rows.push(row)
+    lp
+}
+
+fn aose_catalog_leaf(s: AOStorage) -> NativeRowLeafPage {
+    let lp = NativeRowLeafPage.new()
+    for i in 0..s.map_names.len() {
+        lp.keys.push(i.to_i64())
+        let row: Vec<NativeValue> = Vec.new()
+        row.push(NativeValue.Int(i.to_i32()))
+        row.push(NativeValue.Int(1i32))
+        row.push(NativeValue.Text(s.map_names[i].clone()))
+        lp.rows.push(row)
+    }
+    lp
+}
+
+fn aose_write_root_and_catalog(s: AOStorage, dir: str) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let root_raw = encode_row_map_chunk_bytes(aose_root_leaf(), 2u32)
+    aose_write_chunk(std.path.join(dir.clone(), "db_0/t_0_0/c_2_2.db".clone()), root_raw)?
+    let meta_raw = encode_row_map_chunk_bytes(aose_catalog_leaf(s), 2u32)
+    aose_write_chunk(std.path.join(dir.clone(), "db_1/t_1_0/c_2_2.db".clone()), meta_raw)?
+}
+
+fn aose_map_dir_name(map_id: u64, name: str) -> str {
+    let slot = map_id + 8u64
+    if name.starts_with("index-".clone()) { "db_1/i_1_${slot}" }
+    else { "db_1/t_1_${slot}" }
+}
+
+fn aose_value_to_native(v: lealone.common.Value) -> NativeValue {
+    match v {
+        lealone.common.Value.Null => NativeValue.Null,
+        lealone.common.Value.Bool(b) => NativeValue.Bool(b),
+        lealone.common.Value.Int(x) => NativeValue.Long(x),
+        lealone.common.Value.Real(f) => NativeValue.Double(f),
+        lealone.common.Value.Decimal { digits, scale } => NativeValue.Decimal { digits: digits.clone(), scale },
+        lealone.common.Value.Text(s) => NativeValue.Text(s.clone()),
+        lealone.common.Value.Bytes(b) => NativeValue.Bytes(b.clone()),
+        lealone.common.Value.Enum { ordinal, .. } => NativeValue.Enum(ordinal),
+        lealone.common.Value.Array(inner) => {
+            let items: Vec<NativeValue> = Vec.with_capacity(inner.len())
+            for i in 0..inner.len() { items.push(aose_value_to_native(inner[i].clone())) }
+            NativeValue.Array(items)
+        },
+    }
+}
+
+fn aose_has_enum(v: lealone.common.Value) -> bool {
+    match v {
+        lealone.common.Value.Enum { .. } => true,
+        lealone.common.Value.Array(items) => {
+            for i in 0..items.len() {
+                if aose_has_enum(items[i].clone()) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn aose_record_enum_meta(
+    mut meta: Vec<NativeEnumMeta>,
+    path: Vec<u64>,
+    v: lealone.common.Value,
+) -> () {
+    match v {
+        lealone.common.Value.Enum { ordinal, label } => {
+            let found = false
+            for i in 0..meta.len() {
+                if meta[i].ordinal == ordinal && nbt_path_eq_pub(meta[i].path.clone(), path.clone()) {
+                    found = true
+                    if meta[i].label.len() == 0u64 { meta[i].label = label.clone() }
+                }
+            }
+            if !found { meta.push(NativeEnumMeta.new(path.clone(), ordinal, label)) }
+        },
+        lealone.common.Value.Array(items) => {
+            for i in 0..items.len() {
+                let np = path.clone()
+                np.push(i)
+                aose_record_enum_meta(mut meta, np, items[i].clone())
+            }
+        },
+        _ => {},
+    }
+}
+
+fn aose_enum_label(meta: Vec<NativeEnumMeta>, path: Vec<u64>, ordinal: i64) -> str {
+    for i in 0..meta.len() {
+        if meta[i].ordinal == ordinal && nbt_path_eq_pub(meta[i].path.clone(), path.clone()) {
+            return meta[i].label.clone()
+        }
+    }
+    "".clone()
+}
+
+fn aose_native_to_value(
+    meta: Vec<NativeEnumMeta>,
+    path: Vec<u64>,
+    v: NativeValue,
+) -> lealone.common.Value {
+    match v {
+        NativeValue.Null => lealone.common.Value.Null,
+        NativeValue.Bool(b) => lealone.common.Value.Bool(b),
+        NativeValue.Int(x) => lealone.common.Value.Int(x.to_i64()),
+        NativeValue.Long(x) => lealone.common.Value.Int(x),
+        NativeValue.Float(x) => lealone.common.Value.Real(x.to_f64()),
+        NativeValue.Double(x) => lealone.common.Value.Real(x),
+        NativeValue.Decimal { digits, scale } => lealone.common.Value.Decimal { digits: digits.clone(), scale },
+        NativeValue.Text(s) => lealone.common.Value.Text(s.clone()),
+        NativeValue.Bytes(b) => lealone.common.Value.Bytes(b.clone()),
+        NativeValue.Enum(ordinal) => {
+            let label = aose_enum_label(meta.clone(), path.clone(), ordinal)
+            lealone.common.Value.Enum { ordinal, label }
+        },
+        NativeValue.Array(items) => {
+            let vals: Vec<lealone.common.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let np = path.clone()
+                np.push(i)
+                vals.push(aose_native_to_value(meta.clone(), np, items[i].clone()))
+            }
+            lealone.common.Value.Array(vals)
+        },
+    }
+}
+
+fn aose_native_to_value_plain(v: NativeValue) -> lealone.common.Value {
+    match v {
+        NativeValue.Null => lealone.common.Value.Null,
+        NativeValue.Bool(b) => lealone.common.Value.Bool(b),
+        NativeValue.Int(x) => lealone.common.Value.Int(x.to_i64()),
+        NativeValue.Long(x) => lealone.common.Value.Int(x),
+        NativeValue.Float(x) => lealone.common.Value.Real(x.to_f64()),
+        NativeValue.Double(x) => lealone.common.Value.Real(x),
+        NativeValue.Decimal { digits, scale } => lealone.common.Value.Decimal { digits: digits.clone(), scale },
+        NativeValue.Text(s) => lealone.common.Value.Text(s.clone()),
+        NativeValue.Bytes(b) => lealone.common.Value.Bytes(b.clone()),
+        NativeValue.Enum(ordinal) => lealone.common.Value.Enum { ordinal, label: "".clone() },
+        NativeValue.Array(items) => {
+            let vals: Vec<lealone.common.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { vals.push(aose_native_to_value_plain(items[i].clone())) }
+            lealone.common.Value.Array(vals)
+        },
+    }
+}
+
+fn aose_encode_map_chunk(map: BTreeMap<lealone.common.Value, lealone.common.Value>) -> (Vec<u8>, Vec<u8>) {
+    let entries = map.entries()
+    let leaf = NativeKeyValueLeafPage.new()
+    let meta: Vec<NativeEnumMeta> = Vec.new()
+    for i in 0..entries.len() {
+        let key = entries[i].0.clone()
+        let value = entries[i].1.clone()
+        leaf.keys.push(aose_value_to_native(key.clone()))
+        leaf.values.push(aose_value_to_native(value.clone()))
+        if aose_has_enum(key.clone()) {
+            let kpath: Vec<u64> = Vec.new()
+            kpath.push(0u64)
+            aose_record_enum_meta(mut meta, kpath, key.clone())
+        }
+        if aose_has_enum(value.clone()) {
+            let vpath: Vec<u64> = Vec.new()
+            vpath.push(1u64)
+            aose_record_enum_meta(mut meta, vpath, value.clone())
+        }
+    }
+    let chunk = encode_value_map_chunk_bytes(leaf, 2u32)
+    let cols = enum_meta_to_columns(meta)
+    let schema = encode_native_column_meta(cols)
+    (chunk, schema)
+}
+
+fn aose_load_map_chunk(
+    mut map: BTreeMap<lealone.common.Value, lealone.common.Value>,
+    raw: Vec<u8>,
+    schema_raw: Vec<u8>,
+) fails { lealone.common.DbError } {
+    let leaf = match decode_value_map_chunk(raw) {
+        Option.Some(l) => l,
+        Option.None => fail lealone.common.corrupt("bad native AOStorage map chunk"),
+    }
+    let cols = match decode_native_column_meta(schema_raw) {
+        Option.Some(c) => c,
+        Option.None => fail lealone.common.corrupt("bad native AOStorage map schema"),
+    }
+    let meta = columns_to_enum_meta(cols)
+    let kpath: Vec<u64> = Vec.new()
+    kpath.push(0u64)
+    let vpath: Vec<u64> = Vec.new()
+    vpath.push(1u64)
+    if meta.len() == 0u64 {
+        for i in 0..leaf.keys.len() {
+            if i >= leaf.values.len() { break }
+            let key = aose_native_to_value_plain(leaf.keys[i].clone())
+            let value = aose_native_to_value_plain(leaf.values[i].clone())
+            let _ = map.put(move key, move value)
+        }
+        return ()
+    }
+    for i in 0..leaf.keys.len() {
+        if i >= leaf.values.len() { break }
+        let key = aose_native_to_value(meta.clone(), kpath.clone(), leaf.keys[i].clone())
+        let value = aose_native_to_value(meta.clone(), vpath.clone(), leaf.values[i].clone())
+        let _ = map.put(move key, move value)
+    }
+}
+
+fn aose_find_data_chunk(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return Option.None }
+    let best = ""
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        if entries[i].kind is std.sys.FileKind.File && nm.starts_with("c_".clone()) && nm.ends_with(".db".clone()) {
+            if best.len() == 0u64 || nm > best { best = nm }
+        }
+    }
+    if best.len() == 0u64 { Option.None } else { Option.Some(best) }
+}
+
+fn aose_load_native_layout(config: lealone.common.Config, dir: str) -> AOStorage needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let meta_path = std.path.join(dir.clone(), "db_1/t_1_0/c_2_2.db".clone())
+    let raw = fs_read_bytes(meta_path)?
+    let meta_leaf = match decode_row_map_chunk(raw) {
+        Option.Some(l) => l,
+        Option.None => fail lealone.common.corrupt("bad native AOStorage catalog chunk"),
+    }
+    let map_names: Vec<str> = Vec.new()
+    let map_ids: std.Map<str, u64> = std.Map.new()
+    let maps: Vec<BTreeMap<lealone.common.Value, lealone.common.Value>> = Vec.new()
+    for ri in 0..meta_leaf.rows.len() {
+        let row = meta_leaf.rows[ri].clone()
+        let id = if row.len() > 0u64 {
+            match row[0u64].clone() { NativeValue.Int(x) => x.to_u64(), NativeValue.Long(x) => x.to_u64(), _ => ri }
+        } else { ri }
+        let name = if row.len() > 2u64 {
+            match row[2u64].clone() { NativeValue.Text(t) => t, _ => "".clone() }
+        } else { "".clone() }
+        while maps.len() <= id {
+            map_names.push("".clone())
+            maps.push(BTreeMap.new<lealone.common.Value, lealone.common.Value>("".clone()))
+        }
+        map_names[id] = name.clone()
+        maps[id] = BTreeMap.new<lealone.common.Value, lealone.common.Value>(name.clone())
+        if name.len() > 0u64 { map_ids.insert(name.clone(), id) }
+    }
+    for id in 0..maps.len() {
+        let name = map_names[id].clone()
+        let p1 = std.path.join(dir.clone(), aose_map_dir_name(id, name.clone()))
+        let mut_rel = ""
+        let found_dir = ""
+        match aose_find_data_chunk(p1.clone()) {
+            Option.Some(nm) => { mut_rel = "${p1}/${nm}"; found_dir = p1.clone() },
+            Option.None => {
+                let alt = if name.starts_with("index-".clone()) {
+                    "db_1/t_1_${id + 8u64}"
+                } else {
+                    "db_1/i_1_${id + 8u64}"
+                }
+                let p2 = std.path.join(dir.clone(), alt)
+                match aose_find_data_chunk(p2.clone()) {
+                    Option.Some(nm) => { mut_rel = "${p2}/${nm}"; found_dir = p2.clone() },
+                    Option.None => {},
+                }
+            },
+        }
+        if mut_rel.len() > 0u64 {
+            let raw_map = fs_read_bytes(mut_rel)?
+            let schema_path = std.path.join(found_dir, "schema.meta".clone())
+            let schema_raw = if fs_exists(schema_path.clone())? { fs_read_bytes(schema_path)? } else { Vec.new() }
+            aose_load_map_chunk(mut maps[id], raw_map, schema_raw)?
+        }
+    }
+    AOStorage {
+        config: config.clone(),
+        storage_path: std.path.join(config.base_dir.clone(), "aose".clone()),
+        closed: false,
+        map_names,
+        map_ids,
+        maps,
+        closed_map_ids: Vec.new(),
+        chunks: ChunkManager.new(config.chunk_size),
+    }
+}
+
+pub fn AOStorage.save_catalog(s: AOStorage) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !s.config.persist { return }
+    let dir = aose_dir(s.config)
+    fs_make_dir(dir)?
+    aose_write_root_and_catalog(s, dir)?
+}
+
+pub fn AOStorage.save(s: AOStorage) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !s.config.persist { return }
+    let dir = aose_dir(s.config)
+    fs_make_dir(dir)?
+    // Write Java-style db_1/t_1_N or i_1_N NativeChunkFile map chunks first,
+    // then catalog metadata, then the db_0 root marker last (commit point).
+    for i in 0..s.maps.len() {
+        let name = if i < s.map_names.len() { s.map_names[i].clone() } else { "".clone() }
+        let (raw_map, raw_schema) = aose_encode_map_chunk(s.maps[i])
+        let map_dir = std.path.join(dir.clone(), aose_map_dir_name(i, name))
+        aose_write_chunk(std.path.join(map_dir.clone(), "c_2_2.db".clone()), raw_map)?
+        aose_write_chunk(std.path.join(map_dir, "schema.meta".clone()), raw_schema)?
+    }
+    aose_write_root_and_catalog(s, dir)?
+}
+
+pub fn AOStorage.open(config: lealone.common.Config) -> AOStorage needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !config.persist { return AOStorage.new(config) }
+    let dir = aose_dir(config.clone())
+    fs_make_dir(dir.clone())?
+    let native_meta = std.path.join(dir.clone(), "db_1/t_1_0/c_2_2.db".clone())
+    if fs_exists(native_meta)? {
+        return aose_load_native_layout(config, dir)?
+    }
+    AOStorage.new(config)
+}

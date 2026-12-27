@@ -1,0 +1,262 @@
+/// AOStorage-backed LOB stream storage (lobMap metadata + block-split lobData map).
+namespace lealone.aose;
+
+pub struct LobStreamStorage {
+    pub storage: AOStorage,
+    pub lob_map_id: u64,
+    pub lob_data_id: u64,
+    pub max_block_size: u64,
+    priv lengths: Vec<(i64, u64)>,
+    priv next_stream_id: i64,
+    priv next_lob_id: i64,
+}
+
+fn lob_block_key(stream_id: i64, block_idx: i64) -> lealone.common.Value {
+    let parts: Vec<lealone.common.Value> = Vec.new()
+    parts.push(lealone.common.Value.Int(stream_id))
+    parts.push(lealone.common.Value.Int(block_idx))
+    lealone.common.Value.Array(parts)
+}
+
+fn lob_meta_value(stream_id: i64, table_id: i64) -> lealone.common.Value {
+    let parts: Vec<lealone.common.Value> = Vec.new()
+    parts.push(lealone.common.Value.Int(stream_id))
+    parts.push(lealone.common.Value.Int(table_id))
+    lealone.common.Value.Array(parts)
+}
+
+fn lob_meta_parts(v: lealone.common.Value) -> Option<(i64, i64)> {
+    match v {
+        lealone.common.Value.Array(parts) => {
+            if parts.len() < 2u64 { return Option.None }
+            let sid = match parts[0u64].clone() {
+                lealone.common.Value.Int(i) => i,
+                _ => return Option.None,
+            }
+            let tid = match parts[1u64].clone() {
+                lealone.common.Value.Int(i) => i,
+                _ => return Option.None,
+            }
+            Option.Some((sid, tid))
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn LobStreamStorage.new(config: lealone.common.Config) -> LobStreamStorage {
+    let storage = AOStorage.new(config)
+    let lob_map_id = storage.open_map("lobMap".clone())
+    let lob_data_id = storage.open_map("lobData".clone())
+    LobStreamStorage {
+        storage,
+        lob_map_id,
+        lob_data_id,
+        max_block_size: 4096u64,
+        lengths: Vec.new(),
+        next_stream_id: 1i64,
+        next_lob_id: 1i64,
+    }
+}
+
+pub fn LobStreamStorage.set_max_block_size(mut ls: LobStreamStorage, n: u64) -> () {
+    ls.max_block_size = if n == 0u64 { 1u64 } else { n }
+}
+
+pub fn LobStreamStorage.is_empty(ls: LobStreamStorage) -> bool {
+    ls.lengths.len() == 0u64
+}
+
+pub fn LobStreamStorage.block_count(ls: LobStreamStorage, stream_id: i64) -> Option<u64> {
+    for i in 0..ls.lengths.len() {
+        if ls.lengths[i].0 == stream_id {
+            let len = ls.lengths[i].1
+            let bs = if ls.max_block_size == 0u64 { 1u64 } else { ls.max_block_size }
+            return Option.Some(if len == 0u64 { 1u64 } else { (len + bs - 1u64) / bs })
+        }
+    }
+    Option.None
+}
+
+fn lob_store_stream(mut ls: LobStreamStorage, data: Vec<u8>) -> i64 fails { lealone.common.DbError } {
+    let sid = ls.next_stream_id
+    ls.next_stream_id += 1i64
+    let bs = if ls.max_block_size == 0u64 { 1u64 } else { ls.max_block_size }
+    let count = if data.len() == 0u64 { 1u64 } else { (data.len() + bs - 1u64) / bs }
+    for bi in 0..count {
+        let start = bi * bs
+        let end = if start + bs > data.len() { data.len() } else { start + bs }
+        let chunk: Vec<u8> = Vec.with_capacity(end - start)
+        for j in start..end { chunk.push(data[j]) }
+        let key = lob_block_key(sid, bi.to_i64())
+        AOStorage.put(mut ls.storage, ls.lob_data_id, key, lealone.common.Value.Bytes(chunk))?
+    }
+    ls.lengths.push((sid, data.len()))
+    sid
+}
+
+fn lob_remove_stream(mut ls: LobStreamStorage, stream_id: i64) -> () fails { lealone.common.DbError } {
+    let bs = if ls.max_block_size == 0u64 { 1u64 } else { ls.max_block_size }
+    let mut_len = 0u64
+    let mut_found = false
+    let kept: Vec<(i64, u64)> = Vec.new()
+    for i in 0..ls.lengths.len() {
+        if ls.lengths[i].0 == stream_id {
+            mut_len = ls.lengths[i].1
+            mut_found = true
+        } else {
+            kept.push(ls.lengths[i].clone())
+        }
+    }
+    if mut_found {
+        ls.lengths = kept
+        let count = if mut_len == 0u64 { 1u64 } else { (mut_len + bs - 1u64) / bs }
+        for bi in 0..count {
+            let key = lob_block_key(stream_id, bi.to_i64())
+            let _ = AOStorage.remove(mut ls.storage, ls.lob_data_id, key)?
+        }
+    }
+}
+
+pub fn LobStreamStorage.create_blob(
+    mut ls: LobStreamStorage,
+    data: Vec<u8>,
+    max_length: i64,
+) -> lealone.db.value.ValueLob fails { lealone.common.DbError } {
+    let _ = max_length
+    let len = data.len().to_i64()
+    let sid = lob_store_stream(mut ls, data)?
+    let lob_id = ls.next_lob_id
+    ls.next_lob_id += 1i64
+    let table_id = -2i64
+    AOStorage.put(
+        mut ls.storage,
+        ls.lob_map_id,
+        lealone.common.Value.Int(lob_id),
+        lob_meta_value(sid, table_id),
+    )?
+    lealone.db.value.ValueLob.create(
+        lealone.db.value.LobKind.Blob, true, table_id, lob_id, Option.None, len)
+}
+
+pub fn LobStreamStorage.create_clob(
+    mut ls: LobStreamStorage,
+    text: str,
+    max_length: i64,
+) -> lealone.db.value.ValueLob fails { lealone.common.DbError } {
+    let _ = max_length
+    let data: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0..text.len() { data.push(text.byte(i)) }
+    let sid = lob_store_stream(mut ls, data)?
+    let lob_id = ls.next_lob_id
+    ls.next_lob_id += 1i64
+    let table_id = -2i64
+    AOStorage.put(
+        mut ls.storage,
+        ls.lob_map_id,
+        lealone.common.Value.Int(lob_id),
+        lob_meta_value(sid, table_id),
+    )?
+    lealone.db.value.ValueLob.create(
+        lealone.db.value.LobKind.Clob, true, table_id, lob_id, Option.None, text.len().to_i64())
+}
+
+pub fn LobStreamStorage.get_input_stream(
+    ls: LobStreamStorage,
+    lob: lealone.db.value.ValueLob,
+) -> Vec<u8> fails { lealone.common.DbError } {
+    let meta = match AOStorage.get(ls.storage, ls.lob_map_id, lealone.common.Value.Int(lob.lob_id))? {
+        Option.Some(v) => v,
+        Option.None => fail lealone.common.general("Lob not found: ${lob.lob_id}"),
+    }
+    let (sid, _tid) = match lob_meta_parts(meta) {
+        Option.Some(x) => x,
+        Option.None => fail lealone.common.general("invalid lob metadata: ${lob.lob_id}"),
+    }
+    let mut_len = 0u64
+    let mut_found = false
+    for i in 0..ls.lengths.len() {
+        if ls.lengths[i].0 == sid {
+            mut_len = ls.lengths[i].1
+            mut_found = true
+        }
+    }
+    if !mut_found { fail lealone.common.not_found("lob stream not found: ${sid}") }
+    let out: Vec<u8> = Vec.with_capacity(mut_len)
+    let bs = if ls.max_block_size == 0u64 { 1u64 } else { ls.max_block_size }
+    let count = if mut_len == 0u64 { 1u64 } else { (mut_len + bs - 1u64) / bs }
+    for bi in 0..count {
+        let key = lob_block_key(sid, bi.to_i64())
+        match AOStorage.get(ls.storage, ls.lob_data_id, key)? {
+            Option.Some(v) => match v {
+                lealone.common.Value.Bytes(b) => {
+                    for j in 0..b.len() { out.push(b[j]) }
+                },
+                _ => fail lealone.common.corrupt("invalid lob block: ${sid}/${bi}"),
+            },
+            Option.None => fail lealone.common.corrupt("lob block missing: ${sid}/${bi}"),
+        }
+    }
+    out
+}
+
+pub fn LobStreamStorage.set_table(
+    mut ls: LobStreamStorage,
+    lob: lealone.db.value.ValueLob,
+    table_id: i64,
+) -> () fails { lealone.common.DbError } {
+    let key = lealone.common.Value.Int(lob.lob_id)
+    let meta = match AOStorage.get(ls.storage, ls.lob_map_id, key.clone())? {
+        Option.Some(v) => v,
+        Option.None => fail lealone.common.not_found("lob not found: ${lob.lob_id}"),
+    }
+    let (sid, _tid) = match lob_meta_parts(meta) {
+        Option.Some(x) => x,
+        Option.None => fail lealone.common.corrupt("invalid lob metadata: ${lob.lob_id}"),
+    }
+    AOStorage.put(mut ls.storage, ls.lob_map_id, key, lob_meta_value(sid, table_id))?
+}
+
+pub fn LobStreamStorage.remove_lob(
+    mut ls: LobStreamStorage,
+    lob: lealone.db.value.ValueLob,
+) -> () fails { lealone.common.DbError } {
+    let key = lealone.common.Value.Int(lob.lob_id)
+    match AOStorage.remove(mut ls.storage, ls.lob_map_id, key)? {
+        Option.Some(meta) => match lob_meta_parts(meta) {
+            Option.Some((sid, _tid)) => lob_remove_stream(mut ls, sid)?,
+            Option.None => {},
+        },
+        Option.None => {},
+    }
+}
+
+pub fn LobStreamStorage.remove_all_for_table(
+    mut ls: LobStreamStorage,
+    table_id: i64,
+) -> () fails { lealone.common.DbError } {
+    let entries = AOStorage.entries(ls.storage, ls.lob_map_id)?
+    let remove_ids: Vec<i64> = Vec.new()
+    let remove_sids: Vec<i64> = Vec.new()
+    for i in 0..entries.len() {
+        let lob_id = match entries[i].0.clone() {
+            lealone.common.Value.Int(v) => v,
+            _ => -1i64,
+        }
+        if lob_id >= 0i64 {
+            match lob_meta_parts(entries[i].1.clone()) {
+                Option.Some((sid, tid)) => {
+                    if tid == table_id {
+                        remove_ids.push(lob_id)
+                        remove_sids.push(sid)
+                    }
+                },
+                Option.None => {},
+            }
+        }
+    }
+    for i in 0..remove_ids.len() {
+        let _ = AOStorage.remove(
+            mut ls.storage, ls.lob_map_id, lealone.common.Value.Int(remove_ids[i]))?
+        lob_remove_stream(mut ls, remove_sids[i])?
+    }
+}

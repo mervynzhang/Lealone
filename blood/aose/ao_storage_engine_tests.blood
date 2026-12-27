@@ -1,0 +1,26 @@
+namespace lealone.aose.tests;
+
+test "AOStorageEngineTest plugin builder path and lob storage" {
+    let r = lealone.db.PluginRegistry.with_defaults()
+    assert lealone.db.PluginRegistry.get_plugin(r, "StorageEngine".clone(), "AOSE".clone())
+        == Option.Some("AOStorageEngine".clone())
+
+    let se = lealone.aose.AOStorageEngine.new()
+    assert lealone.aose.AOStorageEngine.get_name(se.clone()) == "AOSE"
+
+    let builder = lealone.aose.AOStorageEngine.get_storage_builder(se.clone())
+    let s0 = lealone.aose.AOStorageBuilder.open_storage(builder.clone())
+    assert lealone.aose.AOStorage.get_storage_path(s0).len() == 0u64
+
+    let path = "/tmp/opencode/blood-aose-engine-test/aose/AOStorageEngineTest".clone()
+    lealone.aose.AOStorageBuilder.storage_path(mut builder, path.clone())
+    lealone.aose.AOStorageBuilder.page_size(mut builder, 1024u64)
+    lealone.aose.AOStorageBuilder.encryption_key(mut builder, "mykey".clone())
+    let storage = lealone.aose.AOStorageBuilder.open_storage(builder)
+    assert lealone.aose.AOStorage.get_storage_path(storage) == path
+
+    let lob = lealone.aose.AOStorageEngine.get_lob_storage(se, storage)
+    assert lealone.aose.LobStreamStorage.is_empty(lob)
+    lealone.aose.LobStreamStorage.set_max_block_size(mut lob, 512u64)
+    assert lealone.aose.LobStreamStorage.block_count(lob, 1i64) is .None
+}

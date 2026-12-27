@@ -1,0 +1,595 @@
+namespace lealone.sql.tests;
+
+priv fn bkt_zip_total(entries: Vec<lealone.sql.BackupZipEntry>) -> u64 {
+    let total = 0u64
+    for i in 0..entries.len() { total += entries[i].size }
+    total
+}
+
+priv fn bkt_zip_names(entries: Vec<lealone.sql.BackupZipEntry>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..entries.len() { out.push(entries[i].name.clone()) }
+    let n = out.len()
+    let i = 0u64
+    while i < n {
+        let j = 0u64
+        let lim = n - i
+        while j + 1u64 < lim {
+            if out[j] > out[j + 1u64] {
+                let tmp = out[j].clone()
+                out[j] = out[j + 1u64].clone()
+                out[j + 1u64] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bkt_names_line(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, names[i].clone())
+    }
+    out
+}
+
+priv fn bkt_file_size(path: str) -> u64 needs { std.sys.Fs } fails { lealone.common.DbError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    raw.len()
+}
+
+priv fn bkt_empty_chunk() -> lealone.aose.NativeChunkFile {
+    let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+    let removed: Vec<u64> = Vec.new()
+    let data: Vec<u8> = Vec.new()
+    lealone.aose.NativeChunkFile {
+        header: lealone.aose.NativeChunkHeader.new(),
+        pages,
+        removed_pages: removed,
+        data,
+    }
+}
+
+test "BackupManifestCrcTest manifest records size and crc32 for every entry" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-backup-crc-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("backup_crc", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table if not exists crc_test(id int primary key, v varchar(100))")?
+        lealone.sql.execute(mut db, mut s, "insert into crc_test select x, 'v'||x from system_range(1, 200)")?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT SYNC")?
+        let zip = std.path.join(dir.clone(), "full.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip}'")?
+
+        let entries = lealone.sql.backup_zip_read(zip.clone())?
+        let manifest_bytes: Option<Vec<u8>> = Option.None
+        let data_names: Vec<str> = Vec.new()
+        for i in 0..entries.len() {
+            if entries[i].name == "BACKUP.MANIFEST" {
+                manifest_bytes = Option.Some(entries[i].data.clone())
+            } else if lealone.sql.bp_ends_public(entries[i].name.clone(), "BACKUP.MANIFEST".clone()) {
+                // ignore other manifest-like names
+            } else {
+                data_names.push(entries[i].name.clone())
+            }
+        }
+        assert manifest_bytes is .Some(_)
+        let mb = match manifest_bytes {
+            Option.Some(b) => b,
+            Option.None => { assert false; let empty: Vec<u8> = Vec.new(); empty },
+        }
+        let m = lealone.sql.backup_manifest_parse(mb.view_of())?
+        assert m.type == "FULL"
+        assert data_names.len() > 0u64
+        for i in 0..data_names.len() {
+            let name = data_names[i].clone()
+            assert m.contains(name.clone())
+            match m.get_entry(name.clone()) {
+                Option.Some(e) => {
+                    assert e.size > 0u64
+                    assert e.crc32 != 0u64
+                    // header crc equals manifest entry crc
+                    for j in 0..entries.len() {
+                        if entries[j].name == name {
+                            assert entries[j].crc32 == e.crc32
+                            assert entries[j].size == e.size
+                        }
+                    }
+                },
+                Option.None => assert false,
+            }
+        }
+        assert m.id.len() == 64u64
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "BackupTest repeated backups new data and BackupRestoreCheck restore counts" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-backup-test-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("backup", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table if not exists backup_test(id int primary key, v varchar(100))")?
+        lealone.sql.execute(mut db, mut s, "insert into backup_test select x, 'v'||x from system_range(1, 100)")?
+        let r0 = lealone.sql.execute(mut db, mut s, "select count(*) from backup_test")?
+        assert lealone.common.Value.to_text(r0.rows[0].values[0].clone()) == "100"
+        let zip1 = std.path.join(dir.clone(), "backup1.zip".clone())
+        let zip2 = std.path.join(dir.clone(), "backup2.zip".clone())
+        let zip3 = std.path.join(dir.clone(), "backup3.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip1}'")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip2}'")?
+        lealone.sql.execute(mut db, mut s, "insert into backup_test select x, 'v'||x from system_range(101, 150)")?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip3}'")?
+
+        let z1 = lealone.sql.backup_zip_read(zip1.clone())?
+        let z2 = lealone.sql.backup_zip_read(zip2.clone())?
+        let z3 = lealone.sql.backup_zip_read(zip3.clone())?
+        let names1 = bkt_zip_names(z1.clone())
+        let names2 = bkt_zip_names(z2.clone())
+        assert bkt_names_line(names1.clone()) == bkt_names_line(names2.clone())
+        assert bkt_zip_total(z1.clone()) > 0u64
+        assert bkt_zip_total(z2.clone()) > 0u64
+        assert bkt_zip_total(z1.clone()) == bkt_zip_total(z2.clone())
+        assert bkt_zip_total(z3.clone()) > bkt_zip_total(z1.clone())
+        for i in 0..z2.len() { assert z2[i].size > 0u64 }
+
+        let iso2 = std.path.join(dir.clone(), "restore2".clone())
+        let iso3 = std.path.join(dir.clone(), "restore3".clone())
+        lealone.sql.backup_restore(zip2, iso2.clone())?
+        lealone.sql.backup_restore(zip3, iso3.clone())?
+        assert lealone.sql.BackupRestoreCheck.run(iso2.clone(), "backup".clone(), "select count(*) from backup_test".clone())? == "RESULT=100;"
+        assert lealone.sql.BackupRestoreCheck.run(iso3.clone(), "backup".clone(), "select count(*) from backup_test".clone())? == "RESULT=150;"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "IncrementalBackupTest incremental full chain restore" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-inc-backup-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("incbackup", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table if not exists big(id int primary key, v varchar(1000))")?
+        lealone.sql.execute(mut db, mut s, "insert into big select x, repeat('b', 500)||x from system_range(1, 20000)")?
+        lealone.sql.execute(mut db, mut s, "create table if not exists small(id int primary key, v varchar(200))")?
+        lealone.sql.execute(mut db, mut s, "insert into small select x, repeat('s', 100)||x from system_range(1, 100)")?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT SYNC")?
+        let full = std.path.join(dir.clone(), "full.zip".clone())
+        let inc = std.path.join(dir.clone(), "inc.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${full}'")?
+        lealone.sql.execute(mut db, mut s, "update small set v = 'updated'||id where id <= 50")?
+        lealone.sql.execute(mut db, mut s, "delete from small where id > 90")?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT SYNC")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc}' INCREMENTAL FROM '${full}'")?
+        let full_bytes = bkt_file_size(full.clone())?
+        let inc_bytes = bkt_file_size(inc.clone())?
+        assert inc_bytes * 2u64 < full_bytes
+        let fm = lealone.sql.backup_manifest_read(full.clone())?
+        let im = lealone.sql.backup_manifest_read(inc.clone())?
+        assert im.base_id == Option.Some(fm.id.clone())
+        assert im.is_incremental()
+        assert im.entries.len() < fm.entries.len()
+        for i in 0..im.deleted.len() { assert fm.contains(im.deleted[i].clone()) }
+        let iso = std.path.join(dir.clone(), "restore".clone())
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${full}' TO '${iso}'")?
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${inc}' TO '${iso}'")?
+        let check = lealone.sql.BackupRestoreCheck.run(
+            iso.clone(), "incbackup".clone(),
+            "select (select count(*) from big), (select sum(id) from big), (select count(*) from small), (select sum(id) from small)".clone(),
+        )?
+        assert check == "RESULT=20000,200010000,90,4095;"
+        for i in 0..im.deleted.len() {
+            let p = "${iso}/${im.deleted[i].clone()}"
+            let ex = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+            assert !ex
+        }
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "IncrementalBackupTest mass delete incremental" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir2 = "/tmp/opencode/blood-inc-mass-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir2.clone())?
+        let cfg2 = lealone.common.default_config().with_persistence(true).with_base_dir(dir2.clone())
+        let db2 = lealone.db.Database.open_persistent("incbackup2", cfg2)?
+        let s2 = db2.create_session()
+        lealone.sql.execute(mut db2, mut s2, "create table if not exists t(id int primary key, v varchar(200))")?
+        lealone.sql.execute(mut db2, mut s2, "insert into t select x, repeat('x', 100)||x from system_range(1, 40000)")?
+        lealone.sql.execute(mut db2, mut s2, "CHECKPOINT SYNC")?
+        let full2 = std.path.join(dir2.clone(), "full.zip".clone())
+        let inc2 = std.path.join(dir2.clone(), "inc.zip".clone())
+        lealone.sql.execute(mut db2, mut s2, "BACKUP TO '${full2}'")?
+        lealone.sql.execute(mut db2, mut s2, "delete from t where id > 1000")?
+        lealone.sql.execute(mut db2, mut s2, "CHECKPOINT SYNC")?
+        lealone.sql.execute(mut db2, mut s2, "BACKUP TO '${inc2}' INCREMENTAL FROM '${full2}'")?
+        let im2 = lealone.sql.backup_manifest_read(inc2.clone())?
+        assert im2.deleted.len() > 0u64
+        let iso2 = std.path.join(dir2.clone(), "restore".clone())
+        lealone.sql.execute(mut db2, mut s2, "RESTORE FROM '${full2}' TO '${iso2}'")?
+        lealone.sql.execute(mut db2, mut s2, "RESTORE FROM '${inc2}' TO '${iso2}'")?
+        let check2 = lealone.sql.BackupRestoreCheck.run(iso2.clone(), "incbackup2".clone(), "select count(*), sum(id) from t".clone())?
+        assert check2 == "RESULT=1000,500500;"
+        for i in 0..im2.deleted.len() {
+            let p = "${iso2}/${im2.deleted[i].clone()}"
+            let ex = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+            assert !ex
+        }
+        db2.close_session(mut s2)
+        db2.close()
+    }
+}
+
+test "IncrementalBackupTest LAST DATE rejected without package" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir3 = "/tmp/opencode/blood-inc-lastdate-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir3.clone())?
+        let cfg3 = lealone.common.default_config().with_persistence(true).with_base_dir(dir3.clone())
+        let db3 = lealone.db.Database.open_persistent("incbackup3", cfg3)?
+        let s3 = db3.create_session()
+        lealone.sql.execute(mut db3, mut s3, "create table if not exists t(id int primary key)")?
+        lealone.sql.execute(mut db3, mut s3, "insert into t select x from system_range(1, 10)")?
+        let ld = std.path.join(dir3.clone(), "ld.zip".clone())
+        let msg = try {
+            let _ = lealone.sql.execute(mut db3, mut s3, "BACKUP TO '${ld}' LAST DATE '2020-01-01'")?
+            "".clone()
+        } catch { e => lealone.common.DbError.message(e) }
+        assert msg.contains("INCREMENTAL FROM")
+        let exists = try { std.sys.Fs.exists(ld.clone())? } catch { std.sys.IoError { .. } => false }
+        assert !exists
+        db3.close_session(mut s3)
+        db3.close()
+    }
+}
+
+test "Backup native AOSE db_N chunk layout decode and restore" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-backup-native-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("native_backup", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table if not exists native_bt(id int primary key, v varchar(50))")?
+        lealone.sql.execute(mut db, mut s, "insert into native_bt values (1, 'one'), (2, 'two'), (3, 'three')")?
+        lealone.sql.execute(mut db, mut s, "create index if not exists native_bt_v_idx on native_bt(v)")?
+        let zip = std.path.join(dir.clone(), "native.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip}'")?
+
+        let entries = lealone.sql.backup_zip_read(zip.clone())?
+        let has_root = false
+        let has_meta = false
+        let has_data = false
+        let has_index = false
+        let meta_create = false
+        let meta_index = false
+        let data_rows = 0u64
+        for i in 0..entries.len() {
+            let nm = entries[i].name.clone()
+            if nm == "db_0/t_0_0/c_2_2.db" {
+                has_root = true
+                match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                    Option.Some(leaf) => assert leaf.keys.len() > 0u64,
+                    Option.None => assert false,
+                }
+            } else if nm == "db_1/t_1_0/c_2_2.db" {
+                has_meta = true
+                match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                    Option.Some(leaf) => {
+                        for ri in 0..leaf.rows.len() {
+                            let row = leaf.rows[ri].clone()
+                            if row.len() >= 3u64 {
+                                match row[2u64].clone() {
+                                    lealone.aose.NativeValue.Text(txt) => {
+                                        if txt.contains("CREATE CACHED TABLE PUBLIC.native_bt".clone()) { meta_create = true }
+                                        if txt.contains("CREATE INDEX PUBLIC.native_bt_v_idx".clone()) { meta_index = true }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                    },
+                    Option.None => assert false,
+                }
+            } else if nm.starts_with("db_1/t_1_".clone()) && !nm.starts_with("db_1/t_1_0/".clone()) {
+                has_data = true
+                match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                    Option.Some(leaf) => {
+                        assert leaf.keys.len() == 3u64
+                        data_rows += leaf.keys.len()
+                    },
+                    Option.None => assert false,
+                }
+            } else if nm.starts_with("db_1/i_1_".clone()) {
+                has_index = true
+                match lealone.aose.decode_index_map_chunk(entries[i].data.clone()) {
+                    Option.Some(leaf) => assert leaf.entries.len() == 3u64,
+                    Option.None => assert false,
+                }
+            }
+        }
+        assert has_root && has_meta && has_data && has_index
+        assert meta_create && meta_index
+        assert data_rows == 3u64
+
+        let iso = std.path.join(dir.clone(), "iso".clone())
+        lealone.sql.backup_restore(zip.clone(), iso.clone())?
+        // Restored directory is the Java-native db_0/db_N chunk layout and decodes directly.
+        let raw = std.sys.Fs.read("${iso}/db_1/t_1_0/c_2_2.db".clone())?
+        match lealone.aose.NativeChunkFile.decode(raw) {
+            Option.Some(chunk) => assert chunk.header.id == 2u32 && chunk.pages.len() == 1u64,
+            Option.None => assert false,
+        }
+        assert lealone.sql.BackupRestoreCheck.run(iso.clone(), "native_backup".clone(), "select count(*), sum(id) from native_bt".clone())? == "RESULT=3,6;"
+        assert lealone.sql.BackupRestoreCheck.run(iso.clone(), "native_backup".clone(), "select count(*) from native_bt where v = 'two'".clone())? == "RESULT=1;"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+
+test "Backup native AOSE enum typed ordinal column metadata and restore" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-backup-enum-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("native_enum_backup", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table ne(id int primary key, mood ENUM('sad','ok','happy'))")?
+        lealone.sql.execute(mut db, mut s, "create index ne_mood_idx on ne(mood)")?
+        lealone.sql.execute(mut db, mut s, "insert into ne values (1, 'ok'), (2, 'happy'), (3, 'sad')")?
+        let zip = std.path.join(dir.clone(), "native_enum.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip}'")?
+        let entries = lealone.sql.backup_zip_read(zip.clone())?
+        let found_table = false
+        let found_chunk = false
+        let meta_sql = false
+        let meta_alt = false
+        let enum_rows = 0u64
+        for i in 0..entries.len() {
+            let nm = entries[i].name.clone()
+            if nm == "db_1/t_1_0/c_2_2.db" {
+                match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                    Option.Some(leaf) => {
+                        for ri in 0..leaf.rows.len() {
+                            let row = leaf.rows[ri].clone()
+                            if row.len() >= 3u64 {
+                                match row[2u64].clone() {
+                                    lealone.aose.NativeValue.Text(txt) => {
+                                        if txt.contains("ENUM('sad','ok','happy')".clone()) { meta_sql = true }
+                                        if txt.contains("CREATE INDEX PUBLIC.ne_mood_idx".clone()) { meta_alt = true }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                    },
+                    Option.None => assert false,
+                }
+            } else if nm.starts_with("db_1/t_1_".clone()) && !nm.starts_with("db_1/t_1_0/".clone()) {
+                found_table = true
+                match lealone.aose.decode_row_map_chunk(entries[i].data.clone()) {
+                    Option.Some(leaf) => {
+                        if leaf.keys.len() == 3u64 {
+                            found_chunk = true
+                            enum_rows += leaf.keys.len()
+                            let ords: Vec<i64> = Vec.new()
+                            for ri in 0..leaf.rows.len() {
+                                match leaf.rows[ri][1u64].clone() {
+                                    lealone.aose.NativeValue.Enum(ord) => ords.push(ord),
+                                    _ => assert false,
+                                }
+                            }
+                            assert ords.len() == 3u64
+                            assert ords[0u64] == 2i64 && ords[1u64] == 3i64 && ords[2u64] == 1i64
+
+                        }
+                    },
+                    Option.None => assert false,
+                }
+            }
+        }
+        assert found_table && found_chunk && enum_rows == 3u64
+        assert meta_sql && meta_alt
+        let iso = std.path.join(dir.clone(), "iso".clone())
+        lealone.sql.backup_restore(zip, iso.clone())?
+        assert lealone.sql.BackupRestoreCheck.run(iso.clone(), "native_enum_backup".clone(), "select mood from ne where id = 2".clone())? == "RESULT=happy;"
+        assert lealone.sql.BackupRestoreCheck.run(iso.clone(), "native_enum_backup".clone(), "select id from ne where mood = 'happy'".clone())? == "RESULT=2;"
+        assert lealone.sql.BackupRestoreCheck.run(iso, "native_enum_backup".clone(), "select cast(mood as int) from ne where id = 3".clone())? == "RESULT=1;"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "Backup native AOSE multi-page BTree chunk layout" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-backup-multipage-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("multipage_backup", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table if not exists mp(id int primary key, v varchar(100))")?
+        lealone.sql.execute(mut db, mut s, "insert into mp select x, 'v'||x from system_range(1, 200)")?
+        lealone.sql.execute(mut db, mut s, "create index if not exists mp_v_idx on mp(v)")?
+        let zip = std.path.join(dir.clone(), "mp.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${zip}'")?
+
+        let entries = lealone.sql.backup_zip_read(zip.clone())?
+        let row_chunk: Option<lealone.sql.BackupZipEntry> = Option.None
+        let idx_chunk: Option<lealone.sql.BackupZipEntry> = Option.None
+        for i in 0..entries.len() {
+            let nm = entries[i].name.clone()
+            if nm.starts_with("db_1/t_1_".clone()) && !nm.starts_with("db_1/t_1_0/".clone()) {
+                row_chunk = Option.Some(entries[i].clone())
+            } else if nm.starts_with("db_1/i_1_".clone()) {
+                idx_chunk = Option.Some(entries[i].clone())
+            }
+        }
+        assert row_chunk is .Some(_) && idx_chunk is .Some(_)
+        let rc = match row_chunk { Option.Some(e) => e, Option.None => { assert false; entries[0u64].clone() } }
+        let ic = match idx_chunk { Option.Some(e) => e, Option.None => { assert false; entries[0u64].clone() } }
+
+        let rf = match lealone.aose.NativeChunkFile.decode(rc.data.clone()) {
+            Option.Some(f) => f,
+            Option.None => { assert false; bkt_empty_chunk() },
+        }
+        // 200 rows split into 4 leaf pages of 64 entries plus 1 node root page.
+        assert rf.header.map_size == 200i64
+        assert rf.pages.len() == 5u64
+        let root_pos = rf.header.root_page_pos.to_u64()
+        assert lealone.aose.page_type(root_pos) == 1u32 && lealone.aose.page_offset(root_pos) == 0u32
+        let root_bytes = match rf.clone().page_bytes(root_pos) { Option.Some(b) => b, Option.None => { assert false; let empty: Vec<u8> = Vec.new(); empty } }
+        let node = lealone.aose.decode_primary_node_page(root_bytes, lealone.aose.page_chunk_id(root_pos), 0u32, 2u32)?
+        assert node.children.len() == 4u64 && node.keys.len() == 3u64
+        assert node.keys[0] == 64i64 && node.keys[1] == 128i64 && node.keys[2] == 192i64
+        let leaf_rows = 0u64
+        for i in 0..node.children.len() {
+            let cp = node.children[i]
+            assert lealone.aose.page_type(cp) == 0u32
+            let cb = match rf.clone().page_bytes(cp) { Option.Some(b) => b, Option.None => { assert false; let empty: Vec<u8> = Vec.new(); empty } }
+            let leaf = lealone.aose.decode_primary_row_leaf_page(
+                cb, lealone.aose.page_chunk_id(cp), lealone.aose.page_offset(cp), 2u32,
+            )?
+            leaf_rows += leaf.keys.len()
+        }
+        assert leaf_rows == 200u64
+        let all = match lealone.aose.decode_row_map_chunk(rc.data.clone()) {
+            Option.Some(l) => l,
+            Option.None => { assert false; lealone.aose.NativeRowLeafPage.new() },
+        }
+        assert all.keys.len() == 200u64 && all.keys[0] == 1i64 && all.keys[199] == 200i64
+
+        let ifile = match lealone.aose.NativeChunkFile.decode(ic.data.clone()) {
+            Option.Some(f) => f,
+            Option.None => { assert false; bkt_empty_chunk() },
+        }
+        assert ifile.header.map_size == 200i64 && ifile.pages.len() == 5u64
+        let iroot = ifile.header.root_page_pos.to_u64()
+        assert lealone.aose.page_type(iroot) == 1u32
+        let idx = match lealone.aose.decode_index_map_chunk(ic.data.clone()) {
+            Option.Some(l) => l,
+            Option.None => { assert false; lealone.aose.NativeIndexLeafPage.new() },
+        }
+        assert idx.entries.len() == 200u64
+
+        let iso = std.path.join(dir.clone(), "restore".clone())
+        lealone.sql.backup_restore(zip, iso.clone())?
+        // Restore leaves only the Java-native chunk layout; open_persistent loads it directly.
+        let portable = "${iso}/lealone-portable.sql"
+        let has_portable = try { std.sys.Fs.exists(portable.clone())? } catch { std.sys.IoError { .. } => false }
+        assert !has_portable
+        assert std.sys.Fs.exists("${iso}/db_1/t_1_0/c_2_2.db".clone())?
+        assert lealone.sql.BackupRestoreCheck.run(iso, "multipage_backup".clone(), "select count(*), sum(id) from mp".clone())? == "RESULT=200,20100;"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "IncrementalBackupTest java chunk id allocator sequential rotation and delete list" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-alloc-backup-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir.clone())
+        let db = lealone.db.Database.open_persistent("allocbackup", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "create table if not exists alloc1(id int primary key, v varchar(100))")?
+        lealone.sql.execute(mut db, mut s, "insert into alloc1 select x, 'a'||x from system_range(1, 20)")?
+        lealone.sql.execute(mut db, mut s, "create index if not exists alloc1_v_idx on alloc1(v)")?
+        lealone.sql.execute(mut db, mut s, "create table if not exists alloc2(id int primary key, v varchar(100))")?
+        lealone.sql.execute(mut db, mut s, "insert into alloc2 select x, 'b'||x from system_range(1, 20)")?
+
+        let full = std.path.join(dir.clone(), "full.zip".clone())
+        let inc0 = std.path.join(dir.clone(), "inc0.zip".clone())
+        let inc1 = std.path.join(dir.clone(), "inc1.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${full}'")?
+        let fm = lealone.sql.backup_manifest_read(full.clone())?
+
+        // Full backup allocates sequential chunk ids starting at 3; root/meta stay c_2_2.db.
+        let data_ids: Vec<i64> = Vec.new()
+        let index_count = 0u64
+        for i in 0..fm.entries.len() {
+            let e = fm.entries[i].clone()
+            if e.name == "db_0/t_0_0/c_2_2.db" || e.name == "db_1/t_1_0/c_2_2.db" {
+                assert e.chunk_id == 2i64 && e.sequence == 2i64
+            } else if e.name.starts_with("db_1/i_1_".clone()) {
+                index_count += 1u64
+                data_ids.push(e.chunk_id)
+                assert e.name.ends_with("/c_2_${e.chunk_id}.db".clone())
+            } else if e.name.starts_with("db_1/t_1_".clone()) {
+                data_ids.push(e.chunk_id)
+                assert e.name.ends_with("/c_2_${e.chunk_id}.db".clone())
+            }
+            assert e.content_hash != 0u64
+        }
+        // 2 tables + 1 secondary index = ids 3,4,5 in allocation order.
+        assert index_count == 1u64 && data_ids.len() == 3u64
+        assert data_ids[0u64] == 3i64 && data_ids[1u64] == 4i64 && data_ids[2u64] == 5i64
+
+        // Unchanged incremental backup produces no changed entries and no DEL.
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc0}' INCREMENTAL FROM '${full}'")?
+        let im0 = lealone.sql.backup_manifest_read(inc0.clone())?
+        assert im0.is_incremental() && im0.base_id == Option.Some(fm.id.clone())
+        assert im0.entries.len() == 0u64 && im0.deleted.len() == 0u64
+
+        // Modify only alloc2: next allocator id is 6, old c_2_5.db rotates into DEL.
+        lealone.sql.execute(mut db, mut s, "update alloc2 set v = 'changed'||id where id <= 5")?
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc1}' INCREMENTAL FROM '${full}'")?
+        let im1 = lealone.sql.backup_manifest_read(inc1.clone())?
+        assert im1.is_incremental() && im1.base_id == Option.Some(fm.id.clone())
+        assert im1.entries.len() == 1u64
+        let changed = im1.entries[0u64].clone()
+        assert changed.chunk_id == 6i64
+        assert changed.name.starts_with("db_1/t_1_".clone()) && changed.name.ends_with("/c_2_6.db".clone())
+        assert changed.content_hash != 0u64
+        assert im1.deleted.len() == 1u64
+        assert im1.deleted[0u64].ends_with("/c_2_5.db".clone())
+        assert fm.contains(im1.deleted[0u64].clone())
+        for i in 0..fm.entries.len() {
+            let fname = fm.entries[i].name.clone()
+            if fname.ends_with("/c_2_3.db".clone()) || fname.starts_with("db_1/i_1_".clone()) {
+                assert !im1.contains(fname)
+            }
+        }
+
+        let iso = std.path.join(dir.clone(), "restore".clone())
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${full}' TO '${iso}'")?
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${inc1}' TO '${iso}'")?
+        assert lealone.sql.BackupRestoreCheck.run(iso.clone(), "allocbackup".clone(),
+            "select (select count(*) from alloc1), (select sum(id) from alloc1), (select count(*) from alloc2 where v like 'changed%')".clone())? == "RESULT=20,210,5;"
+        let old_p = "${iso}/${im1.deleted[0u64].clone()}"
+        let old_ex = try { std.sys.Fs.exists(old_p.clone())? } catch { std.sys.IoError { .. } => false }
+        assert !old_ex
+        assert std.sys.Fs.exists("${iso}/${changed.name}".clone())?
+
+        // Branch incremental from the same full base allocates a fresh id for a new table.
+        lealone.sql.execute(mut db, mut s, "create table if not exists alloc3(id int primary key)")?
+        lealone.sql.execute(mut db, mut s, "insert into alloc3 select x from system_range(1, 5)")?
+        let inc2 = std.path.join(dir.clone(), "inc2.zip".clone())
+        lealone.sql.execute(mut db, mut s, "BACKUP TO '${inc2}' INCREMENTAL FROM '${full}'")?
+        let im2 = lealone.sql.backup_manifest_read(inc2.clone())?
+        // alloc2 changed id6, new alloc3 id7, and metadata schema change stays fixed c_2_2.db.
+        let has7 = false
+        for i in 0..im2.entries.len() {
+            if im2.entries[i].chunk_id == 7i64 && im2.entries[i].name.ends_with("/c_2_7.db".clone()) { has7 = true }
+        }
+        assert has7
+        let iso2 = std.path.join(dir.clone(), "restore2".clone())
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${full}' TO '${iso2}'")?
+        lealone.sql.execute(mut db, mut s, "RESTORE FROM '${inc2}' TO '${iso2}'")?
+        assert lealone.sql.BackupRestoreCheck.run(iso2, "allocbackup".clone(),
+            "select (select count(*) from alloc1), (select count(*) from alloc2), (select count(*) from alloc3)".clone())? == "RESULT=20,20,5;"
+        db.close_session(mut s)
+        db.close()
+    }
+}

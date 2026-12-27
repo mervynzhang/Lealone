@@ -1,0 +1,249 @@
+namespace lealone.aose.tests;
+
+priv fn nct_hex_nibble(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10u64 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10u64 }
+    0u64
+}
+
+priv fn nct_hex_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2u64)
+    let i = 0u64
+    while i + 1u64 < s.len() {
+        let hi = nct_hex_nibble(s.byte(i))
+        let lo = nct_hex_nibble(s.byte(i + 1u64))
+        out.push(((hi << 4u64) | lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+priv fn nct_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn nct_vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn nct_md5_hex(raw: Vec<u8>) -> str {
+    let dig = std.crypto.md5(raw.view_of())
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16u64 {
+        let v = dig[i].to_u64()
+        out.push_byte(digits.byte((v >> 4u64) & 15u64))
+        out.push_byte(digits.byte(v & 15u64))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn nct_header_block(line: str) -> Vec<u8> {
+    let lb = nct_str_bytes(line)
+    let raw: Vec<u8> = Vec.with_capacity(8192u64)
+    for i in 0..lb.len() { raw.push(lb[i]) }
+    while raw.len() < 4096u64 { raw.push(0u8) }
+    for i in 0..lb.len() { raw.push(lb[i]) }
+    while raw.len() < 8192u64 { raw.push(0u8) }
+    raw
+}
+
+test "native Java chunk header fletcher32 decode encode and real fixture md5" {
+    let map_str = "id:2,rootPagePos:800000000,pageCount:1,sumOfPageLength:20,pagePositionAndLengthOffset:20,blockSize:1000,mapSize:2,mapMaxKey:2,format:2,removedPageOffset:2c,removedPageCount:0,lastTransactionId:12,lastRedoLogPos:201e,lastUnusedChunk:c_1_1.db"
+    let map_bytes = nct_str_bytes(map_str.clone())
+    assert lealone.aose.fletcher32(map_bytes.view_of()) == 0x4fc1_3172u32
+
+    let line = "${map_str},fletcher:4fc13172\n"
+    let raw = nct_header_block(line)
+    let decoded = match lealone.aose.NativeChunkHeader.decode(raw.clone()) {
+        .Some(h) => h,
+        .None => {
+            assert false
+            lealone.aose.NativeChunkHeader.new()
+        },
+    }
+    assert decoded.id == 2u32
+    assert decoded.root_page_pos == 0x8_0000_0000i64
+    assert decoded.page_count == 1u32
+    assert decoded.sum_of_page_length == 0x20i64
+    assert decoded.page_position_and_length_offset == 0x20u32
+    assert decoded.block_size == 4096u32
+    assert decoded.map_size == 2i64
+    match decoded.map_max_key {
+        .Some(v) => assert v == 2i64,
+        .None => assert false,
+    }
+    assert decoded.format_version == 2u32
+    assert decoded.removed_page_offset == 0x2cu32
+    assert decoded.removed_page_count == 0u32
+    assert decoded.last_transaction_id == 0x12i64
+    assert decoded.last_redo_log_pos == 0x201ei64
+    match decoded.last_unused_chunk {
+        .Some(v) => assert v == "c_1_1.db",
+        .None => assert false,
+    }
+    assert decoded.fletcher == 0x4fc1_3172u32
+    let reencoded = decoded.clone().encode()
+    assert nct_vec_eq(reencoded.clone(), raw.clone())
+
+    let page_data = nct_hex_bytes("00000020000022020001020441596107fc3f2004425962078240010000000000")
+    assert page_data.len() == 32u64
+    let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+    pages.push(lealone.aose.NativeChunkPageEntry.new(0x8_0000_0000u64, 32u32))
+    let removed: Vec<u64> = Vec.new()
+    let file = lealone.aose.NativeChunkFile.encode(decoded.clone(), page_data.clone(), pages.clone(), removed.clone())
+    assert file.len() == 8236u64
+    assert nct_md5_hex(file.clone()) == "8fb023075f6ff2489d307ea5dd2296e9"
+    let df = match lealone.aose.NativeChunkFile.decode(file.clone()) {
+        .Some(f) => f,
+        .None => {
+            assert false
+            lealone.aose.NativeChunkFile {
+                header: lealone.aose.NativeChunkHeader.new(),
+                pages: Vec.new(),
+                removed_pages: Vec.new(),
+                data: Vec.new(),
+            }
+        },
+    }
+    assert df.pages.len() == 1u64
+    assert df.pages[0].pos == 0x8_0000_0000u64
+    assert df.pages[0].length == 32u32
+    assert df.removed_pages.len() == 0u64
+    assert lealone.aose.page_chunk_id(df.pages[0].pos) == 2u32
+    assert lealone.aose.page_offset(df.pages[0].pos) == 0u32
+    assert lealone.aose.page_type(df.pages[0].pos) == 0u32
+    match df.clone().page_bytes(df.pages[0].pos) {
+        .Some(bytes) => assert nct_vec_eq(bytes, page_data.clone()),
+        .None => assert false,
+    }
+    assert lealone.aose.make_page_pos(2u32, 0u32, 0u32) == 0x8_0000_0000u64
+}
+
+test "native chunk encode decode negative hex and removed pages" {
+    let h = lealone.aose.NativeChunkHeader.new()
+    h.id = 7u32
+    h.root_page_pos = lealone.aose.make_page_pos(7u32, 3u32, 0u32).to_i64()
+    h.map_size = 4i64
+    h.map_max_key = Option.Some(-2i64)
+    h.last_transaction_id = -1i64
+    h.last_redo_log_pos = -2i64
+    h.last_unused_chunk = Option.Some("c_1_1.db".clone())
+    let hraw = h.encode()
+    let hdec = match lealone.aose.NativeChunkHeader.decode(hraw) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            lealone.aose.NativeChunkHeader.new()
+        },
+    }
+    assert hdec.id == 7u32
+    match hdec.map_max_key {
+        .Some(v) => assert v == -2i64,
+        .None => assert false,
+    }
+    assert hdec.last_transaction_id == -1i64
+    assert hdec.last_redo_log_pos == -2i64
+    match hdec.last_unused_chunk {
+        .Some(v) => assert v == "c_1_1.db",
+        .None => assert false,
+    }
+
+    let page_data = nct_str_bytes("abc".clone())
+    let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+    pages.push(lealone.aose.NativeChunkPageEntry.new(lealone.aose.make_page_pos(7u32, 0u32, 0u32), 3u32))
+    let removed: Vec<u64> = Vec.new()
+    removed.push(lealone.aose.make_page_pos(7u32, 100u32, 0u32))
+    let file = lealone.aose.NativeChunkFile.encode(hdec, page_data.clone(), pages.clone(), removed.clone())
+    assert file.len() == 8192u64 + 3u64 + 12u64 + 8u64
+    let df = match lealone.aose.NativeChunkFile.decode(file) {
+        .Some(f) => f,
+        .None => {
+            assert false
+            lealone.aose.NativeChunkFile {
+                header: lealone.aose.NativeChunkHeader.new(),
+                pages: Vec.new(),
+                removed_pages: Vec.new(),
+                data: Vec.new(),
+            }
+        },
+    }
+    assert df.header.page_count == 1u32
+    assert df.header.sum_of_page_length == 3i64
+    assert df.header.page_position_and_length_offset == 3u32
+    assert df.header.removed_page_offset == 15u32
+    assert df.header.removed_page_count == 1u32
+    assert df.removed_pages.len() == 1u64
+    assert df.removed_pages[0] == lealone.aose.make_page_pos(7u32, 100u32, 0u32)
+    match df.clone().page_bytes(df.pages[0].pos) {
+        .Some(b) => assert nct_vec_eq(b, page_data.clone()),
+        .None => assert false,
+    }
+}
+
+test "native chunk reads unmodified Java fixture byte-identically" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_t_8_8_c_2_2.db".clone())?
+        assert raw.len() == 8228u64
+        let f = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        assert f.header.id == 2u32
+        assert f.header.root_page_pos == 0x8_0000_0000i64
+        assert f.header.page_count == 1u32
+        assert f.header.sum_of_page_length == 0x18i64
+        assert f.header.map_size == 2i64
+        assert f.header.last_transaction_id == 0x1ci64
+        assert f.header.last_redo_log_pos == 0x2016i64
+        assert f.header.fletcher == 0x3c9_0b79u32
+        match f.header.last_unused_chunk {
+            .Some(v) => assert v == "c_1_1.db",
+            .None => assert false,
+        }
+        assert f.pages.len() == 1u64
+        assert f.pages[0].pos == 0x8_0000_0000u64
+        assert f.pages[0].length == 0x18u32
+        assert f.removed_pages.len() == 0u64
+        let page = match f.clone().page_bytes(f.pages[0].pos) {
+            .Some(p) => p,
+            .None => Vec.new(),
+        }
+        assert page.len() == 0x18u64
+        assert lealone.aose.fletcher32(nct_str_bytes("id:2,rootPagePos:800000000,pageCount:1,sumOfPageLength:18,pagePositionAndLengthOffset:18,blockSize:1000,mapSize:2,mapMaxKey:2,format:2,removedPageOffset:24,removedPageCount:0,lastTransactionId:1c,lastRedoLogPos:2016,lastUnusedChunk:c_1_1.db".clone()).view_of()) == 0x3c9_0b79u32
+
+        let reencoded = lealone.aose.NativeChunkFile.encode(f.header.clone(), page.clone(), f.pages.clone(), f.removed_pages.clone())
+        assert nct_vec_eq(reencoded.clone(), raw.clone())
+        assert nct_md5_hex(raw) == "dc8000923da1a2d9c11ec7951f629234"
+    }
+}
+
+test "PageUtils page position encoding matches Java PageUtilsTest" {
+    let chunk_id = 123u32
+    let offset = 2_147_483_646u32
+    let pos = lealone.aose.make_page_pos(chunk_id, offset, 0u32)
+    assert lealone.aose.page_chunk_id(pos) == chunk_id
+    assert lealone.aose.page_offset(pos) == offset
+    assert lealone.aose.page_type(pos) == 0u32
+    let node_pos = lealone.aose.make_page_pos(chunk_id, offset, 1u32)
+    assert lealone.aose.page_type(node_pos) == 1u32
+    let pos2 = lealone.aose.make_page_pos(2u32, 10u32, 1u32)
+    assert lealone.aose.page_chunk_id(pos2) == 2u32
+    assert lealone.aose.page_offset(pos2) == 10u32
+    assert lealone.aose.page_type(pos2) == 1u32
+}

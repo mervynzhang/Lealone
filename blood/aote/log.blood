@@ -1,0 +1,94 @@
+/// Redo log and checkpoint service bookkeeping. The Blood core keeps the log in memory and
+/// exposes the same record shape a file-backed implementation will write.
+namespace lealone.aote;
+
+@derive(std.Eq, std.Show)
+pub enum RedoOp {
+    Put {
+        map_id: u64,
+        key: lealone.common.Value,
+        value: lealone.common.Value,
+    },
+    Delete {
+        map_id: u64,
+        key: lealone.common.Value,
+    },
+}
+
+@derive(std.Eq, std.Show)
+pub struct RedoRecord {
+    pub log_id: u64,
+    pub tx_id: u64,
+    pub ops: Vec<RedoOp>,
+}
+
+pub struct RedoLog {
+    pub sync_type: str,
+    priv next_log_id: u64,
+    priv records: Vec<RedoRecord>,
+    pub sync_count: u64,
+}
+
+pub fn RedoLog.new(sync_type: str) -> RedoLog {
+    RedoLog {
+        sync_type: sync_type.clone(),
+        next_log_id: 1u64,
+        records: Vec.new(),
+        sync_count: 0u64,
+    }
+}
+
+pub fn RedoLog.append(mut log: RedoLog, tx_id: u64, move ops: Vec<RedoOp>) -> u64 {
+    let id = log.next_log_id
+    log.next_log_id += 1u64
+    log.records.push(RedoRecord { log_id: id, tx_id, ops })
+    id
+}
+
+pub fn RedoLog.sync(mut log: RedoLog) -> u64 {
+    log.sync_count += 1u64
+    log.next_log_id - 1u64
+}
+
+pub fn RedoLog.record_count(log: RedoLog) -> u64 {
+    log.records.len()
+}
+
+pub fn RedoLog.records(log: RedoLog) -> Vec<RedoRecord> {
+    let out: Vec<RedoRecord> = Vec.new()
+    let n = log.records.len()
+    for i in 0..n {
+        out.push(log.records[i].clone())
+    }
+    out
+}
+
+/// LogSyncService wrapper: counts records, flushes and checkpoints.
+pub struct LogSyncService {
+    pub log: RedoLog,
+    pub checkpoint_count: u64,
+    pub running: bool,
+}
+
+pub fn LogSyncService.new(sync_type: str) -> LogSyncService {
+    LogSyncService {
+        log: RedoLog.new(sync_type),
+        checkpoint_count: 0u64,
+        running: true,
+    }
+}
+
+pub fn LogSyncService.append(mut s: LogSyncService, tx_id: u64, move ops: Vec<RedoOp>) -> u64 {
+    s.log.append(tx_id, move ops)
+}
+
+pub fn LogSyncService.sync(mut s: LogSyncService) -> u64 {
+    s.log.sync()
+}
+
+pub fn LogSyncService.checkpoint(mut s: LogSyncService) -> u64 {
+    if !s.running { return 0u64 }
+    s.checkpoint_count += 1u64
+    s.log.sync()
+    s.checkpoint_count
+}

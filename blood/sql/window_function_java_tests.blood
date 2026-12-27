@@ -1,0 +1,420 @@
+namespace lealone.sql.tests;
+
+priv fn wf_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn wf_col_join(res: lealone.sql.QueryResult, col: u64) -> str {
+    let out = ""
+    for r in 0..res.rows.len() {
+        if r > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, wf_text(res.clone(), r, col))
+    }
+    out
+}
+
+priv fn wf_row_join(res: lealone.sql.QueryResult, row: u64) -> str {
+    let out = ""
+    for c in 0..res.rows[row].values.len() {
+        if c > 0u64 { std.text.push(mut out, "/") }
+        std.text.push(mut out, wf_text(res.clone(), row, c))
+    }
+    out
+}
+
+priv fn wf_rows_join(res: lealone.sql.QueryResult) -> str {
+    let out = ""
+    for r in 0..res.rows.len() {
+        if r > 0u64 { std.text.push(mut out, ";") }
+        std.text.push(mut out, wf_row_join(res.clone(), r))
+    }
+    out
+}
+
+priv fn wf_values_join(v: Vec<lealone.common.Value>) -> str {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, lealone.common.Value.to_text(v[i].clone()))
+    }
+    out
+}
+
+priv fn wf_row3(a: i64, b: i64, c: i64) -> lealone.db.Row {
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    vals.push(lealone.common.Value.Int(a))
+    vals.push(lealone.common.Value.Int(b))
+    vals.push(lealone.common.Value.Int(c))
+    lealone.db.Row.new(vals)
+}
+
+priv fn wf_init(mut db: lealone.db.Database, mut s: lealone.db.Session) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_t")?
+    lealone.sql.execute(mut db, mut s, "CREATE TABLE window_t(id int primary key, k int, v int)")?
+    lealone.sql.execute(mut db, mut s, "INSERT INTO window_t VALUES(1, 1, 10)")?
+    lealone.sql.execute(mut db, mut s, "INSERT INTO window_t VALUES(2, 1, 20)")?
+    lealone.sql.execute(mut db, mut s, "INSERT INTO window_t VALUES(3, 2, 10)")?
+    lealone.sql.execute(mut db, mut s, "INSERT INTO window_t VALUES(4, 2, 30)")?
+    lealone.sql.execute(mut db, mut s, "INSERT INTO window_t VALUES(5, 3, 40)")?
+    ()
+}
+
+priv fn wf_run_fail(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> (bool, str, i32) needs { std.sys.Clock,  std.sys.Fs } {
+    let failed = false
+    let msg = ""
+    let code = 0i32
+    try {
+        let _ = lealone.sql.execute(mut db, mut s, sql.clone())?
+    } catch {
+        e => {
+            failed = true
+            msg = lealone.common.DbError.message(e)
+            code = lealone.common.DbError.error_code(e)
+        },
+    }
+    (failed, msg, code)
+}
+
+priv fn wf_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn wf_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn wf_plan_select_columns(plan: str) -> i64 {
+    let from_pos = -1i64
+    for i in 0..plan.len() {
+        if i + 6u64 <= plan.len() && plan.byte(i) == '\n' && wf_slice(plan.clone(), i + 1u64, i + 5u64) == "FROM" {
+            if from_pos < 0i64 { from_pos = i.to_i64() }
+        }
+    }
+    let end = if from_pos >= 0i64 { from_pos.to_u64() } else { plan.len() }
+    let count = 0i64
+    let at_start = true
+    let indent = 0u64
+    for i in 0..end {
+        let b = plan.byte(i)
+        if at_start {
+            if b == ' ' { indent += 1u64 }
+            else {
+                if indent == 4u64 { count += 1i64 }
+                at_start = false
+            }
+        } else if b == '\n' {
+            at_start = true
+            indent = 0u64
+        }
+    }
+    count
+}
+
+test "WindowFunctionTest row number order by partition and empty window" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_1", lealone.common.default_config())
+        let s = db.create_session()
+        wf_init(mut db, mut s)?
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t")?, 0u64) == "1,2,3,4,5"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM window_t")?, 0u64) == "5,4,3,2,1"
+        let d = lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM window_t")?
+        assert d.rows.len() == 5u64
+        for i in 0..d.rows.len() {
+            let id = lealone.common.Value.as_i64(d.rows[i].values[0].clone())
+            let rn = lealone.common.Value.as_i64(d.rows[i].values[1].clone())
+            assert id == Option.Some((i + 1u64).to_i64())
+            assert rn == Option.Some((5i64 - i.to_i64()))
+        }
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY k) AS rn FROM window_t")?, 0u64) == "1,2,3,4,5"
+
+        let part = lealone.sql.execute(mut db, mut s, "SELECT k, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC) AS rn FROM window_t ORDER BY k, id")?
+        assert wf_rows_join(part) == "1/1/2;1/2/1;2/3/2;2/4/1;3/5/1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (PARTITION BY k, v ORDER BY id) AS rn FROM window_t")?, 0u64) == "1,1,1,1,1"
+        let one = lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM window_t WHERE k = 3")?
+        assert wf_col_join(one, 0u64) == "1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (PARTITION BY k) AS rn FROM window_t ORDER BY k, id")?, 0u64) == "1,2,1,2,1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER () AS rn FROM window_t")?, 0u64) == "1,2,3,4,5"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) OVER () AS c FROM window_t")?, 0u64) == "5,5,5,5,5"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT SUM(v) OVER () AS s FROM window_t")?, 0u64) == "110,110,110,110,110"
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_empty_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE window_empty_t(id int primary key, k int)")?
+        assert lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_empty_t")?.rows.len() == 0u64
+        assert lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM window_empty_t")?.rows.len() == 0u64
+        assert lealone.sql.execute(mut db, mut s, "SELECT id, COUNT(*) OVER () AS c FROM window_empty_t")?.rows.len() == 0u64
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_empty_t VALUES(1, 7)")?
+        let single = lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn, COUNT(*) OVER (PARTITION BY k) AS c FROM window_empty_t")?
+        assert wf_rows_join(single) == "1/1/1"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE window_empty_t")?
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WindowFunctionTest rank dense rank peers and null ordering" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_rank_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE window_rank_t(id int primary key, v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_rank_t VALUES(1, 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_rank_t VALUES(2, 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_rank_t VALUES(3, 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_rank_t VALUES(4, 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_rank_t VALUES(5, 30)")?
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT RANK() OVER (ORDER BY v) AS r FROM window_rank_t")?, 0u64) == "1,1,3,3,5"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT DENSE_RANK() OVER (ORDER BY v) AS r FROM window_rank_t")?, 0u64) == "1,1,2,2,3"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY v) AS r FROM window_rank_t")?, 0u64) == "1,2,3,4,5"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT RANK() OVER (PARTITION BY v ORDER BY v) AS r FROM window_rank_t")?, 0u64) == "1,1,1,1,1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT RANK() OVER (PARTITION BY v) AS r FROM window_rank_t")?, 0u64) == "1,1,1,1,1"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_rank_t VALUES(6, NULL)")?
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT RANK() OVER (ORDER BY v) AS r FROM window_rank_t")?, 0u64) == "1,1,3,3,5,6"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT RANK() OVER (ORDER BY v NULLS FIRST) AS r FROM window_rank_t")?, 0u64) == "2,2,4,4,6,1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT RANK() OVER (ORDER BY v DESC NULLS LAST) AS r FROM window_rank_t")?, 0u64) == "4,4,2,2,1,6"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE window_rank_t")?
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WindowFunctionTest aggregates count nulls multiple windows and expression args" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_3", lealone.common.default_config())
+        let s = db.create_session()
+        wf_init(mut db, mut s)?
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) OVER (PARTITION BY k) AS c FROM window_t ORDER BY id")?, 0u64) == "2,2,2,2,1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT SUM(v) OVER (PARTITION BY k) AS s FROM window_t ORDER BY id")?, 0u64) == "30,30,40,40,40"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT MIN(v) OVER (PARTITION BY k) AS m FROM window_t ORDER BY id")?, 0u64) == "10,10,10,10,40"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT MAX(v) OVER (PARTITION BY k) AS m FROM window_t ORDER BY id")?, 0u64) == "20,20,30,30,40"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT AVG(v) OVER (PARTITION BY k) AS a FROM window_t ORDER BY id")?, 0u64) == "15.0,15.0,20.0,20.0,40.0"
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_null_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE window_null_t(id int primary key, v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_null_t VALUES(1, 1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_null_t VALUES(2, NULL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_null_t VALUES(3, 3)")?
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) OVER () AS c FROM window_null_t")?, 0u64) == "3,3,3"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT COUNT(v) OVER () AS c FROM window_null_t")?, 0u64) == "2,2,2"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT SUM(v) OVER () AS s FROM window_null_t")?, 0u64) == "4,4,4"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE window_null_t")?
+
+        let multi = lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, COUNT(*) OVER (PARTITION BY k) AS c, SUM(v) OVER () AS s FROM window_t ORDER BY id")?
+        assert multi.rows.len() == 5u64
+        assert wf_text(multi.clone(), 0u64, 2u64) == "2" && wf_text(multi.clone(), 0u64, 3u64) == "110"
+        assert wf_text(multi.clone(), 4u64, 2u64) == "1"
+
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT MIN(v + 1) OVER () AS m FROM window_t")?, 0u64) == "11,11,11,11,11"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT MAX(v + 1) OVER () AS m FROM window_t")?, 0u64) == "41,41,41,41,41"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT AVG(v + 1) OVER () AS a FROM window_t")?, 0u64) == "23.0,23.0,23.0,23.0,23.0"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT SUM(v + 1) OVER (PARTITION BY k) AS s FROM window_t ORDER BY id")?, 0u64) == "32,32,42,42,41"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WindowFunctionTest pgjdbc get columns shape and plan recompile" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_4", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_pg_class")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_pg_attribute")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE window_pg_class(oid int primary key, relname varchar(20), relnamespace int default 2200, relkind varchar(2) default 'r')")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE window_pg_attribute(attrelid int, attnum int, attname varchar(20), attisdropped boolean)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_class(oid, relname) VALUES(1, 't1')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_class(oid, relname) VALUES(2, 't2')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_attribute VALUES(1, 1, 'a', false)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_attribute VALUES(1, 3, 'b', false)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_attribute VALUES(1, 5, 'c', true)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_attribute VALUES(2, 1, 'x', false)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_pg_attribute VALUES(2, 2, 'y', false)")?
+        let q1 = "SELECT c.relname, a.attname, row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum FROM window_pg_class c JOIN window_pg_attribute a ON (a.attrelid = c.oid) WHERE a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, attnum"
+        assert wf_rows_join(lealone.sql.execute(mut db, mut s, q1)?) == "t1/a/1;t1/b/2;t2/x/1;t2/y/2"
+
+        let q2 = "SELECT relname, attname, attnum FROM (SELECT c.relname, a.attname, row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, a.attnum AS raw_attnum FROM window_pg_class c JOIN window_pg_attribute a ON (a.attrelid = c.oid) WHERE a.attnum > 0 AND NOT a.attisdropped) c WHERE true AND attname LIKE ? ORDER BY relname, attnum"
+        let p: Vec<lealone.common.Value> = Vec.new()
+        p.push(lealone.common.Value.Text("%".clone()))
+        assert wf_rows_join(lealone.sql.execute_params(mut db, mut s, q2.clone(), p.clone())?) == "t1/a/1;t1/b/2;t2/x/1;t2/y/2"
+        assert wf_rows_join(lealone.sql.execute_params(mut db, mut s, q2.clone(), p.clone())?) == "t1/a/1;t1/b/2;t2/x/1;t2/y/2"
+
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS WINDOW_PG_CATALOG")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS WINDOW_PG_CATALOG.PG_NAMESPACE")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS WINDOW_PG_CATALOG.PG_ATTRDEF")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE WINDOW_PG_CATALOG.PG_NAMESPACE(OID INT PRIMARY KEY, NSPNAME VARCHAR(64))")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE WINDOW_PG_CATALOG.PG_ATTRDEF(ADRELID INT, ADNUM INT, ADBIN VARCHAR(64))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO WINDOW_PG_CATALOG.PG_NAMESPACE VALUES(2200, 'PUBLIC')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO WINDOW_PG_CATALOG.PG_ATTRDEF VALUES(1, 1, 'nextval')")?
+        let q3 = "SELECT nspname, relname, attname, attnum FROM (SELECT n.nspname, c.relname, a.attname, row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum) AS attnum, a.attnum AS raw_attnum, def.adbin AS adsrc FROM WINDOW_PG_CATALOG.PG_NAMESPACE n JOIN window_pg_class c ON (c.relnamespace = n.oid) JOIN window_pg_attribute a ON (a.attrelid = c.oid) LEFT JOIN WINDOW_PG_CATALOG.PG_ATTRDEF def ON (a.attrelid = def.adrelid AND a.attnum = def.adnum) WHERE c.relkind IN ('r','p','v','f','m') AND a.attnum > 0 AND NOT a.attisdropped) c WHERE true AND attname LIKE ? ORDER BY nspname, relname, attnum"
+        assert wf_rows_join(lealone.sql.execute_params(mut db, mut s, q3.clone(), p.clone())?) == "PUBLIC/t1/a/1;PUBLIC/t1/b/2;PUBLIC/t2/x/1;PUBLIC/t2/y/2"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE WINDOW_PG_CATALOG.PG_ATTRDEF")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE WINDOW_PG_CATALOG.PG_NAMESPACE")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE window_pg_attribute")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE window_pg_class")?
+
+        wf_init(mut db, mut s)?
+        let ex = lealone.sql.execute(mut db, mut s, "EXPLAIN SELECT id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM window_t")?
+        let plan = wf_text(ex, 0u64, 0u64)
+        assert plan.contains("OVER (PARTITION BY K ORDER BY ID)")
+        for _ in 0..2u64 {
+            assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t")?, 0u64) == "1,2,3,4,5"
+        }
+        let p3: Vec<lealone.common.Value> = Vec.new()
+        p3.push(lealone.common.Value.Int(3i64))
+        assert wf_col_join(lealone.sql.execute_params(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t WHERE id > ?".clone(), p3.clone())?, 0u64) == "1,2"
+        let p0: Vec<lealone.common.Value> = Vec.new()
+        p0.push(lealone.common.Value.Int(0i64))
+        assert wf_col_join(lealone.sql.execute_params(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t WHERE id > ?".clone(), p0)?, 0u64) == "1,2,3,4,5"
+        let outer = lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM window_t ORDER BY id DESC")?
+        assert wf_rows_join(outer) == "5/5;4/4;3/2;2/3;1/1"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t ORDER BY rn LIMIT 2")?, 1u64) == "1,2"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t ORDER BY rn LIMIT 2 OFFSET 2")?, 1u64) == "3,4"
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) OVER () AS c FROM window_t LIMIT 2")?, 0u64) == "5,5"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WindowFunctionTest unsupported shapes and outside select errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_5", lealone.common.default_config())
+        let s = db.create_session()
+        wf_init(mut db, mut s)?
+        let frame = wf_run_fail(mut db, mut s, "SELECT SUM(v) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM window_t")
+        assert frame.0 && wf_lower(frame.1).contains("not supported")
+        let run_agg = wf_run_fail(mut db, mut s, "SELECT SUM(v) OVER (ORDER BY id) FROM window_t")
+        assert run_agg.0 && wf_lower(run_agg.1).contains("not supported")
+        let where_fail = wf_run_fail(mut db, mut s, "SELECT id FROM window_t WHERE ROW_NUMBER() OVER (ORDER BY id) = 1")
+        assert where_fail.0
+        let expr_fail = wf_run_fail(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) + 1 FROM window_t")
+        assert expr_fail.0
+        let group_fail = wf_run_fail(mut db, mut s, "SELECT k, COUNT(*) FROM window_t GROUP BY k HAVING ROW_NUMBER() OVER (ORDER BY k) = 1")
+        assert group_fail.0
+        let lead_fail = wf_run_fail(mut db, mut s, "SELECT LEAD(v) OVER (ORDER BY id) FROM window_t")
+        assert lead_fail.0
+        let first_fail = wf_run_fail(mut db, mut s, "SELECT FIRST_VALUE(v) OVER (ORDER BY id) FROM window_t")
+        assert first_fail.0
+        let ntile_fail = wf_run_fail(mut db, mut s, "SELECT NTILE(2) OVER (ORDER BY id) FROM window_t")
+        assert ntile_fail.0
+
+        // window function outside SELECT must be a parse error and leave data untouched
+        let before = wf_rows_join(lealone.sql.execute(mut db, mut s, "SELECT id, v FROM window_t ORDER BY id")?)
+        let bads: Vec<str> = Vec.new()
+        bads.push("UPDATE window_t SET v = RANK() OVER ()".clone())
+        bads.push("INSERT INTO window_t VALUES(6, 1, RANK() OVER ())".clone())
+        bads.push("INSERT INTO window_t(id, k, v) VALUES(6, 1, DENSE_RANK() OVER (ORDER BY id))".clone())
+        bads.push("INSERT INTO window_t VALUES(6, 1, SUM(v) OVER ())".clone())
+        bads.push("UPDATE window_t SET v = 0 WHERE RANK() OVER () = 1".clone())
+        bads.push("UPDATE window_t SET v = 0 WHERE ROW_NUMBER() OVER () = 1".clone())
+        bads.push("DELETE FROM window_t WHERE ROW_NUMBER() OVER () = 1".clone())
+        bads.push("DELETE FROM window_t WHERE RANK() OVER (PARTITION BY k) = 1".clone())
+        bads.push("CREATE TABLE window_check_t(id int, CHECK (RANK() OVER () = 1))".clone())
+        for i in 0..bads.len() {
+            let failed = wf_run_fail(mut db, mut s, bads[i].clone())
+            assert failed.0
+        }
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS window_check_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE window_check_t(id int)")?
+        let alt = wf_run_fail(mut db, mut s, "ALTER TABLE window_check_t ADD CONSTRAINT window_c1 CHECK (ROW_NUMBER() OVER () = 1)")
+        assert alt.0
+        lealone.sql.execute(mut db, mut s, "DROP TABLE window_check_t")?
+        assert wf_rows_join(lealone.sql.execute(mut db, mut s, "SELECT id, v FROM window_t ORDER BY id")?) == before
+
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t")?, 0u64) == "1,2,3,4,5"
+        lealone.sql.execute(mut db, mut s, "INSERT INTO window_t SELECT id + 100, k, RANK() OVER (ORDER BY id) FROM window_t")?
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT v FROM window_t WHERE id > 100 ORDER BY id")?, 0u64) == "1,2,3,4,5"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WindowFunctionTest max memory rows and resumable computation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_6", lealone.common.default_config())
+        let s = db.create_session()
+        wf_init(mut db, mut s)?
+        lealone.sql.execute(mut db, mut s, "SET MAX_MEMORY_ROWS 3")?
+        let lim = wf_run_fail(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t")
+        assert lim.0 && lim.2 == 90150 && lim.1.contains("MAX_MEMORY_ROWS")
+        assert wf_col_join(lealone.sql.execute(mut db, mut s, "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM window_t WHERE id <= 3")?, 0u64) == "1,2,3"
+        lealone.sql.execute(mut db, mut s, "SET MAX_MEMORY_ROWS 100000")?
+
+        let stmt = lealone.sql.parse("SELECT id, ROW_NUMBER() OVER (ORDER BY v), SUM(v) OVER (PARTITION BY k) FROM window_t")?
+        match stmt {
+            lealone.sql.Statement.SelectQuery { items, .. } => {
+                let cols: Vec<lealone.db.Column> = Vec.new()
+                cols.push(lealone.db.Column.new("id".clone(), lealone.db.ColumnKind.Int, true, false))
+                cols.push(lealone.db.Column.new("k".clone(), lealone.db.ColumnKind.Int, false, true))
+                cols.push(lealone.db.Column.new("v".clone(), lealone.db.ColumnKind.Int, false, true))
+                let rt = lealone.db.RowType.new(cols)
+                let rows: Vec<lealone.db.Row> = Vec.new()
+                rows.push(wf_row3(1i64, 1i64, 10i64))
+                rows.push(wf_row3(2i64, 1i64, 20i64))
+                rows.push(wf_row3(3i64, 2i64, 10i64))
+                rows.push(wf_row3(4i64, 2i64, 30i64))
+                rows.push(wf_row3(5i64, 3i64, 40i64))
+                let comp = lealone.sql.WindowResumable.new(rt.clone(), rows.clone(), items.clone(), 7u64, 0u64)?
+                let guard = 0u64
+                while guard < 10000u64 {
+                    if lealone.sql.WindowResumable.step(mut comp)? { break }
+                    guard += 1u64
+                }
+                assert comp.done && comp.steps > 1u64 && comp.checks > 20u64 && comp.yields > 0u64
+                assert wf_values_join(lealone.sql.WindowResumable.values(comp.clone(), 0u64)) == "1,3,2,4,5"
+                assert wf_values_join(lealone.sql.WindowResumable.values(comp, 1u64)) == "30,30,40,40,40"
+
+                let comp2 = lealone.sql.WindowResumable.new(rt, rows, items, 0u64, 5u64)?
+                let failed = false
+                let code = 0i32
+                try {
+                    let g2 = 0u64
+                    while g2 < 10000u64 {
+                        if lealone.sql.WindowResumable.step(mut comp2)? { break }
+                        g2 += 1u64
+                    }
+                } catch {
+                    e => {
+                        failed = true
+                        code = lealone.common.DbError.error_code(e)
+                    },
+                }
+                assert failed && code == 57014
+            },
+            _ => { assert false },
+        }
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WindowFunctionTest hidden columns dedup and plan select list" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("wf_java_7", lealone.common.default_config())
+        let s = db.create_session()
+        wf_init(mut db, mut s)?
+        let sql = "SELECT id, ROW_NUMBER() OVER (ORDER BY v) AS rn, RANK() OVER (ORDER BY v) AS rk, COUNT(*) OVER (PARTITION BY k) AS c FROM window_t LIMIT 5"
+        let stmt = lealone.sql.parse(sql)?
+        match stmt {
+            lealone.sql.Statement.SelectQuery { items, .. } => {
+                let info = lealone.sql.window_plan_info(items)?
+                assert info.visible_columns == 4i64
+                assert info.expression_count == 6i64
+                assert info.hidden_columns.len() == 2u64
+                assert info.hidden_columns[0] == "V" && info.hidden_columns[1] == "K"
+                assert wf_plan_select_columns(info.plan_sql.clone()) == 4i64
+                assert !info.plan_sql.contains("\n    V\n") && !info.plan_sql.contains("\n    V,")
+                assert !info.plan_sql.contains("\n    K\n") && !info.plan_sql.contains("\n    K,")
+            },
+            _ => { assert false },
+        }
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id, ROW_NUMBER() OVER (ORDER BY v) AS rn, RANK() OVER (ORDER BY v) AS rk, COUNT(*) OVER (PARTITION BY k) AS c FROM window_t ORDER BY id")?
+        assert wf_rows_join(r) == "1/1/1/2;2/3/3/2;3/2/1/2;4/4/4/2;5/5/5/1"
+        db.close_session(mut s)
+        db.close()
+    }
+}

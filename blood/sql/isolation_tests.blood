@@ -1,0 +1,121 @@
+namespace lealone.sql.tests;
+
+priv fn iso_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn iso_reset(mut db: lealone.db.Database) needs { std.sys.Clock,  std.sys.Fs } {
+    let s = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut s, "UPDATE iso SET v = 10 WHERE id = 1") ?? lealone.sql.empty_result()
+    db.close_session(mut s)
+}
+
+priv fn iso_dirty_read(mut db: lealone.db.Database, level: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    iso_reset(mut db)
+    let a = db.create_session()
+    let b = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut a, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "UPDATE iso SET v = 20 WHERE id = 1") ?? lealone.sql.empty_result()
+    let r = lealone.sql.execute(mut db, mut a, "SELECT v FROM iso WHERE id = 1") ?? lealone.sql.empty_result()
+    let out = iso_text(r, 0u64, 0u64)
+    db.rollback_session(mut b)
+    db.close_session(mut a)
+    db.close_session(mut b)
+    out
+}
+
+priv fn iso_non_repeatable(mut db: lealone.db.Database, level: str) -> str needs { std.sys.Clock,  std.sys.Fs } {
+    iso_reset(mut db)
+    let a = db.create_session()
+    let b = db.create_session()
+    let _ = lealone.sql.execute(mut db, mut a, "SET TRANSACTION ISOLATION LEVEL ${level}") ?? lealone.sql.empty_result()
+    let r1 = lealone.sql.execute(mut db, mut a, "SELECT v FROM iso WHERE id = 1") ?? lealone.sql.empty_result()
+    assert iso_text(r1, 0u64, 0u64) == "10"
+    let _ = lealone.sql.execute(mut db, mut b, "BEGIN") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "UPDATE iso SET v = 20 WHERE id = 1") ?? lealone.sql.empty_result()
+    let _ = lealone.sql.execute(mut db, mut b, "COMMIT") ?? lealone.sql.empty_result()
+    let r2 = lealone.sql.execute(mut db, mut a, "SELECT v FROM iso WHERE id = 1") ?? lealone.sql.empty_result()
+    let out = iso_text(r2, 0u64, 0u64)
+    db.rollback_session(mut a)
+    db.close_session(mut a)
+    db.close_session(mut b)
+    out
+}
+
+test "isolation matrix dirty read and non-repeatable read" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("iso1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE iso (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO iso VALUES (1, 10)")?
+        db.close_session(mut s)
+        assert iso_dirty_read(mut db, "READ UNCOMMITTED") == "20"
+        assert iso_dirty_read(mut db, "READ COMMITTED") == "10"
+        assert iso_dirty_read(mut db, "REPEATABLE READ") == "10"
+        assert iso_dirty_read(mut db, "SERIALIZABLE") == "10"
+        assert iso_non_repeatable(mut db, "READ UNCOMMITTED") == "20"
+        assert iso_non_repeatable(mut db, "READ COMMITTED") == "20"
+        assert iso_non_repeatable(mut db, "REPEATABLE READ") == "10"
+        assert iso_non_repeatable(mut db, "SERIALIZABLE") == "10"
+        db.close()
+    }
+}
+
+test "row lock timeout commit and rollback release" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("iso2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE lk (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO lk VALUES (1, 10)")?
+        db.close_session(mut s)
+        let a = db.create_session()
+        let b = db.create_session()
+        lealone.sql.execute(mut db, mut a, "BEGIN")?
+        lealone.sql.execute(mut db, mut a, "UPDATE lk SET v = 20 WHERE id = 1")?
+        lealone.sql.execute(mut db, mut b, "SET LOCK_TIMEOUT = 300")?
+        lealone.sql.execute(mut db, mut b, "BEGIN")?
+        let upd_timeout = try {
+            lealone.sql.execute(mut db, mut b, "UPDATE lk SET v = 30 WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Timeout { .. } => true,
+            _ => ?,
+        }
+        assert upd_timeout
+        let del_timeout = try {
+            lealone.sql.execute(mut db, mut b, "DELETE FROM lk WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Timeout { .. } => true,
+            _ => ?,
+        }
+        assert del_timeout
+        lealone.sql.execute(mut db, mut b, "ROLLBACK")?
+        lealone.sql.execute(mut db, mut a, "COMMIT")?
+        lealone.sql.execute(mut db, mut b, "BEGIN")?
+        lealone.sql.execute(mut db, mut b, "UPDATE lk SET v = 30 WHERE id = 1")?
+        lealone.sql.execute(mut db, mut b, "COMMIT")?
+        let r = lealone.sql.execute(mut db, mut a, "SELECT v FROM lk WHERE id = 1")?
+        assert iso_text(r, 0u64, 0u64) == "30"
+        lealone.sql.execute(mut db, mut a, "BEGIN")?
+        lealone.sql.execute(mut db, mut a, "UPDATE lk SET v = 40 WHERE id = 1")?
+        lealone.sql.execute(mut db, mut b, "BEGIN")?
+        let blocked = try {
+            lealone.sql.execute(mut db, mut b, "UPDATE lk SET v = 50 WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Timeout { .. } => true,
+            _ => ?,
+        }
+        assert blocked
+        db.rollback_session(mut a)
+        lealone.sql.execute(mut db, mut b, "UPDATE lk SET v = 50 WHERE id = 1")?
+        lealone.sql.execute(mut db, mut b, "COMMIT")?
+        let r2 = lealone.sql.execute(mut db, mut a, "SELECT v FROM lk WHERE id = 1")?
+        assert iso_text(r2, 0u64, 0u64) == "50"
+        db.close_session(mut a)
+        db.close_session(mut b)
+        db.close()
+    }
+}

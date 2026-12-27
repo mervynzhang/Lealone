@@ -1,0 +1,161 @@
+namespace lealone.sql.tests;
+
+priv fn fk_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "FOREIGN KEY inline and table-level enforcement" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("fk1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dept (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT REFERENCES dept(id), name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE task (id INT PRIMARY KEY, dept_id INT, FOREIGN KEY (dept_id) REFERENCES dept)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dept VALUES (1, 'eng'), (2, 'sales')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (1, 1, 'a'), (2, NULL, 'free')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO task VALUES (1, 2)")?
+        let bad_emp = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (3, 99, 'x')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_emp
+        let bad_task = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO task VALUES (2, 77)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_task
+        let bad_upd = try {
+            lealone.sql.execute(mut db, mut s, "UPDATE emp SET dept_id = 88 WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_upd
+        let bad_del = try {
+            lealone.sql.execute(mut db, mut s, "DELETE FROM dept WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_del
+        let bad_pk_upd = try {
+            lealone.sql.execute(mut db, mut s, "UPDATE dept SET id = 10 WHERE id = 1")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_pk_upd
+        lealone.sql.execute(mut db, mut s, "DELETE FROM emp WHERE id = 1")?
+        lealone.sql.execute(mut db, mut s, "DELETE FROM dept WHERE id = 1")?
+        let left = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM dept")?
+        assert fk_text(left, 0u64, 0u64) == "1"
+        db.close()
+    }
+}
+
+test "FOREIGN KEY survives persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-fk-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("fkdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE parent (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO parent VALUES (1, 'p')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO child VALUES (1, 1)")?
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("fkdb", cfg)?
+        let s2 = db2.create_session()
+        let bad = try {
+            lealone.sql.execute(mut db2, mut s2, "INSERT INTO child VALUES (2, 55)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        lealone.sql.execute(mut db2, mut s2, "INSERT INTO child VALUES (2, 1)")?
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM child")?
+        assert fk_text(r, 0u64, 0u64) == "2"
+        db2.close()
+    }
+}
+
+test "ConstraintReferentialTest ALTER TABLE ADD DROP named FOREIGN KEY actions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cons_fk_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS parent_table")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS child_table")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS parent_table (f1 int, f2 int)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS child_table (f1 int default -10, f2 int)")?
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE child_table ADD CONSTRAINT IF NOT EXISTS c_ref1 FOREIGN KEY(f1) REFERENCES parent_table(f1) ON DELETE CASCADE")?
+        let c1 = match db.find_constraint("c_ref1") {
+            .Some(c) => c,
+            .None => fail lealone.common.not_found("missing c_ref1"),
+        }
+        assert c1.table == "child_table" && c1.constraint_type == "FOREIGN KEY"
+        assert c1.columns[0u64] == "f1" && c1.check_expr.contains("CASCADE")
+        assert db.table_constraints("child_table").len() == 1u64
+
+        let missing = try {
+            lealone.sql.execute(mut db, mut s, "insert into child_table(f1) values(10)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert missing
+
+        lealone.sql.execute(mut db, mut s, "insert into parent_table(f1) values(10)")?
+        lealone.sql.execute(mut db, mut s, "insert into child_table(f1) values(10)")?
+        let pc1 = lealone.sql.execute(mut db, mut s, "select count(*) from parent_table")?
+        assert fk_text(pc1, 0u64, 0u64) == "1"
+        let cc1 = lealone.sql.execute(mut db, mut s, "select count(*) from child_table")?
+        assert fk_text(cc1, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "delete from parent_table where f1=10")?
+        let pc0 = lealone.sql.execute(mut db, mut s, "select count(*) from parent_table")?
+        assert fk_text(pc0, 0u64, 0u64) == "0"
+        let cc0 = lealone.sql.execute(mut db, mut s, "select count(*) from child_table")?
+        assert fk_text(cc0, 0u64, 0u64) == "0"
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE child_table DROP CONSTRAINT IF EXISTS c_ref1")?
+        assert db.find_constraint("c_ref1") is .None
+        assert db.table_constraints("child_table").len() == 0u64
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE child_table ADD CONSTRAINT IF NOT EXISTS c_ref2 FOREIGN KEY(f1) REFERENCES parent_table(f1) ON DELETE SET DEFAULT")?
+        let c2 = match db.find_constraint("c_ref2") {
+            .Some(c) => c,
+            .None => fail lealone.common.not_found("missing c_ref2"),
+        }
+        assert c2.constraint_type == "FOREIGN KEY" && c2.check_expr.contains("SET DEFAULT")
+        lealone.sql.execute(mut db, mut s, "insert into parent_table(f1) values(10)")?
+        lealone.sql.execute(mut db, mut s, "insert into child_table(f1) values(10)")?
+        let pc2 = lealone.sql.execute(mut db, mut s, "select count(*) from parent_table")?
+        assert fk_text(pc2, 0u64, 0u64) == "1"
+        let cc2 = lealone.sql.execute(mut db, mut s, "select count(*) from child_table")?
+        assert fk_text(cc2, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "delete from parent_table where f1=10")?
+        let pc3 = lealone.sql.execute(mut db, mut s, "select count(*) from parent_table")?
+        assert fk_text(pc3, 0u64, 0u64) == "0"
+        let cc3 = lealone.sql.execute(mut db, mut s, "select count(*) from child_table")?
+        assert fk_text(cc3, 0u64, 0u64) == "1"
+        let cf1 = lealone.sql.execute(mut db, mut s, "select f1 from child_table")?
+        assert fk_text(cf1, 0u64, 0u64) == "-10"
+
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE child_table DROP CONSTRAINT IF EXISTS c_ref2")?
+        assert db.find_constraint("c_ref2") is .None
+        db.close_session(mut s)
+        db.close()
+    }
+}

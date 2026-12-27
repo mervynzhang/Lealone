@@ -1,0 +1,470 @@
+/// JDBC-shaped embedded PreparedStatement helpers: parameter metadata/type checks,
+/// batch updates, async result shells, fetch-size result sets and result metadata.
+namespace lealone.sql;
+
+@derive(std.Eq, std.Show)
+pub struct PreparedConnection {
+    pub closed: bool,
+}
+
+pub fn PreparedConnection.new() -> PreparedConnection {
+    PreparedConnection { closed: false }
+}
+
+pub fn PreparedConnection.close(mut c: PreparedConnection) -> () {
+    c.closed = true
+}
+
+pub fn PreparedConnection.is_closed(c: PreparedConnection) -> bool {
+    c.closed
+}
+
+pub const PREPARED_DEFAULT_FETCH_SIZE: u64 = 100u64;
+
+pub struct JdbcPreparedResultSet {
+    priv rows: Vec<lealone.db.Row>,
+    priv pos: u64,
+    priv fetch_size: u64,
+    priv current_row_count: u64,
+}
+
+pub fn JdbcPreparedResultSet.row_count(rs: JdbcPreparedResultSet) -> u64 {
+    rs.rows.len()
+}
+
+pub fn JdbcPreparedResultSet.current_row_count(rs: JdbcPreparedResultSet) -> u64 {
+    rs.current_row_count
+}
+
+pub fn JdbcPreparedResultSet.fetch_size(rs: JdbcPreparedResultSet) -> u64 {
+    rs.fetch_size
+}
+
+pub fn JdbcPreparedResultSet.next(mut rs: JdbcPreparedResultSet) -> bool {
+    if rs.pos < rs.rows.len() {
+        rs.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+pub fn JdbcPreparedResultSet.get_int(rs: JdbcPreparedResultSet, col1: u64) -> i64 {
+    if rs.pos == 0u64 || rs.pos > rs.rows.len() || col1 == 0u64 { return 0i64 }
+    let row = rs.rows[rs.pos - 1u64].clone()
+    if col1 > row.values.len() { return 0i64 }
+    match row.values[col1 - 1u64].clone() {
+        lealone.common.Value.Int(i) => i,
+        lealone.common.Value.Real(f) => f.to_i64(),
+        lealone.common.Value.Text(s) => try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } => 0i64, std.Overflow {} => 0i64 },
+        lealone.common.Value.Bool(b) => if b { 1i64 } else { 0i64 },
+        _ => 0i64,
+    }
+}
+
+pub fn JdbcPreparedResultSet.get_long(rs: JdbcPreparedResultSet, col1: u64) -> i64 {
+    JdbcPreparedResultSet.get_int(rs, col1)
+}
+
+pub fn JdbcPreparedResultSet.close(rs: JdbcPreparedResultSet) -> () {
+    let _ = rs
+    ()
+}
+
+pub struct JdbcPreparedStatement {
+    priv ps: PreparedStatement,
+    priv batch: Vec<Vec<Option<lealone.common.Value>>>,
+    priv fetch_size: u64,
+}
+
+pub fn JdbcPreparedStatement.new(sql: str) -> JdbcPreparedStatement {
+    JdbcPreparedStatement {
+        ps: prepare(sql),
+        batch: Vec.new(),
+        fetch_size: PREPARED_DEFAULT_FETCH_SIZE,
+    }
+}
+
+pub fn JdbcPreparedStatement.param_count(p: JdbcPreparedStatement) -> u64 {
+    p.ps.param_count()
+}
+
+pub fn JdbcPreparedStatement.param_meta_count(p: JdbcPreparedStatement) -> u64 {
+    p.ps.param_count()
+}
+
+pub fn JdbcPreparedStatement.set_param(
+    mut p: JdbcPreparedStatement,
+    idx1: u64,
+    v: lealone.common.Value,
+) -> bool {
+    if idx1 == 0u64 || idx1 > p.ps.param_count() { return false }
+    let ok = try {
+        PreparedStatement.set_param(mut p.ps, idx1 - 1u64, v)?
+        true
+    } catch { _ => false }
+    ok
+}
+
+pub fn JdbcPreparedStatement.set_int(mut p: JdbcPreparedStatement, idx1: u64, v: i64) -> bool {
+    JdbcPreparedStatement.set_param(mut p, idx1, lealone.common.Value.Int(v))
+}
+
+pub fn JdbcPreparedStatement.set_long(mut p: JdbcPreparedStatement, idx1: u64, v: i64) -> bool {
+    JdbcPreparedStatement.set_param(mut p, idx1, lealone.common.Value.Int(v))
+}
+
+pub fn JdbcPreparedStatement.set_string(mut p: JdbcPreparedStatement, idx1: u64, v: str) -> bool {
+    JdbcPreparedStatement.set_param(mut p, idx1, lealone.common.Value.Text(v.clone()))
+}
+
+pub fn JdbcPreparedStatement.set_fetch_size(mut p: JdbcPreparedStatement, size: u64) -> () {
+    p.fetch_size = if size == 0u64 { PREPARED_DEFAULT_FETCH_SIZE } else { size }
+}
+
+pub fn JdbcPreparedStatement.get_fetch_size(p: JdbcPreparedStatement) -> u64 {
+    p.fetch_size
+}
+
+pub fn JdbcPreparedStatement.add_batch(mut p: JdbcPreparedStatement) -> bool {
+    let snap = p.ps.params_snapshot()
+    p.batch.push(snap)
+    true
+}
+
+pub fn JdbcPreparedStatement.clear_batch(mut p: JdbcPreparedStatement) -> () {
+    p.batch.clear()
+}
+
+fn pj_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn pj_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn pj_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    pj_slice(s, a, b)
+}
+
+fn pj_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b == '.'
+}
+
+fn pj_find(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return Option.None }
+    for i in 0..=(hay.len() - needle.len()) {
+        let same = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { same = false; break }
+        }
+        if same { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn pj_read_ident(s: str, start0: u64) -> str {
+    let start = start0
+    while start < s.len() && (s.byte(start) == ' ' || s.byte(start) == '\t' || s.byte(start) == '\n' || s.byte(start) == '\r') { start += 1u64 }
+    let end = start
+    while end < s.len() && pj_ident_byte(s.byte(end)) { end += 1u64 }
+    pj_slice(s, start, end)
+}
+
+fn pj_select_table(sql: str, low: str) -> str {
+    match pj_find(low, " from ".clone()) {
+        .Some(pos) => pj_read_ident(sql.clone(), pos + 6u64),
+        .None => "".clone(),
+    }
+}
+
+fn pj_insert_table(sql: str, low: str) -> str {
+    match pj_find(low, " into ".clone()) {
+        .Some(pos) => pj_read_ident(sql.clone(), pos + 6u64),
+        .None => match pj_find(low, "insert into ".clone()) {
+            .Some(pos) => pj_read_ident(sql.clone(), pos + 12u64),
+            .None => "".clone(),
+        },
+    }
+}
+
+fn pj_kind_label(c: lealone.db.Column) -> str {
+    match c.kind {
+        lealone.db.ColumnKind.Int => "INT".clone(),
+        lealone.db.ColumnKind.Real => "DOUBLE".clone(),
+        lealone.db.ColumnKind.Text => "VARCHAR".clone(),
+        lealone.db.ColumnKind.Bool => "BOOLEAN".clone(),
+        lealone.db.ColumnKind.Bytes => "BLOB".clone(),
+    }
+}
+
+fn pj_table_columns(db: lealone.db.Database, table: str) -> Option<Vec<lealone.db.Column>> fails { lealone.common.DbError } {
+    if table.len() == 0u64 { return Option.None }
+    let tid = match lealone.db.Database.find_table(db, table) { .Some(t) => t, .None => return Option.None }
+    match lealone.db.Database.table_row_type(db, tid)? {
+        .Some(rt) => Option.Some(rt.columns),
+        .None => Option.None,
+    }
+}
+
+pub fn JdbcPreparedStatement.result_meta_columns(
+    p: JdbcPreparedStatement,
+    db: lealone.db.Database,
+) -> Option<Vec<str>> fails { lealone.common.DbError } {
+    let sql = p.ps.sql_text()
+    let low = pj_lower(sql.clone())
+    let t = pj_trim(low.clone())
+    if !t.starts_with("select") { return Option.None }
+    let table = pj_select_table(sql.clone(), low.clone())
+    let cols = match pj_table_columns(db, table.clone())? {
+        .Some(cs) => cs,
+        .None => return Option.None,
+    }
+    let names: Vec<str> = Vec.new()
+    for i in 0..cols.len() { names.push(cols[i].name.clone()) }
+    Option.Some(names)
+}
+
+fn pj_param_types(
+    db: lealone.db.Database,
+    sql: str,
+) -> Vec<str> fails { lealone.common.DbError } {
+    let low = pj_lower(sql.clone())
+    let t = pj_trim(low.clone())
+    let out: Vec<str> = Vec.new()
+    if t.starts_with("insert") {
+        let table = pj_insert_table(sql.clone(), low.clone())
+        let cols = match pj_table_columns(db, table)? { .Some(cs) => cs, .None => return out }
+        // column list between '(' after table and ')'
+        let tpos = pj_find(low.clone(), " into ".clone())
+        let from_pos = match tpos { .Some(p) => p + 6u64, .None => 0u64 }
+        let open = pj_find(pj_slice(low.clone(), from_pos, low.len()), "(".clone())
+        match open {
+            .Some(rel) => {
+                let base = from_pos + rel + 1u64
+                let close_rel = pj_find(pj_slice(low.clone(), base, low.len()), ")".clone())
+                match close_rel {
+                    .Some(cr) => {
+                        let inside = pj_slice(sql.clone(), base, base + cr)
+                        let start = 0u64
+                        for i in 0..=inside.len() {
+                            if i == inside.len() || inside.byte(i) == ',' {
+                                let cname = pj_trim(pj_slice(inside.clone(), start, i))
+                                let found = "".clone()
+                                for k in 0..cols.len() {
+                                    if pj_lower(cols[k].name.clone()) == pj_lower(cname.clone()) {
+                                        found = pj_kind_label(cols[k].clone())
+                                    }
+                                }
+                                out.push(found)
+                                start = i + 1u64
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {
+                for k in 0..cols.len() { out.push(pj_kind_label(cols[k].clone())) }
+            },
+        }
+        return out
+    }
+    if t.starts_with("select") {
+        let table = pj_select_table(sql.clone(), low.clone())
+        let cols = match pj_table_columns(db, table)? { .Some(cs) => cs, .None => return out }
+        // For each '?' find preceding identifier before comparison operator
+        for i in 0..sql.len() {
+            if sql.byte(i) != '?' { continue }
+            let k = i
+            let e = k
+            while e > 0u64 && (sql.byte(e - 1u64) == ' ' || sql.byte(e - 1u64) == '\t') { e -= 1u64 }
+            while e > 0u64 {
+                let b = sql.byte(e - 1u64)
+                if b == '=' || b == '<' || b == '>' || b == '!' {
+                    e -= 1u64
+                } else if b == ' ' || b == '\t' {
+                    e -= 1u64
+                } else {
+                    break
+                }
+            }
+            let end = e
+            while e > 0u64 && pj_ident_byte(sql.byte(e - 1u64)) { e -= 1u64 }
+            let cname = pj_lower(pj_slice(sql.clone(), e, end))
+            let found = "".clone()
+            for k2 in 0..cols.len() {
+                if pj_lower(cols[k2].name.clone()) == cname { found = pj_kind_label(cols[k2].clone()) }
+            }
+            out.push(found)
+        }
+        return out
+    }
+    out
+}
+
+fn pj_validate_value(kind: str, v: lealone.common.Value) -> () fails { lealone.common.DbError } {
+    if v.is_null() { return () }
+    if kind == "INT" || kind == "BIGINT" {
+        match v {
+            lealone.common.Value.Int(_) => {},
+            lealone.common.Value.Real(_) => {},
+            lealone.common.Value.Bool(_) => {},
+            lealone.common.Value.Text(s) => {
+                let t = s.trim()
+                let ok = t.len() > 0u64
+                if ok {
+                    let start = if t.byte(0u64) == '-' || t.byte(0u64) == '+' { 1u64 } else { 0u64 }
+                    if start >= t.len() { fail lealone.common.data_conversion("data conversion error") }
+                    for i in start..t.len() {
+                        let b = t.byte(i)
+                        if b < '0' || b > '9' { fail lealone.common.data_conversion("data conversion error") }
+                    }
+                    let _ = try { std.num.parse_i64(t)? } catch { std.Malformed { .. } => fail lealone.common.data_conversion("data conversion error"), std.Overflow {} => fail lealone.common.data_conversion("data conversion error") }
+                } else {
+                    fail lealone.common.data_conversion("data conversion error")
+                }
+            },
+            _ => fail lealone.common.data_conversion("data conversion error"),
+        }
+    }
+    ()
+}
+
+fn pj_collect_values(
+    db: lealone.db.Database,
+    ps: PreparedStatement,
+) -> Vec<lealone.common.Value> fails { lealone.common.DbError } {
+    let snap = ps.params_snapshot()
+    let types = pj_param_types(db, ps.sql_text())?
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..snap.len() {
+        match snap[i].clone() {
+            .Some(v) => {
+                if i < types.len() {
+                    pj_validate_value(types[i].clone(), v.clone())?
+                }
+                vals.push(v)
+            },
+            .None => fail lealone.common.constraint("parameter not set: ${i + 1u64}"),
+        }
+    }
+    vals
+}
+
+pub fn JdbcPreparedStatement.execute_update(
+    p: JdbcPreparedStatement,
+    conn: PreparedConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> i64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if conn.closed { fail lealone.common.DbError.Closed }
+    let vals = pj_collect_values(db, p.ps.clone())?
+    let r = PreparedStatement.execute(p.ps.clone(), mut db, mut s, vals)?
+    r.changes.to_i64()
+}
+
+pub fn JdbcPreparedStatement.execute_query(
+    p: JdbcPreparedStatement,
+    conn: PreparedConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> JdbcPreparedResultSet needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if conn.closed { fail lealone.common.DbError.Closed }
+    let vals = pj_collect_values(db, p.ps.clone())?
+    let r = PreparedStatement.execute(p.ps.clone(), mut db, mut s, vals)?
+    let eff_fetch = if p.fetch_size == 0u64 { PREPARED_DEFAULT_FETCH_SIZE } else { p.fetch_size }
+    let loaded = if eff_fetch < r.rows.len() { eff_fetch } else { r.rows.len() }
+    JdbcPreparedResultSet {
+        rows: r.rows,
+        pos: 0u64,
+        fetch_size: eff_fetch,
+        current_row_count: loaded,
+    }
+}
+
+pub fn JdbcPreparedStatement.execute_update_async(
+    p: JdbcPreparedStatement,
+    conn: PreparedConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> lealone.common.AsyncResult<i64, lealone.common.DbError> needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let v = JdbcPreparedStatement.execute_update(p, conn, mut db, mut s)?
+        lealone.common.AsyncResult.ok<i64, lealone.common.DbError>(move v)
+    } catch {
+        err => lealone.common.AsyncResult.fail<i64, lealone.common.DbError>(err),
+    }
+}
+
+pub fn JdbcPreparedStatement.execute_query_async(
+    p: JdbcPreparedStatement,
+    conn: PreparedConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> lealone.common.AsyncResult<JdbcPreparedResultSet, lealone.common.DbError> needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let v = JdbcPreparedStatement.execute_query(p, conn, mut db, mut s)?
+        lealone.common.AsyncResult.ok<JdbcPreparedResultSet, lealone.common.DbError>(move v)
+    } catch {
+        err => lealone.common.AsyncResult.fail<JdbcPreparedResultSet, lealone.common.DbError>(err),
+    }
+}
+
+pub fn JdbcPreparedStatement.execute_batch(
+    p: JdbcPreparedStatement,
+    conn: PreparedConnection,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> Vec<u64> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if conn.closed { fail lealone.common.DbError.Closed }
+    let types = pj_param_types(db, p.ps.sql_text())?
+    let batches: Vec<Vec<lealone.common.Value>> = Vec.new()
+    for bi in 0..p.batch.len() {
+        let snap = p.batch[bi].clone()
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        for i in 0..snap.len() {
+            match snap[i].clone() {
+                .Some(v) => {
+                    if i < types.len() { pj_validate_value(types[i].clone(), v.clone())? }
+                    vals.push(v)
+                },
+                .None => fail lealone.common.constraint("parameter not set: ${i + 1u64}"),
+            }
+        }
+        batches.push(vals)
+    }
+    let counts = PreparedStatement.execute_batch_counts(p.ps.clone(), mut db, mut s, batches)?
+    counts
+}
+
+/// Result of a wire-protocol prepared batch execution (JDBC executeBatch shape).
+pub struct BatchResult {
+    pub counts: Vec<u64>,
+    pub changes: u64,
+}
+
+pub fn execute_wire_batch(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    params: Vec<Vec<lealone.common.Value>>,
+) -> BatchResult needs { std.sys.Clock, std.sys.Fs } fails { lealone.common.DbError } {
+    let stmt = prepare(sql)
+    let counts = PreparedStatement.execute_batch_counts(stmt, mut db, mut s, params)?
+    let total = 0u64
+    for i in 0..counts.len() { total += counts[i] }
+    BatchResult { counts, changes: total }
+}

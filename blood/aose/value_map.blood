@@ -1,0 +1,282 @@
+/// Java-compatible KeyValuePage chunk codec for generic AOStorage Value->Value maps
+/// plus Java-style typed column metadata (Column.type_spec) used to restore enum labels.
+namespace lealone.aose;
+
+pub struct NativeColumnMeta {
+    pub path: Vec<u64>,
+    pub type_spec: str,
+}
+
+pub fn NativeColumnMeta.new(path: Vec<u64>, type_spec: str) -> NativeColumnMeta {
+    NativeColumnMeta { path: path.clone(), type_spec: type_spec.clone() }
+}
+
+fn vm_path_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn encode_native_column_meta(cols: Vec<NativeColumnMeta>) -> Vec<u8> {
+    let out = lealone.common.DataBuffer.new()
+    lealone.common.DataBuffer.put_u32(mut out, cols.len().to_u32())
+    for i in 0..cols.len() {
+        let c = cols[i].clone()
+        lealone.common.DataBuffer.put_u32(mut out, c.path.len().to_u32())
+        for j in 0..c.path.len() { lealone.common.DataBuffer.put_u64(mut out, c.path[j]) }
+        lealone.common.DataBuffer.put_str(mut out, c.type_spec)
+    }
+    lealone.common.bytes_of_buffer(move out)
+}
+
+pub fn decode_native_column_meta(raw: Vec<u8>) -> Option<Vec<NativeColumnMeta>> {
+    if raw.len() == 0u64 { return Option.Some(Vec.new()) }
+    let r = lealone.common.ByteReader.new(raw.clone())
+    let out: Vec<NativeColumnMeta> = Vec.new()
+    let ok = try {
+        let count = r.read_u32()?.to_u64()
+        for _ in 0..count {
+            let plen = r.read_u32()?.to_u64()
+            let path: Vec<u64> = Vec.with_capacity(plen)
+            for _ in 0..plen { path.push(r.read_u64()?) }
+            let type_spec = r.read_str()?
+            out.push(NativeColumnMeta.new(path, type_spec))
+        }
+        true
+    } catch { _ => false }
+    if ok { Option.Some(out) } else { Option.None }
+}
+
+struct VmLabelBuilder {
+    path: Vec<u64>,
+    labels: Vec<str>,
+}
+
+fn vm_split_enum_spec(spec: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if spec.len() <= 5u64 { return out }
+    let start = 5u64
+    let mut_i = start
+    while mut_i <= spec.len() {
+        if mut_i == spec.len() || spec.byte(mut_i) == ',' {
+            let outb = std.bytes.Bytes.with_capacity(mut_i - start)
+            for k in start..mut_i { outb.push_byte(spec.byte(k)) }
+            out.push(std.bytes.to_str(outb.view_of()) ?? "")
+            start = mut_i + 1u64
+        }
+        mut_i += 1u64
+    }
+    out
+}
+
+fn vm_join_enum_spec(labels: Vec<str>) -> str {
+    let out = "enum:"
+    for i in 0..labels.len() {
+        if i > 0u64 { std.text.push(mut out, ",".clone()) }
+        std.text.push(mut out, labels[i].clone())
+    }
+    out
+}
+
+pub fn enum_meta_to_columns(meta: Vec<NativeEnumMeta>) -> Vec<NativeColumnMeta> {
+    let builders: Vec<VmLabelBuilder> = Vec.new()
+    for i in 0..meta.len() {
+        let m = meta[i].clone()
+        let idx = u64.MAX
+        for j in 0..builders.len() {
+            if vm_path_eq(builders[j].path.clone(), m.path.clone()) { idx = j }
+        }
+        if idx == u64.MAX {
+            let labels: Vec<str> = Vec.new()
+            let ordinal = if m.ordinal < 1i64 { 0u64 } else { m.ordinal.to_u64() }
+            while labels.len() < ordinal { labels.push("".clone()) }
+            if ordinal >= 1u64 {
+                if labels[ordinal - 1u64].len() == 0u64 { labels[ordinal - 1u64] = m.label.clone() }
+            }
+            builders.push(VmLabelBuilder { path: m.path.clone(), labels })
+        } else {
+            let ordinal = if m.ordinal < 1i64 { 0u64 } else { m.ordinal.to_u64() }
+            while builders[idx].labels.len() < ordinal { builders[idx].labels.push("".clone()) }
+            if ordinal >= 1u64 {
+                if builders[idx].labels[ordinal - 1u64].len() == 0u64 {
+                    builders[idx].labels[ordinal - 1u64] = m.label.clone()
+                }
+            }
+        }
+    }
+    let out: Vec<NativeColumnMeta> = Vec.with_capacity(builders.len())
+    for i in 0..builders.len() {
+        out.push(NativeColumnMeta.new(builders[i].path.clone(), vm_join_enum_spec(builders[i].labels.clone())))
+    }
+    out
+}
+
+pub fn columns_to_enum_meta(cols: Vec<NativeColumnMeta>) -> Vec<NativeEnumMeta> {
+    let out: Vec<NativeEnumMeta> = Vec.new()
+    for i in 0..cols.len() {
+        let c = cols[i].clone()
+        if c.type_spec.len() > 5u64 && c.type_spec.byte(0u64) == 'e' && c.type_spec.byte(1u64) == 'n'
+            && c.type_spec.byte(2u64) == 'u' && c.type_spec.byte(3u64) == 'm' && c.type_spec.byte(4u64) == ':' {
+            let labels = vm_split_enum_spec(c.type_spec)
+            for j in 0..labels.len() {
+                out.push(NativeEnumMeta.new(c.path.clone(), (j + 1u64).to_i64(), labels[j].clone()))
+            }
+        }
+    }
+    out
+}
+
+fn vm_slice_leaf(leaf: NativeKeyValueLeafPage, start: u64, end: u64) -> NativeKeyValueLeafPage {
+    let out = NativeKeyValueLeafPage.new()
+    out.replication_host_ids = leaf.replication_host_ids
+    out.meta_version = leaf.meta_version
+    out.compress_type = leaf.compress_type
+    for i in start..end {
+        out.keys.push(leaf.keys[i].clone())
+        out.values.push(leaf.values[i].clone())
+    }
+    out
+}
+
+fn vm_map_max_key(keys: Vec<NativeValue>) -> Option<i64> {
+    let best = 0i64
+    for i in 0..keys.len() {
+        match keys[i].clone() {
+            NativeValue.Long(x) => if x > best { best = x },
+            NativeValue.Int(x) => if x.to_i64() > best { best = x.to_i64() },
+            _ => {},
+        }
+    }
+    Option.Some(best)
+}
+
+pub fn encode_value_map_chunk_bytes(leaf: NativeKeyValueLeafPage, chunk_id: u32) -> Vec<u8> {
+    let n = leaf.keys.len()
+    let cap = 64u64
+    if n <= cap {
+        let page = encode_value_kv_leaf_page(leaf.clone(), chunk_id, 0u32, 2u32)
+        let root_pos = make_page_pos(chunk_id, 0u32, 0u32)
+        let h = NativeChunkHeader.new()
+        h.id = chunk_id
+        h.root_page_pos = root_pos.to_i64()
+        h.page_count = 1u32
+        h.map_size = n.to_i64()
+        h.map_max_key = vm_map_max_key(leaf.keys.clone())
+        h.format_version = 2u32
+        h.last_transaction_id = -1i64
+        h.last_redo_log_pos = -1i64
+        let pages: Vec<NativeChunkPageEntry> = Vec.new()
+        pages.push(NativeChunkPageEntry.new(root_pos, page.len().to_u32()))
+        let removed: Vec<u64> = Vec.new()
+        return NativeChunkFile.encode(h, page, pages, removed)
+    }
+    let nleaves = (n + cap - 1u64) / cap
+    let root_keys: Vec<NativeValue> = Vec.with_capacity(nleaves - 1u64)
+    for li in 0..(nleaves - 1u64) {
+        let end = (li + 1u64) * cap
+        root_keys.push(leaf.keys[end - 1u64].clone())
+    }
+    let probe = NativeValueNodePage.new()
+    probe.keys = root_keys.clone()
+    let zeros: Vec<u64> = Vec.with_capacity(nleaves)
+    for _ in 0..nleaves { zeros.push(0u64) }
+    probe.children = zeros
+    let zrep: Vec<i32> = Vec.with_capacity(nleaves)
+    for _ in 0..nleaves { zrep.push(0i32) }
+    probe.child_replication_host_ids = zrep
+    let root_len = encode_value_node_page(probe, chunk_id, 0u32, 2u32).len()
+
+    let leaf_data: Vec<u8> = Vec.new()
+    let child_pos: Vec<u64> = Vec.with_capacity(nleaves)
+    let leaf_pages: Vec<NativeChunkPageEntry> = Vec.with_capacity(nleaves)
+    let cur = root_len
+    for li in 0..nleaves {
+        let start = li * cap
+        let end = if start + cap < n { start + cap } else { n }
+        let sub = vm_slice_leaf(leaf, start, end)
+        let lb = encode_value_kv_leaf_page(sub, chunk_id, cur.to_u32(), 2u32)
+        let llen = lb.len()
+        let pos = make_page_pos(chunk_id, cur.to_u32(), 0u32)
+        child_pos.push(pos)
+        leaf_pages.push(NativeChunkPageEntry.new(pos, llen.to_u32()))
+        for bi in 0..lb.len() { leaf_data.push(lb[bi]) }
+        cur += llen
+    }
+    let root = NativeValueNodePage.new()
+    root.keys = root_keys
+    root.children = child_pos
+    let crep: Vec<i32> = Vec.with_capacity(nleaves)
+    for _ in 0..nleaves { crep.push(0i32) }
+    root.child_replication_host_ids = crep
+    let root_bytes = encode_value_node_page(root, chunk_id, 0u32, 2u32)
+    let root_pos = make_page_pos(chunk_id, 0u32, 1u32)
+    let pages: Vec<NativeChunkPageEntry> = Vec.with_capacity(nleaves + 1u64)
+    pages.push(NativeChunkPageEntry.new(root_pos, root_bytes.len().to_u32()))
+    for i in 0..leaf_pages.len() { pages.push(leaf_pages[i].clone()) }
+    let data: Vec<u8> = Vec.with_capacity(root_bytes.len() + leaf_data.len())
+    for bi in 0..root_bytes.len() { data.push(root_bytes[bi]) }
+    for bi in 0..leaf_data.len() { data.push(leaf_data[bi]) }
+    let h = NativeChunkHeader.new()
+    h.id = chunk_id
+    h.root_page_pos = root_pos.to_i64()
+    h.map_size = n.to_i64()
+    h.map_max_key = vm_map_max_key(leaf.keys.clone())
+    h.format_version = 2u32
+    h.last_transaction_id = -1i64
+    h.last_redo_log_pos = -1i64
+    let removed: Vec<u64> = Vec.new()
+    NativeChunkFile.encode(h, data, pages, removed)
+}
+
+fn vm_collect_pages(
+    f: NativeChunkFile,
+    pos: u64,
+    mut out: NativeKeyValueLeafPage,
+    depth: u64,
+) -> bool {
+    if depth > 16u64 { return false }
+    let pb = match f.page_bytes(pos) { Option.Some(b) => b, Option.None => return false }
+    let cid = page_chunk_id(pos)
+    let off = page_offset(pos)
+    let fmt = f.header.format_version
+    if page_type(pos) == 1u32 {
+        let node_opt: Option<NativeValueNodePage> = try {
+            Option.Some(decode_value_node_page(pb, cid, off, fmt)?)
+        } catch { _ => Option.None }
+        match node_opt {
+            Option.Some(node) => {
+                for i in 0..node.children.len() {
+                    if !vm_collect_pages(f, node.children[i], mut out, depth + 1u64) { return false }
+                }
+                true
+            },
+            Option.None => false,
+        }
+    } else {
+        let leaf_opt: Option<NativeKeyValueLeafPage> = try {
+            Option.Some(decode_value_kv_leaf_page(pb, cid, off, fmt)?)
+        } catch { _ => Option.None }
+        match leaf_opt {
+            Option.Some(leaf) => {
+                out.replication_host_ids = leaf.replication_host_ids
+                out.meta_version = leaf.meta_version
+                for i in 0..leaf.keys.len() {
+                    out.keys.push(leaf.keys[i].clone())
+                    out.values.push(leaf.values[i].clone())
+                }
+                true
+            },
+            Option.None => false,
+        }
+    }
+}
+
+pub fn decode_value_map_chunk(raw: Vec<u8>) -> Option<NativeKeyValueLeafPage> {
+    let f = match NativeChunkFile.decode(raw) { Option.Some(x) => x, Option.None => return Option.None }
+    let pos = f.header.root_page_pos.to_u64()
+    let out = NativeKeyValueLeafPage.new()
+    if !vm_collect_pages(f, pos, mut out, 0u64) { return Option.None }
+    Option.Some(out)
+}

@@ -1,0 +1,60 @@
+namespace lealone.aose.tests;
+
+test "AOStorageTest open close maps temporary name and unknown type" {
+    let cfg = lealone.common.default_config()
+    let s = lealone.aose.AOStorage.new(cfg)
+    let m1 = s.open_map("AOStorageTest_map1".clone())
+    let m2 = s.open_map("AOStorageTest_map2".clone())
+    assert m1 != m2
+    assert lealone.aose.AOStorage.map_count(s) == 2u64
+    assert lealone.aose.AOStorage.has_map(s, "AOStorageTest_map1".clone())
+    assert lealone.aose.AOStorage.has_map(s, "AOStorageTest_map2".clone())
+
+    lealone.aose.AOStorage.close_map(mut s, "AOStorageTest_map1".clone())
+    assert lealone.aose.AOStorage.map_count(s) == 1u64
+    assert !lealone.aose.AOStorage.has_map(s, "AOStorageTest_map1".clone())
+    assert lealone.aose.AOStorage.has_map(s, "AOStorageTest_map2".clone())
+    assert lealone.aose.AOStorage.next_temporary_map_name(s).len() > 0u64
+
+    let bad = try {
+        let _ = lealone.aose.AOStorage.open_map_type(mut s, "xxx".clone(), "Unknow map type".clone())?
+        false
+    } catch {
+        lealone.common.DbError.Unsupported { .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "AOStorageTest backup and drop" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-aose-ao-storage-test"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base.clone())
+        let s = lealone.aose.AOStorage.new(cfg.clone())
+        let map = s.open_map("AOStorageTest_testBackupTo".clone())
+        for i in 1..=100u64 {
+            lealone.aose.AOStorage.put(mut s, map, lealone.common.Value.Int(i.to_i64()),
+                lealone.common.Value.Text("value${i}".clone()))?
+        }
+        let bdir = std.path.join(base.clone(), "testBackup".clone())
+        lealone.fs.FileUtils.create_directories(bdir.clone())?
+        let backup = std.path.join(bdir, "backup1.zip".clone())
+        lealone.aose.AOStorage.backup_to(s, backup.clone())?
+        assert lealone.fs.FileUtils.exists(backup.clone())
+        let raw = std.sys.Fs.read(backup)?
+        assert raw.len() > 0u64
+
+        let drop_map = s.open_map("AOStorageTest_testDrop".clone())
+        for i in 1..=100u64 {
+            lealone.aose.AOStorage.put(mut s, drop_map, lealone.common.Value.Int(i.to_i64()),
+                lealone.common.Value.Text("value${i}".clone()))?
+        }
+        let aose_dir = std.path.join(base.clone(), "aose".clone())
+        lealone.fs.FileUtils.create_directories(aose_dir.clone())?
+        assert lealone.fs.FileUtils.exists(aose_dir.clone())
+        lealone.aose.AOStorage.drop(mut s)
+        assert lealone.aose.AOStorage.map_count(s) == 0u64
+        assert !lealone.aose.AOStorage.has_map(s, "AOStorageTest_testDrop".clone())
+        assert !lealone.fs.FileUtils.exists(aose_dir)
+    }
+}

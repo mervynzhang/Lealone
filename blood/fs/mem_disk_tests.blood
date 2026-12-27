@@ -1,0 +1,26 @@
+namespace lealone.fs.tests;
+
+test "MemDiskTest folder size recursion and G/M unit formatting" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-memdisk-${std.sys.Clock.now()}"
+        let nested = std.path.join(base.clone(), "nested".clone())
+        lealone.fs.FileUtils.create_directories(nested.clone())?
+        let f1 = std.path.join(base.clone(), "a.bin".clone())
+        let f2 = std.path.join(nested.clone(), "b.bin".clone())
+        let b1: Vec<u8> = Vec.with_capacity(10u64)
+        for _ in 0..10u64 { b1.push(1u8) }
+        let b2: Vec<u8> = Vec.with_capacity(20u64)
+        for _ in 0..20u64 { b2.push(2u8) }
+        std.sys.Fs.write_atomic(f1.clone(), b1.view_of())?
+        std.sys.Fs.write_atomic(f2.clone(), b2.view_of())?
+        assert lealone.fs.FileUtils.folder_size(base.clone()) == 30u64
+        assert lealone.fs.MemDisk.folder_size(base.clone()) == 30u64
+        assert lealone.fs.MemDisk.folder_size(std.path.join(base.clone(), "missing".clone())) == 0u64
+        assert lealone.fs.MemDisk.to_m(20u64 * 1024u64 * 1024u64) == "20M"
+        assert lealone.fs.MemDisk.to_g(3u64 * 1024u64 * 1024u64 * 1024u64) == "3G"
+        assert lealone.fs.MemDisk.to_g(1536u64 * 1024u64 * 1024u64) == "1G"
+        let line = lealone.fs.MemDisk.disk_line("/".clone(), 4u64 * 1024u64 * 1024u64 * 1024u64, 3u64 * 1024u64 * 1024u64 * 1024u64)
+        assert line.contains("Total Space：4G") && line.contains("Used Space：1G") && line.contains("Free Space：3G")
+        lealone.fs.FileUtils.delete_recursive(base.clone())?
+    }
+}

@@ -1,0 +1,170 @@
+/// File-backed redo WAL for AOTE.
+namespace lealone.aote;
+
+pub struct WalRecord {
+    pub log_id: u64,
+    pub tx_id: u64,
+    pub ops: Vec<RedoOp>,
+}
+
+fn wal_dir(config: lealone.common.Config) -> str {
+    if config.redo_log_dir.len() > 0u64 {
+        std.path.join(config.base_dir, config.redo_log_dir.clone())
+    } else {
+        config.base_dir.clone()
+    }
+}
+
+pub fn wal_path(config: lealone.common.Config) -> str {
+    std.path.join(wal_dir(config), "wal.log")
+}
+
+fn wal_ensure_dir(config: lealone.common.Config) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let dir = wal_dir(config)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("make WAL dir failed"),
+    }
+}
+
+fn encode_redo_ops(mut out: lealone.common.DataBuffer, ops: Vec<RedoOp>) {
+    lealone.common.DataBuffer.put_u32(mut out, ops.len().to_u32())
+    let n = ops.len()
+    for i in 0..n {
+        match ops[i].clone() {
+            RedoOp.Put { map_id, key, value } => {
+                lealone.common.DataBuffer.put_byte(mut out, 1u8)
+                lealone.common.DataBuffer.put_u64(mut out, map_id)
+                lealone.common.encode_value(mut out, key)
+                lealone.common.encode_value(mut out, value)
+            },
+            RedoOp.Delete { map_id, key } => {
+                lealone.common.DataBuffer.put_byte(mut out, 2u8)
+                lealone.common.DataBuffer.put_u64(mut out, map_id)
+                lealone.common.encode_value(mut out, key)
+            },
+        }
+    }
+}
+
+fn decode_redo_ops(n: u64, mut r: lealone.common.ByteReader) -> Vec<RedoOp> fails { lealone.common.DbError } {
+    let ops: Vec<RedoOp> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let tag = r.read_byte()?
+        let map_id = r.read_u64()?
+        let key = lealone.common.decode_value(mut r)?
+        if tag == 1u8 {
+            let value = lealone.common.decode_value(mut r)?
+            ops.push(RedoOp.Put { map_id, key, value })
+        } else if tag == 2u8 {
+            ops.push(RedoOp.Delete { map_id, key })
+        } else {
+            fail lealone.common.corrupt("bad redo op tag")
+        }
+    }
+    ops
+}
+
+pub fn encode_wal_frame(log_id: u64, tx_id: u64, ops: Vec<RedoOp>) -> Vec<u8> {
+    let payload = lealone.common.DataBuffer.new()
+    lealone.common.DataBuffer.put_u64(mut payload, log_id)
+    lealone.common.DataBuffer.put_u64(mut payload, tx_id)
+    encode_redo_ops(mut payload, ops)
+    let pbytes = lealone.common.DataBuffer.view_of(payload)
+    let frame = lealone.common.DataBuffer.new()
+    lealone.common.DataBuffer.put_u32(mut frame, pbytes.len.to_u32())
+    lealone.common.DataBuffer.put_raw(mut frame, pbytes)
+    lealone.common.bytes_of_buffer(move frame)
+}
+
+pub fn append_wal_raw(
+    config: lealone.common.Config,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !config.persist { return }
+    wal_ensure_dir(config)?
+    let path = wal_path(config)
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("WAL append failed"),
+    }
+}
+
+pub fn append_wal(
+    config: lealone.common.Config,
+    log_id: u64,
+    tx_id: u64,
+    move ops: Vec<RedoOp>,
+) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !config.persist { return }
+    let frame = encode_wal_frame(log_id, tx_id, ops)
+    append_wal_raw(config, frame.view_of())?
+}
+
+pub fn read_wal(config: lealone.common.Config) -> Vec<WalRecord> needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let out: Vec<WalRecord> = Vec.new()
+    if !config.persist { return out }
+    let path = wal_path(config)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("WAL exists failed"),
+    }
+    if !exists { return out }
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("WAL read failed"),
+    }
+    let r = lealone.common.ByteReader.new(move raw)
+    let truncated = false
+    while r.remaining() > 0u64 {
+        if r.remaining() < 4u64 {
+            truncated = true
+            break
+        }
+        let len = r.read_u32()?.to_u64()
+        if r.remaining() < len {
+            truncated = true
+            break
+        }
+        let payload = r.read_raw(len)?
+        let pr = lealone.common.ByteReader.new(move payload)
+        let log_id = pr.read_u64()?
+        let tx_id = pr.read_u64()?
+        let nops = pr.read_u32()?.to_u64()
+        let ops = decode_redo_ops(nops, mut pr)?
+        out.push(WalRecord { log_id, tx_id, ops })
+    }
+    if truncated {
+        // Drop a torn trailing frame by rewriting the valid prefix.
+        let rebuilt = lealone.common.DataBuffer.new()
+        let n = out.len()
+        for i in 0..n {
+            let frame = encode_wal_frame(out[i].log_id, out[i].tx_id, out[i].ops.clone())
+            lealone.common.DataBuffer.put_raw(mut rebuilt, frame.view_of())
+        }
+        let clean = lealone.common.bytes_of_buffer(move rebuilt)
+        try {
+            std.sys.Fs.write_atomic(path, clean.view_of())?
+        } catch {
+            std.sys.IoError { .. } => fail lealone.common.io("WAL repair failed"),
+        }
+    }
+    out
+}
+
+pub fn clear_wal(config: lealone.common.Config) needs { std.sys.Fs } fails { lealone.common.DbError } {
+    if !config.persist { return }
+    wal_ensure_dir(config)?
+    let empty: Vec<u8> = Vec.new()
+    try {
+        std.sys.Fs.write(wal_path(config), empty)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("WAL clear failed"),
+    }
+}

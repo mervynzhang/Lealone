@@ -1,0 +1,29 @@
+/// End-to-end demo/tests tying the Blood Lealone core modules together.
+Package {
+    name: "demo"
+    caps: [.Net, .Clock, .Scheduler, .Stdio, .Fs, .Env, .Process]
+    test_caps: [.Net, .Clock, .Scheduler, .Stdio, .Fs, .Env, .Process]
+    ffi: Ffi {
+        common: Link {
+            c_sources: ["sc_jvm_bridge.c"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
+        symbols: ["sc_jvm_compile", "sc_jvm_compile_sources", "sc_jvm_url_parse", "sc_jvm_url_live_external_form", "sc_jvm_invoke", "sc_jvm_configure", "sc_jvm_discover", "sc_jvm_last_error"]
+    }
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "aose", caps: [.Fs] }
+        Dep { name: "aote", caps: [.Fs, .Clock] }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+        Dep { name: "sql", caps: [.Fs, .Clock] }
+        Dep { name: "net", caps: [.Net, .Clock, .Scheduler] }
+        Dep { name: "server", caps: [.Net, .Clock, .Scheduler, .Fs] }
+        Dep { name: "client", caps: [.Net, .Clock, .Scheduler, .Fs] }
+    ]
+    batches: [
+        Batch { name: "demo", include: ["demo/*.blood"], exclude: ["demo/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["demo/*_tests.blood"] }
+    ]
+}

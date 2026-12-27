@@ -1,0 +1,201 @@
+namespace lealone.sql.tests;
+
+priv fn cs_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+priv fn cs_churn_nullrow(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iterations: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let it = 0u64
+    while it < iterations && ok {
+        let id = 1i64
+        while id <= 8i64 && ok {
+            if !cs_ok(mt_try_exec(inbox, sid, "DELETE FROM t_nullrow WHERE id = ${id}")) {
+                ok = false
+            } else if !cs_ok(mt_try_exec(inbox, sid, "INSERT INTO t_nullrow(id, k, payload) VALUES(${id}, ${id}, '0123456789')")) {
+                ok = false
+            }
+            id += 1i64
+        }
+        it += 1u64
+    }
+    ok
+}
+
+priv fn cs_scan_no_null(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, scans: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let n = 0u64
+    while n < scans && ok {
+        match mt_try_exec(inbox, sid, "SELECT id FROM t_nullrow WHERE id >= 0") {
+            .Ok { rows, .. } => {
+                for i in 0..rows.len() {
+                    if rows[i].len() == 0u64 || rows[i][0].is_null() { ok = false }
+                }
+            },
+            .Error { .. } => { ok = false },
+        }
+        n += 1u64
+    }
+    ok
+}
+
+priv fn cs_insert_scan_rows(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, count: i64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let id = 1i64
+    while id <= count && ok {
+        if !cs_ok(mt_try_exec(inbox, sid, "INSERT INTO t_scan(id, k, payload) VALUES(${id}, ${id}, 'p${id}')")) {
+            ok = false
+        }
+        id += 1i64
+    }
+    ok
+}
+
+priv fn cs_delete_scan_rows(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, target_deleted: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let deleted = 0u64
+    let attempts = 0u64
+    while deleted < target_deleted && attempts < 2000u64 && ok {
+        match mt_try_exec(inbox, sid, "SELECT id FROM t_scan WHERE id <= 100 ORDER BY id LIMIT 1") {
+            .Ok { rows, .. } => {
+                if rows.len() == 0u64 {
+                    attempts += 1u64
+                } else {
+                    let id = rows[0][0].as_i64() ?? 0i64
+                    match mt_try_exec(inbox, sid, "DELETE FROM t_scan WHERE id = ${id}") {
+                        .Ok { changes, .. } => if changes == 1u64 { deleted += 1u64 },
+                        .Error { .. } => { ok = false },
+                    }
+                }
+            },
+            .Error { .. } => { ok = false },
+        }
+    }
+    ok && deleted == target_deleted
+}
+
+priv fn cs_scan_unique(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, scans: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let n = 0u64
+    while n < scans && ok {
+        if n % 5u64 == 0u64 {
+            if !cs_ok(mt_try_exec(inbox, sid, "CHECKPOINT")) { ok = false }
+        }
+        match mt_try_exec(inbox, sid, "SELECT id FROM t_scan WHERE id >= 0") {
+            .Ok { rows, .. } => {
+                let seen: Vec<i64> = Vec.new()
+                for i in 0..rows.len() {
+                    if rows[i].len() == 0u64 || rows[i][0].is_null() {
+                        ok = false
+                    } else {
+                        let id = rows[i][0].as_i64() ?? -1i64
+                        let found = false
+                        for j in 0..seen.len() {
+                            if seen[j] == id { found = true }
+                        }
+                        if found { ok = false } else { seen.push(id) }
+                    }
+                }
+                if seen.len() > 200u64 { ok = false }
+            },
+            .Error { .. } => { ok = false },
+        }
+        n += 1u64
+    }
+    ok
+}
+
+test "concurrent delete insert scan never returns null rows" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("nullrow_scan1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let _ = cs_ok(mt_try_submit(in0, "CREATE TABLE t_nullrow (id int primary key, k int, payload varchar(200))"))
+            let _ = cs_ok(mt_try_submit(in0, "INSERT INTO t_nullrow(id, k, payload) VALUES(1,1,'0123456789'),(2,2,'0123456789'),(3,3,'0123456789'),(4,4,'0123456789'),(5,5,'0123456789'),(6,6,'0123456789'),(7,7,'0123456789'),(8,8,'0123456789')"))
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let w0 = fork { cs_churn_nullrow(in0, sid0, 25u64) }
+            let w1 = fork { cs_scan_no_null(in1, sid1, 60u64) }
+            let b0 = w0.join_ok()
+            let b1 = w1.join_ok()
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            b0 && b1 && h0 >= 1u64 && h1 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "concurrent insert delete checkpoint scan returns no duplicates" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("scandup1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(128u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(128u64)
+        let in2 = std.sync.Channel.new<lealone.server.ServerJob>(128u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let s2 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(2u64, h, in2)
+            }
+            let _ = cs_ok(mt_try_submit(in0, "CREATE TABLE t_scan (id int primary key, k int, payload varchar(200))"))
+            let _ = cs_ok(mt_try_submit(in0, "CREATE INDEX idx_scan_k ON t_scan(k)"))
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sid2 = try { lealone.server.open_session(in2)? } catch { err => { let _ = err; 0u64 } }
+            let w0 = fork { cs_insert_scan_rows(in0, sid0, 200i64) }
+            let w1 = fork { cs_delete_scan_rows(in1, sid1, 100u64) }
+            let w2 = fork { cs_scan_unique(in2, sid2, 80u64) }
+            let b0 = w0.join_ok()
+            let b1 = w1.join_ok()
+            let b2 = w2.join_ok()
+            let final_ok = match mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM t_scan") {
+                .Ok { rows, .. } => rows.len() == 1u64 && rows[0][0].as_i64() == Option.Some(100i64),
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            mt_shutdown(in2)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            let h2 = s2.join_ok()
+            b0 && b1 && b2 && final_ok && h0 >= 1u64 && h1 >= 1u64 && h2 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in2, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

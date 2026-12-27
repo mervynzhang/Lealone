@@ -1,0 +1,89 @@
+namespace lealone.sql.tests;
+
+priv fn vw_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "CREATE VIEW select replace drop and nested views" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("view1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT, qty INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (1, 'apple', 5), (2, 'banana', 2), (3, 'cherry', 8)")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW big AS SELECT id, name, qty FROM items WHERE qty >= 5")?
+        assert db.view_count() == 1u64
+        let r = lealone.sql.execute(mut db, mut s, "SELECT name, qty * 2 AS doubled FROM big ORDER BY qty DESC")?
+        assert r.rows.len() == 2u64
+        assert vw_text(r, 0u64, 0u64) == "cherry"
+        assert vw_text(r, 0u64, 1u64) == "16"
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) AS n, SUM(qty) AS total FROM big")?
+        assert vw_text(r2, 0u64, 0u64) == "2"
+        assert vw_text(r2, 0u64, 1u64) == "13"
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW big2 AS SELECT name FROM big WHERE qty > 6")?
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT name FROM big2")?
+        assert r3.rows.len() == 1u64 && vw_text(r3, 0u64, 0u64) == "cherry"
+        lealone.sql.execute(mut db, mut s, "CREATE OR REPLACE VIEW big AS SELECT id, name, qty FROM items WHERE qty < 5")?
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT name FROM big")?
+        assert r4.rows.len() == 1u64 && vw_text(r4, 0u64, 0u64) == "banana"
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW tagged AS SELECT id, CASE WHEN qty > 4 THEN 'big' ELSE 'small' END AS tag FROM items")?
+        let r5 = lealone.sql.execute(mut db, mut s, "SELECT tag FROM tagged WHERE id = 3")?
+        assert vw_text(r5, 0u64, 0u64) == "big"
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW pair AS SELECT a.name AS a_name, b.name AS b_name FROM items a JOIN items b ON a.id < b.id")?
+        let r6 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) AS n FROM pair")?
+        assert vw_text(r6, 0u64, 0u64) == "3"
+        let r7 = lealone.sql.execute(mut db, mut s, "SELECT b_name FROM pair WHERE a_name = 'apple' ORDER BY b_name LIMIT 1")?
+        assert vw_text(r7, 0u64, 0u64) == "banana"
+        lealone.sql.execute(mut db, mut s, "DROP VIEW pair")?
+        lealone.sql.execute(mut db, mut s, "DROP VIEW tagged")?
+        assert db.view_count() == 2u64
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS tagged")?
+        db.close()
+    }
+}
+
+test "VIEW survives persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-view-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("viewdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v AS SELECT id, v FROM t WHERE id >= 2")?
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("viewdb", cfg)?
+        let s2 = db2.create_session()
+        assert db2.view_count() == 1u64
+        let r = lealone.sql.execute(mut db2, mut s2, "SELECT v FROM v")?
+        assert r.rows.len() == 1u64 && vw_text(r, 0u64, 0u64) == "b"
+        db2.close()
+    }
+}
+
+test "ViewTest create or replace force view comment and column aliases" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("view_java_test", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP VIEW IF EXISTS my_view")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ViewTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS ViewTest (id int, name varchar(500), b boolean)")?
+        lealone.sql.execute(mut db, mut s, "insert into ViewTest(id, name, b) values(1, 'a1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into ViewTest(id, name, b) values(1, 'b1', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into ViewTest(id, name, b) values(2, 'a2', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into ViewTest(id, name, b) values(2, 'b2', true)")?
+        lealone.sql.execute(mut db, mut s, "insert into ViewTest(id, name, b) values(3, 'a3', false)")?
+        lealone.sql.execute(mut db, mut s, "insert into ViewTest(id, name, b) values(3, 'b3', true)")?
+        lealone.sql.execute(mut db, mut s, "CREATE OR REPLACE FORCE VIEW IF NOT EXISTS my_view COMMENT IS 'my view' (f1,f2) AS SELECT id,name FROM ViewTest")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM my_view where f1>=2")?
+        assert vw_text(r, 0u64, 0u64) == "4"
+        let all = lealone.sql.execute(mut db, mut s, "SELECT * FROM my_view")?
+        assert all.rows.len() == 6u64
+        assert all.columns.len() == 2u64
+        assert lealone.db.eq_ci_str(all.columns[0].clone(), "f1".clone())
+        assert lealone.db.eq_ci_str(all.columns[1].clone(), "f2".clone())
+        let some = lealone.sql.execute(mut db, mut s, "SELECT f1, f2 FROM my_view WHERE f2 = 'b2'")?
+        assert some.rows.len() == 1u64
+        assert vw_text(some.clone(), 0u64, 0u64) == "2"
+        assert vw_text(some, 0u64, 1u64) == "b2"
+    }
+}

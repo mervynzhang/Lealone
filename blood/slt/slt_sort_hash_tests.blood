@@ -1,0 +1,14 @@
+namespace lealone.slt.tests;
+
+test "SltRunner applies rowsort and valuesort before hash comparison" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/opencode/blood-slt-sort-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "sort_hash.test".clone())
+        let script = "statement ok\ncreate table st(v int, w int)\n\nstatement ok\ninsert into st values(3, 13), (1, 11), (2, 12)\n\nquery I rowsort\nselect v from st\n----\n3 values hashing to c0710d6b4f15dfa88f600b0e6b624077\n\nquery II rowsort\nselect v, v + 10 from st\n----\n6 values hashing to 29bb0cfc686a4a63c7baff3b05fc34db\n\nquery II valuesort\nselect v, v + 10 from st\n----\n6 values hashing to 49db3b8bf7c887f8329c8ccf0f6cec7d\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let r = lealone.slt.SltRunner.run_file(file, "sort_hash.test".clone(), "slt_sort_hash_${std.sys.Clock.now()}")
+        assert r.q_total == 3i64 && r.q_pass == 3i64 && r.q_fail == 0i64
+        assert r.failures.len() == 0u64
+    }
+}

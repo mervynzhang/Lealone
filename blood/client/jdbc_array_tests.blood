@@ -1,0 +1,85 @@
+namespace lealone.client.tests;
+
+fn ja_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+fn ja_workflow(port: u16) -> bool needs { std.sys.Net } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let r0 = c.execute("CREATE TABLE JdbcArrayTest (f1 int, f2 long, f3 array)")?
+        let created = ja_ok(r0)
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        vals.push(lealone.common.Value.Int(1i64))
+        vals.push(lealone.common.Value.Int(2i64))
+        vals.push(lealone.common.Value.Int(3i64))
+        let arr = lealone.client.JdbcArray.new(vals)
+        let arr_ok = lealone.client.JdbcArray.get_array(arr.clone()).len() == 3u64
+        let lit = lealone.client.JdbcArray.to_sql_literal(arr.clone())
+        let lit_ok = lit == "(1,2,3)"
+        let r1 = c.execute("INSERT INTO JdbcArrayTest(f1, f2, f3) VALUES(1, 2, ${lit})")?
+        let inserted = match r1 { .Ok { changes, .. } => changes == 1u64, .Error { .. } => false }
+        let r2 = c.execute("SELECT f1, f2, f3 FROM JdbcArrayTest")?
+        let selected = match r2 {
+            .Ok { rows, .. } => {
+                if rows.len() != 1u64 { false } else {
+                    let ok0 = rows[0][0].as_i64() == Option.Some(1i64)
+                    let ok1 = rows[0][1].as_i64() == Option.Some(2i64)
+                    let items = lealone.client.JdbcArray.get_array(lealone.client.JdbcArray.from_value(rows[0][2].clone()) ?? lealone.client.JdbcArray.new(Vec.new()))
+                    ok0 && ok1 && items.len() == 3u64 &&
+                        items[0].as_i64() == Option.Some(1i64) &&
+                        items[1].as_i64() == Option.Some(2i64) &&
+                        items[2].as_i64() == Option.Some(3i64)
+                }
+            },
+            .Error { .. } => false,
+        }
+        let r3 = c.execute("DELETE FROM JdbcArrayTest WHERE f1 = 1")?
+        let deleted = match r3 { .Ok { changes, .. } => changes == 1u64, .Error { .. } => false }
+        created && arr_ok && lit_ok && inserted && selected && deleted
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+test "client JdbcArray createArrayOf setArray getArray over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("ja_client1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { ja_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served == 4u64
+        }
+        db.close()
+        assert ok
+    }
+}
+
+test "ARRAY column SQL literal and coercion" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ja_arr1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, f3 array)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, (1, 2, 3))")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT f3 FROM t WHERE id = 1")?
+        assert r.rows.len() == 1u64
+        let arr = lealone.client.JdbcArray.from_value(r.rows[0].values[0].clone())?
+        let items = lealone.client.JdbcArray.get_array(arr)
+        assert items.len() == 3u64 && items[0].as_i64() == Option.Some(1i64) && items[2].as_i64() == Option.Some(3i64)
+        let bad = try { lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'not-array')")?; false } catch { lealone.common.DbError.Constraint { .. } => true, _ => ? }
+        assert bad
+        db.close()
+    }
+}

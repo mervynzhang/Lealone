@@ -1,0 +1,511 @@
+/// WITH / recursive CTE support: materialize CTEs into derived literal-row queries
+/// and substitute CTE table references in the body query.
+namespace lealone.sql;
+
+pub struct CteMat {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub rows: Vec<lealone.db.Row>,
+}
+
+fn cte_find(mats: Vec<CteMat>, name: str) -> Option<CteMat> {
+    for i in 0..mats.len() {
+        if eq_ci(mats[i].name.clone(), name.clone()) {
+            return Option.Some(mats[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn cte_row_select(columns: Vec<str>, row: lealone.db.Row) -> Statement {
+    let items: Vec<SelectItem> = Vec.new()
+    for i in 0..columns.len() {
+        let v = if i < row.values.len() { row.values[i].clone() } else { lealone.common.Value.Null }
+        items.push(SelectItem.Expr {
+            expr: Operand.Literal { value: v },
+            alias: Option.Some(columns[i].clone()),
+        })
+    }
+    Statement.SelectQuery {
+        table: "".clone(),
+        table_alias: "".clone(),
+        derived: Option.None,
+        joins: Vec.new(),
+        items,
+        distinct: false,
+        filter: Option.None,
+        group_by: Vec.new(),
+        having: Option.None,
+        order_by: Vec.new(),
+        limit: Option.None,
+        offset: 0u64,
+    }
+}
+
+fn cte_rows_stmt(columns: Vec<str>, rows: Vec<lealone.db.Row>) -> Statement {
+    if rows.len() == 0u64 {
+        let items: Vec<SelectItem> = Vec.new()
+        for i in 0..columns.len() {
+            items.push(SelectItem.Expr {
+                expr: Operand.Literal { value: lealone.common.Value.Null },
+                alias: Option.Some(columns[i].clone()),
+            })
+        }
+        let flt = Option.Some(Expr.Truthy { expr: Operand.Literal { value: lealone.common.Value.Int(0i64) } })
+        return Statement.SelectQuery {
+            table: "", table_alias: "", derived: Option.None, joins: Vec.new(), items,
+            distinct: false, filter: flt, group_by: Vec.new(), having: Option.None,
+            order_by: Vec.new(), limit: Option.None, offset: 0u64,
+        }
+    }
+    let first = cte_row_select(columns.clone(), rows[0].clone())
+    let cur = first
+    for i in 1..rows.len() {
+        let rhs = cte_row_select(columns.clone(), rows[i].clone())
+        cur = Statement.Union { left: std.Box.new(move cur), right: std.Box.new(move rhs), all: true }
+    }
+    cur
+}
+
+fn cte_stmt_refs(mats: Vec<CteMat>, stmt: Statement) -> bool {
+    match stmt.clone() {
+        Statement.Select { table, .. } => cte_find(mats, table) is .Some(_),
+        Statement.SelectQuery { table, derived, joins, filter, having, .. } => {
+            if table.len() > 0u64 && cte_find(mats, table) is .Some(_) { return true }
+            match derived {
+                .Some(dq) => if cte_stmt_refs(mats.clone(), std.Box.get(dq).clone()) { return true },
+                .None => {},
+            }
+            for i in 0..joins.len() {
+                let j = joins[i].clone()
+                if j.table.len() > 0u64 && cte_find(mats.clone(), j.table) is .Some(_) { return true }
+                match j.query {
+                    .Some(jq) => if cte_stmt_refs(mats.clone(), std.Box.get(jq).clone()) { return true },
+                    .None => {},
+                }
+                match j.on {
+                    .Some(e) => if cte_expr_refs(mats.clone(), e) { return true },
+                    .None => {},
+                }
+            }
+            match filter {
+                .Some(e) => if cte_expr_refs(mats.clone(), e) { return true },
+                .None => {},
+            }
+            match having {
+                .Some(e) => if cte_expr_refs(mats, e) { return true },
+                .None => {},
+            }
+            false
+        },
+        Statement.Union { left, right, .. } => cte_stmt_refs(mats.clone(), std.Box.get(left).clone()) || cte_stmt_refs(mats, std.Box.get(right).clone()),
+        Statement.Intersect { left, right, .. } => cte_stmt_refs(mats.clone(), std.Box.get(left).clone()) || cte_stmt_refs(mats, std.Box.get(right).clone()),
+        Statement.Except { left, right, .. } => cte_stmt_refs(mats.clone(), std.Box.get(left).clone()) || cte_stmt_refs(mats, std.Box.get(right).clone()),
+        _ => false,
+    }
+}
+
+fn cte_expr_refs(mats: Vec<CteMat>, e: Expr) -> bool {
+    match e {
+        Expr.Compare { left, right, .. } => cte_op_refs(mats.clone(), left) || cte_op_refs(mats, right),
+        Expr.IsNull { left, .. } => cte_op_refs(mats, left),
+        Expr.Like { left, pattern, escape, .. } => cte_op_refs(mats.clone(), left) || cte_op_refs(mats.clone(), pattern.clone()) || match escape { .Some(e) => cte_op_refs(mats, e), .None => false },
+        Expr.InList { left, values, .. } => {
+            if cte_op_refs(mats.clone(), left) { return true }
+            for i in 0..values.len() { if cte_op_refs(mats.clone(), values[i].clone()) { return true } }
+            false
+        },
+        Expr.InSubquery { query, .. } => cte_stmt_refs(mats, std.Box.get(query).clone()),
+        Expr.Exists { query, .. } => cte_stmt_refs(mats, std.Box.get(query).clone()),
+        Expr.QuantifiedSubquery { left, query, .. } => cte_op_refs(mats.clone(), left) || cte_stmt_refs(mats, std.Box.get(query).clone()),
+        Expr.Between { left, low, high, .. } => cte_op_refs(mats.clone(), left) || cte_op_refs(mats.clone(), low) || cte_op_refs(mats, high),
+        Expr.Truthy { expr } => cte_op_refs(mats, expr),
+        Expr.And { left, right } => cte_expr_refs(mats.clone(), left) || cte_expr_refs(mats, right),
+        Expr.Or { left, right } => cte_expr_refs(mats.clone(), left) || cte_expr_refs(mats, right),
+        Expr.Not { expr } => cte_expr_refs(mats, expr),
+    }
+}
+
+fn cte_op_refs(mats: Vec<CteMat>, op: Operand) -> bool {
+    match op {
+        Operand.Subquery { query } => cte_stmt_refs(mats, std.Box.get(query).clone()),
+        Operand.Unary { expr, .. } => cte_op_refs(mats, std.Box.get(expr).clone()),
+        Operand.Binary { left, right, .. } => cte_op_refs(mats.clone(), std.Box.get(left).clone()) || cte_op_refs(mats, std.Box.get(right).clone()),
+        Operand.Func { args, .. } => {
+            for i in 0..args.len() { if cte_op_refs(mats.clone(), args[i].clone()) { return true } }
+            false
+        },
+        Operand.Cast { expr, .. } => cte_op_refs(mats, std.Box.get(expr).clone()),
+        Operand.Case { whens, else_expr } => {
+            for i in 0..whens.len() {
+                if cte_expr_refs(mats.clone(), std.Box.get(whens[i].0.clone()).clone()) { return true }
+                if cte_op_refs(mats.clone(), std.Box.get(whens[i].1.clone()).clone()) { return true }
+            }
+            match else_expr {
+                .Some(eb) => cte_op_refs(mats, std.Box.get(eb).clone()),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn cte_rewrite_operand(mats: Vec<CteMat>, op: Operand) -> Operand fails { lealone.common.DbError } {
+    match op.clone() {
+        Operand.Subquery { query } => {
+            let q = cte_rewrite_stmt(mats, std.Box.get(query).clone())?
+            Operand.Subquery { query: std.Box.new(move q) }
+        },
+        Operand.Unary { op: uop, expr } => {
+            let inner = cte_rewrite_operand(mats, std.Box.get(expr).clone())?
+            Operand.Unary { op: uop, expr: std.Box.new(move inner) }
+        },
+        Operand.Binary { op: bop, left, right } => {
+            let l = cte_rewrite_operand(mats.clone(), std.Box.get(left).clone())?
+            let r = cte_rewrite_operand(mats, std.Box.get(right).clone())?
+            Operand.Binary { op: bop, left: std.Box.new(move l), right: std.Box.new(move r) }
+        },
+        Operand.Func { name, args } => {
+            let nargs: Vec<Operand> = Vec.new()
+            for i in 0..args.len() {
+                nargs.push(cte_rewrite_operand(mats.clone(), args[i].clone())?)
+            }
+            Operand.Func { name: name.clone(), args: nargs }
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let inner = cte_rewrite_operand(mats, std.Box.get(expr).clone())?
+            Operand.Cast { expr: std.Box.new(move inner), kind, type_spec: type_spec.clone() }
+        },
+        Operand.Case { whens, else_expr } => {
+            let nw: Vec<(std.Box<Expr>, std.Box<Operand>)> = Vec.new()
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                let c = cte_rewrite_expr(mats.clone(), std.Box.get(cb).clone())?
+                let v = cte_rewrite_operand(mats.clone(), std.Box.get(vb).clone())?
+                nw.push((std.Box.new(move c), std.Box.new(move v)))
+            }
+            let ne: Option<std.Box<Operand>> = match else_expr {
+                .Some(eb) => Option.Some(std.Box.new(cte_rewrite_operand(mats, std.Box.get(eb).clone())?)),
+                .None => Option.None,
+            }
+            Operand.Case { whens: nw, else_expr: ne }
+        },
+        Operand.Array { items } => {
+            let nitems: Vec<Operand> = Vec.new()
+            for i in 0..items.len() {
+                nitems.push(cte_rewrite_operand(mats.clone(), items[i].clone())?)
+            }
+            Operand.Array { items: nitems }
+        },
+        Operand.BoolExpr { expr } => {
+            let be = cte_rewrite_expr(mats, std.Box.get(expr).clone())?
+            Operand.BoolExpr { expr: std.Box.new(move be) }
+        },
+        other => other,
+    }
+}
+
+fn cte_rewrite_expr(mats: Vec<CteMat>, e: Expr) -> Expr fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, op, right } => {
+            let l = cte_rewrite_operand(mats.clone(), left)?
+            let r = cte_rewrite_operand(mats, right)?
+            Expr.Compare { left: l, op, right: r }
+        },
+        Expr.IsNull { left, negated } => {
+            let l = cte_rewrite_operand(mats, left)?
+            Expr.IsNull { left: l, negated }
+        },
+        Expr.Like { left, pattern, escape, negated } => {
+            let l = cte_rewrite_operand(mats.clone(), left)?
+            let p = cte_rewrite_operand(mats.clone(), pattern)?
+            let e: Option<Operand> = match escape {
+                .Some(eb) => Option.Some(cte_rewrite_operand(mats, eb)?),
+                .None => Option.None,
+            }
+            Expr.Like { left: l, pattern: p, escape: e, negated }
+        },
+        Expr.InList { left, values, negated } => {
+            let l = cte_rewrite_operand(mats.clone(), left)?
+            let vs: Vec<Operand> = Vec.new()
+            for i in 0..values.len() {
+                vs.push(cte_rewrite_operand(mats.clone(), values[i].clone())?)
+            }
+            Expr.InList { left: l, values: vs, negated }
+        },
+        Expr.InSubquery { left, query, negated } => {
+            let l = cte_rewrite_operand(mats.clone(), left)?
+            let q = cte_rewrite_stmt(mats, std.Box.get(query).clone())?
+            Expr.InSubquery { left: l, query: std.Box.new(move q), negated }
+        },
+        Expr.Exists { query, negated } => {
+            let q = cte_rewrite_stmt(mats, std.Box.get(query).clone())?
+            Expr.Exists { query: std.Box.new(move q), negated }
+        },
+        Expr.QuantifiedSubquery { left, op, query, all } => {
+            let l = cte_rewrite_operand(mats.clone(), left)?
+            let q = cte_rewrite_stmt(mats, std.Box.get(query).clone())?
+            Expr.QuantifiedSubquery { left: l, op, query: std.Box.new(move q), all }
+        },
+        Expr.Between { left, low, high, negated } => {
+            let l = cte_rewrite_operand(mats.clone(), left)?
+            let lo = cte_rewrite_operand(mats.clone(), low)?
+            let hi = cte_rewrite_operand(mats, high)?
+            Expr.Between { left: l, low: lo, high: hi, negated }
+        },
+        Expr.Truthy { expr } => {
+            let x = cte_rewrite_operand(mats, expr)?
+            Expr.Truthy { expr: x }
+        },
+        Expr.And { left, right } => {
+            let l = cte_rewrite_expr(mats.clone(), left)?
+            let r = cte_rewrite_expr(mats, right)?
+            Expr.And { left: l, right: r }
+        },
+        Expr.Or { left, right } => {
+            let l = cte_rewrite_expr(mats.clone(), left)?
+            let r = cte_rewrite_expr(mats, right)?
+            Expr.Or { left: l, right: r }
+        },
+        Expr.Not { expr } => {
+            let x = cte_rewrite_expr(mats, expr)?
+            Expr.Not { expr: x }
+        },
+    }
+}
+
+fn cte_rewrite_stmt(mats: Vec<CteMat>, stmt: Statement) -> Statement fails { lealone.common.DbError } {
+    match stmt.clone() {
+        Statement.Select { table, columns, filter } => {
+            match cte_find(mats, table.clone()) {
+                .Some(cm) => {
+                    let items: Vec<SelectItem> = Vec.new()
+                    if columns.len() == 1u64 && columns[0] == "*" {
+                        for i in 0..cm.columns.len() {
+                            items.push(SelectItem.Column { name: cm.columns[i].clone(), alias: Option.None })
+                        }
+                    } else {
+                        for i in 0..columns.len() {
+                            items.push(SelectItem.Column { name: columns[i].clone(), alias: Option.None })
+                        }
+                    }
+                    let f = expr_of_opt_filter(filter)
+                    let f2: Option<Expr> = match f {
+                        .Some(e) => Option.Some(cte_rewrite_expr(mats, e)?),
+                        .None => Option.None,
+                    }
+                    let rowsq = cte_rows_stmt(cm.columns.clone(), cm.rows.clone())
+                    Statement.SelectQuery {
+                        table: "", table_alias: table, derived: Option.Some(std.Box.new(move rowsq)),
+                        joins: Vec.new(), items, distinct: false, filter: f2, group_by: Vec.new(),
+                        having: Option.None, order_by: Vec.new(), limit: Option.None, offset: 0u64,
+                    }
+                },
+                .None => Statement.Select { table, columns, filter },
+            }
+        },
+        Statement.SelectQuery {
+            table, table_alias, derived, joins, items, distinct, filter, group_by, having, order_by, limit, offset,
+        } => {
+            let new_items: Vec<SelectItem> = Vec.new()
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    SelectItem.Expr { expr, alias } => {
+                        let ne = cte_rewrite_operand(mats.clone(), expr)?
+                        new_items.push(SelectItem.Expr { expr: ne, alias })
+                    },
+                    other => new_items.push(other),
+                }
+            }
+            let derived2: Option<std.Box<Statement>> = match derived {
+                .Some(dq) => Option.Some(std.Box.new(cte_rewrite_stmt(mats.clone(), std.Box.get(dq).clone())?)),
+                .None => Option.None,
+            };
+            let new_joins: Vec<JoinSpec> = Vec.new()
+            for i in 0..joins.len() {
+                let j = joins[i].clone()
+                let mut_q: Option<std.Box<Statement>> = match j.query {
+                    .Some(jq) => Option.Some(std.Box.new(cte_rewrite_stmt(mats.clone(), std.Box.get(jq).clone())?)),
+                    .None => Option.None,
+                };
+                let mut_tbl = j.table.clone()
+                match cte_find(mats.clone(), j.table.clone()) {
+                    .Some(cm) => {
+                        let rowsq = cte_rows_stmt(cm.columns.clone(), cm.rows.clone())
+                        mut_q = Option.Some(std.Box.new(move rowsq))
+                        mut_tbl = ""
+                    },
+                    .None => {},
+                }
+                let non: Option<Expr> = match j.on {
+                    .Some(e) => Option.Some(cte_rewrite_expr(mats.clone(), e)?),
+                    .None => Option.None,
+                }
+                new_joins.push(JoinSpec { kind: j.kind, table: mut_tbl, alias: j.alias.clone(), query: mut_q, on: non, using_cols: j.using_cols.clone(), natural: j.natural })
+            }
+            let nfilter: Option<Expr> = match filter {
+                .Some(e) => Option.Some(cte_rewrite_expr(mats.clone(), e)?),
+                .None => Option.None,
+            };
+            let nhaving: Option<Expr> = match having {
+                .Some(e) => Option.Some(cte_rewrite_expr(mats.clone(), e)?),
+                .None => Option.None,
+            };
+            let mut_tbl = table.clone()
+            let mut_der = derived2
+            match cte_find(mats, table.clone()) {
+                .Some(cm) => {
+                    let rowsq = cte_rows_stmt(cm.columns.clone(), cm.rows.clone())
+                    mut_der = Option.Some(std.Box.new(move rowsq))
+                    mut_tbl = ""
+                },
+                .None => {},
+            }
+            Statement.SelectQuery {
+                table: mut_tbl, table_alias, derived: mut_der, joins: new_joins, items: new_items,
+                distinct, filter: nfilter, group_by, having: nhaving, order_by, limit, offset,
+            }
+        },
+        Statement.Union { left, right, all } => {
+            let l = cte_rewrite_stmt(mats.clone(), std.Box.get(left).clone())?
+            let r = cte_rewrite_stmt(mats, std.Box.get(right).clone())?
+            Statement.Union { left: std.Box.new(move l), right: std.Box.new(move r), all }
+        },
+        Statement.Intersect { left, right, all } => {
+            let l = cte_rewrite_stmt(mats.clone(), std.Box.get(left).clone())?
+            let r = cte_rewrite_stmt(mats, std.Box.get(right).clone())?
+            Statement.Intersect { left: std.Box.new(move l), right: std.Box.new(move r), all }
+        },
+        Statement.Except { left, right, all } => {
+            let l = cte_rewrite_stmt(mats.clone(), std.Box.get(left).clone())?
+            let r = cte_rewrite_stmt(mats, std.Box.get(right).clone())?
+            Statement.Except { left: std.Box.new(move l), right: std.Box.new(move r), all }
+        },
+        Statement.InsertSelect { table, columns, query } => {
+            let q = cte_rewrite_stmt(mats, std.Box.get(query).clone())?
+            Statement.InsertSelect { table, columns, query: std.Box.new(move q) }
+        },
+        Statement.UpdateWhere { table, assignments, filter } => {
+            let f: Option<Expr> = match filter {
+                .Some(e) => Option.Some(cte_rewrite_expr(mats, e)?),
+                .None => Option.None,
+            }
+            Statement.UpdateWhere { table, assignments, filter: f }
+        },
+        Statement.DeleteWhere { table, filter, limit } => {
+            let f: Option<Expr> = match filter {
+                .Some(e) => Option.Some(cte_rewrite_expr(mats, e)?),
+                .None => Option.None,
+            }
+            Statement.DeleteWhere { table, filter: f, limit }
+        },
+        Statement.With { recursive, ctes, body } => {
+            let b = cte_rewrite_stmt(mats, std.Box.get(body).clone())?
+            Statement.With { recursive, ctes, body: std.Box.new(move b) }
+        },
+        other => other,
+    }
+}
+
+fn cte_rows_in(rows: Vec<lealone.db.Row>, r: lealone.db.Row) -> bool {
+    for i in 0..rows.len() {
+        if rows_equal(rows[i].clone(), r.clone()) { return true }
+    }
+    false
+}
+
+fn cte_apply_columns(res: QueryResult, cols: Vec<str>) -> QueryResult fails { lealone.common.DbError } {
+    if cols.len() > 0u64 && cols.len() != res.columns.len() {
+        fail lealone.common.constraint("CTE column count mismatch")
+    }
+    let out_cols = if cols.len() > 0u64 { cols } else { res.columns.clone() }
+    QueryResult { columns: out_cols, rows: res.rows.clone(), column_types: Vec.new(), changes: res.changes }
+}
+
+fn cte_eval_query(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    query: Statement,
+    mats: Vec<CteMat>,
+) -> QueryResult needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let rw = cte_rewrite_stmt(mats, query)?
+    resolve_stmt_select(mut db, tx, rw)?
+}
+
+fn cte_materialize(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    recursive: bool,
+    cte: CteDef,
+    prior: Vec<CteMat>,
+) -> CteMat needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let q = std.Box.get(cte.query).clone()
+    let is_union = q is Statement.Union { .. }
+    if !recursive || !is_union {
+        let res = cte_eval_query(mut db, tx, q, prior)?
+        let res2 = cte_apply_columns(res, cte.columns.clone())?
+        return CteMat { name: cte.name.clone(), columns: res2.columns.clone(), rows: res2.rows.clone() }
+    }
+    match q.clone() {
+        Statement.Union { left, right, all } => {
+            let dummy = CteMat { name: cte.name.clone(), columns: cte.columns.clone(), rows: Vec.new() }
+            let mut_check: Vec<CteMat> = prior.clone()
+            mut_check.push(dummy)
+            let has_self = cte_stmt_refs(mut_check, std.Box.get(right).clone())
+            if !has_self {
+                let res = cte_eval_query(mut db, tx, q, prior)?
+                let res2 = cte_apply_columns(res, cte.columns.clone())?
+                return CteMat { name: cte.name.clone(), columns: res2.columns.clone(), rows: res2.rows.clone() }
+            }
+            let anchor_res = cte_eval_query(mut db, tx, std.Box.get(left).clone(), prior.clone())?
+            let anchor2 = cte_apply_columns(anchor_res, cte.columns.clone())?
+            let cols = anchor2.columns.clone()
+            let result_rows: Vec<lealone.db.Row> = Vec.new()
+            let seen: Vec<lealone.db.Row> = Vec.new()
+            let working: Vec<lealone.db.Row> = Vec.new()
+            for i in 0..anchor2.rows.len() {
+                let r = anchor2.rows[i].clone()
+                if all {
+                    result_rows.push(r.clone())
+                    working.push(r)
+                } else if !cte_rows_in(seen.clone(), r.clone()) {
+                    seen.push(r.clone())
+                    result_rows.push(r.clone())
+                    working.push(r)
+                }
+            }
+            let iter = 0u64
+            while working.len() > 0u64 && iter < 1000u64 {
+                iter += 1u64
+                let self_mat = CteMat { name: cte.name.clone(), columns: cols.clone(), rows: working.clone() }
+                let mut_mats = prior.clone()
+                mut_mats.push(self_mat)
+                let step_res = cte_eval_query(mut db, tx, std.Box.get(right).clone(), mut_mats)?
+                if step_res.columns.len() != cols.len() {
+                    fail lealone.common.constraint("recursive CTE column count mismatch")
+                }
+                if step_res.rows.len() == 0u64 { break }
+                let next_working: Vec<lealone.db.Row> = Vec.new()
+                for i in 0..step_res.rows.len() {
+                    let r = step_res.rows[i].clone()
+                    if all {
+                        result_rows.push(r.clone())
+                        next_working.push(r)
+                    } else if !cte_rows_in(seen.clone(), r.clone()) {
+                        seen.push(r.clone())
+                        result_rows.push(r.clone())
+                        next_working.push(r)
+                    }
+                }
+                working = next_working
+            }
+            CteMat { name: cte.name.clone(), columns: cols.clone(), rows: result_rows }
+        },
+        _ => {
+            let res = cte_eval_query(mut db, tx, q, prior)?
+            let res2 = cte_apply_columns(res, cte.columns.clone())?
+            CteMat { name: cte.name.clone(), columns: res2.columns.clone(), rows: res2.rows.clone() }
+        },
+    }
+}

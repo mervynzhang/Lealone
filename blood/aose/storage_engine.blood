@@ -1,0 +1,60 @@
+/// AOStorageEngine plugin, builder and LOB storage factory vocabulary.
+namespace lealone.aose;
+
+pub struct AOStorageBuilder {
+    pub storage_path: str,
+    pub config: lealone.common.Config,
+    pub key: str,
+}
+
+pub fn AOStorageBuilder.new() -> AOStorageBuilder {
+    AOStorageBuilder {
+        storage_path: "".clone(),
+        config: lealone.common.default_config(),
+        key: "".clone(),
+    }
+}
+
+pub fn AOStorageBuilder.storage_path(mut b: AOStorageBuilder, path: str) -> () {
+    b.storage_path = path.clone()
+}
+
+pub fn AOStorageBuilder.page_size(mut b: AOStorageBuilder, n: u64) -> () {
+    b.config.page_size = n
+}
+
+pub fn AOStorageBuilder.encryption_key(mut b: AOStorageBuilder, key: str) -> () {
+    b.key = key.clone()
+}
+
+pub fn AOStorageBuilder.in_memory(mut b: AOStorageBuilder) -> () {
+    b.config.persist = false
+}
+
+pub fn AOStorageBuilder.open_storage(b: AOStorageBuilder) -> AOStorage {
+    let s = AOStorage.new(b.config.clone())
+    if b.storage_path.len() > 0u64 { s.storage_path = b.storage_path.clone() }
+    s
+}
+
+pub struct AOStorageEngine {
+    pub engine_name: str,
+}
+
+pub fn AOStorageEngine.new() -> AOStorageEngine {
+    AOStorageEngine { engine_name: "AOSE".clone() }
+}
+
+pub fn AOStorageEngine.get_name(e: AOStorageEngine) -> str {
+    e.engine_name.clone()
+}
+
+pub fn AOStorageEngine.get_storage_builder(e: AOStorageEngine) -> AOStorageBuilder {
+    let _ = e
+    AOStorageBuilder.new()
+}
+
+pub fn AOStorageEngine.get_lob_storage(e: AOStorageEngine, storage: AOStorage) -> LobStreamStorage {
+    let _ = e
+    LobStreamStorage.new(storage.config.clone())
+}

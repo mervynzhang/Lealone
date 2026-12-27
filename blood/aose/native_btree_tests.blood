@@ -1,0 +1,1001 @@
+namespace lealone.aose.tests;
+
+priv fn nbt_t_vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn nbt_t_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn nbt_t_md5_hex(raw: Vec<u8>) -> str {
+    let dig = std.crypto.md5(raw.view_of())
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16u64 {
+        let v = dig[i].to_u64()
+        out.push_byte(digits.byte((v >> 4u64) & 15u64))
+        out.push_byte(digits.byte(v & 15u64))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "Java AOSE primary row leaf page semantic read and byte-identical rewrite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_t_8_8_c_2_2.db".clone())?
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let pos = chunk.pages[0].pos
+        let page_bytes = match chunk.clone().page_bytes(pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert page_bytes.len() == 24u64
+        let page = lealone.aose.decode_primary_row_leaf_page(page_bytes.clone(), 2u32, 0u32, 2u32)?
+        assert page.keys.len() == 2u64
+        assert page.keys[0] == 1i64
+        assert page.keys[1] == 2i64
+        assert page.rows.len() == 2u64
+        assert page.replication_host_ids == 0i32
+        assert page.meta_version == 0i32
+        match page.rows[0][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 1i32,
+            _ => assert false,
+        }
+        match page.rows[0][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "a",
+            _ => assert false,
+        }
+        match page.rows[1][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 2i32,
+            _ => assert false,
+        }
+        match page.rows[1][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "b",
+            _ => assert false,
+        }
+        let reencoded = lealone.aose.encode_primary_row_leaf_page(page.clone(), 2u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(reencoded.clone(), page_bytes.clone())
+
+        // Rebuild the whole chunk from semantic page data and match the unmodified Java file.
+        let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+        pages.push(lealone.aose.NativeChunkPageEntry.new(pos, reencoded.len().to_u32()))
+        let removed: Vec<u64> = Vec.new()
+        let rebuilt = lealone.aose.NativeChunkFile.encode(
+            chunk.header.clone(),
+            reencoded,
+            pages,
+            removed,
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "dc8000923da1a2d9c11ec7951f629234"
+    }
+}
+
+test "native row page value codec roundtrip common scalar types" {
+    let p = lealone.aose.NativeRowLeafPage.new()
+    p.keys.push(10i64)
+    p.keys.push(20i64)
+    let row1: Vec<lealone.aose.NativeValue> = Vec.new()
+    row1.push(lealone.aose.NativeValue.Int(5i32))
+    row1.push(lealone.aose.NativeValue.Text("hello".clone()))
+    row1.push(lealone.aose.NativeValue.Bool(true))
+    row1.push(lealone.aose.NativeValue.Int(-3i32))
+    p.rows.push(row1)
+    let row2: Vec<lealone.aose.NativeValue> = Vec.new()
+    row2.push(lealone.aose.NativeValue.Long(100i64))
+    row2.push(lealone.aose.NativeValue.Double(3.25f64))
+    row2.push(lealone.aose.NativeValue.Float(2.5f32))
+    row2.push(lealone.aose.NativeValue.Bytes(nbt_t_str_bytes("xy".clone())))
+    p.rows.push(row2)
+    p.meta_version = 7i32
+    let raw = lealone.aose.encode_primary_row_leaf_page(p.clone(), 9u32, 64u32, 2u32)
+    let dec = lealone.aose.decode_primary_row_leaf_page(raw, 9u32, 64u32, 2u32)?
+    assert dec.keys.len() == 2u64 && dec.keys[0] == 10i64 && dec.keys[1] == 20i64
+    assert dec.meta_version == 7i32
+    assert dec.rows.len() == 2u64
+    match dec.rows[0][0].clone() {
+        lealone.aose.NativeValue.Int(v) => assert v == 5i32,
+        _ => assert false,
+    }
+    match dec.rows[0][1].clone() {
+        lealone.aose.NativeValue.Text(v) => assert v == "hello",
+        _ => assert false,
+    }
+    match dec.rows[0][2].clone() {
+        lealone.aose.NativeValue.Bool(v) => assert v,
+        _ => assert false,
+    }
+    match dec.rows[0][3].clone() {
+        lealone.aose.NativeValue.Int(v) => assert v == -3i32,
+        _ => assert false,
+    }
+    match dec.rows[1][0].clone() {
+        lealone.aose.NativeValue.Long(v) => assert v == 100i64,
+        _ => assert false,
+    }
+    match dec.rows[1][1].clone() {
+        lealone.aose.NativeValue.Double(v) => assert v == 3.25f64,
+        _ => assert false,
+    }
+    match dec.rows[1][2].clone() {
+        lealone.aose.NativeValue.Float(v) => assert v == 2.5f32,
+        _ => assert false,
+    }
+    match dec.rows[1][3].clone() {
+        lealone.aose.NativeValue.Bytes(v) => assert nbt_t_vec_eq(v, nbt_t_str_bytes("xy".clone())),
+        _ => assert false,
+    }
+}
+
+test "native row page enum uses Java ENUM tag 25 ordinal and typed column metadata" {
+    let p = lealone.aose.NativeRowLeafPage.new()
+    p.keys.push(1i64)
+    let row: Vec<lealone.aose.NativeValue> = Vec.new()
+    row.push(lealone.aose.NativeValue.Int(1i32))
+    row.push(lealone.aose.NativeValue.Enum(2i64))
+    p.rows.push(row)
+    let raw = lealone.aose.encode_primary_row_leaf_page(p.clone(), 2u32, 0u32, 2u32)
+    // Java DataBuffer.writeValue(Value.ENUM): tag 25 followed by varint ordinal 2.
+    assert raw[12u64] == 25u8 && raw[13u64] == 2u8
+    let dec = lealone.aose.decode_primary_row_leaf_page(raw, 2u32, 0u32, 2u32)?
+    match dec.rows[0][1].clone() {
+        lealone.aose.NativeValue.Enum(ord) => assert ord == 2i64,
+        _ => assert false,
+    }
+    let cols: Vec<lealone.aose.NativeColumnMeta> = Vec.new()
+    let path: Vec<u64> = Vec.new()
+    path.push(1u64)
+    cols.push(lealone.aose.NativeColumnMeta.new(path.clone(), "enum:,GREEN".clone()))
+    let schema = lealone.aose.encode_native_column_meta(cols)
+    let dcols = match lealone.aose.decode_native_column_meta(schema) {
+        Option.Some(c) => c,
+        Option.None => { assert false; let empty: Vec<lealone.aose.NativeColumnMeta> = Vec.new(); empty },
+    }
+    assert dcols.len() == 1u64 && dcols[0].type_spec == "enum:,GREEN"
+    let meta = lealone.aose.columns_to_enum_meta(dcols)
+    let kv = lealone.aose.NativeKeyValueLeafPage.new()
+    kv.keys.push(lealone.aose.NativeValue.Long(1i64))
+    let v: Vec<lealone.aose.NativeValue> = Vec.new()
+    v.push(lealone.aose.NativeValue.Enum(3i64))
+    kv.values.push(lealone.aose.NativeValue.Array(v))
+    let kv_raw = lealone.aose.encode_value_map_chunk_bytes(kv, 2u32)
+    let dec2 = match lealone.aose.decode_value_map_chunk(kv_raw) {
+        Option.Some(l) => l,
+        Option.None => { assert false; lealone.aose.NativeKeyValueLeafPage.new() },
+    }
+    assert dec2.keys.len() == 1u64 && dec2.values.len() == 1u64
+    let col2: Vec<lealone.aose.NativeColumnMeta> = Vec.new()
+    let p2: Vec<u64> = Vec.new()
+    p2.push(1u64)
+    p2.push(0u64)
+    col2.push(lealone.aose.NativeColumnMeta.new(p2, "enum:,,RED".clone()))
+    let meta2 = lealone.aose.columns_to_enum_meta(col2)
+    assert meta.len() == 2u64 && meta[1u64].label == "GREEN" && meta2.len() == 3u64 && meta2[2u64].label == "RED"
+}
+
+test "Java AOSE KeyValuePage value map chunk decode encode byte-identical" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_keyvalue_c_1_1.db".clone())?
+        assert raw.len() == 8237u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        assert chunk.header.id == 1u32 && chunk.header.map_size == 3i64
+        match chunk.header.map_max_key {
+            .Some(x) => assert x == 3i64,
+            .None => assert false,
+        }
+        assert chunk.pages.len() == 1u64
+        let pos = chunk.header.root_page_pos.to_u64()
+        let page_bytes = match chunk.clone().page_bytes(pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        let leaf = lealone.aose.decode_value_kv_leaf_page(page_bytes.clone(), 1u32, 0u32, 2u32)?
+        assert leaf.keys.len() == 3u64 && leaf.values.len() == 3u64
+        match leaf.keys[0u64].clone() { lealone.aose.NativeValue.Long(x) => assert x == 1i64, _ => assert false }
+        match leaf.keys[1u64].clone() { lealone.aose.NativeValue.Long(x) => assert x == 2i64, _ => assert false }
+        match leaf.keys[2u64].clone() { lealone.aose.NativeValue.Long(x) => assert x == 3i64, _ => assert false }
+        match leaf.values[0u64].clone() { lealone.aose.NativeValue.Text(t) => assert t == "one", _ => assert false }
+        match leaf.values[1u64].clone() {
+            lealone.aose.NativeValue.Array(items) => {
+                assert items.len() == 3u64
+                match items[0u64].clone() { lealone.aose.NativeValue.Int(x) => assert x == 7i32, _ => assert false }
+                match items[1u64].clone() { lealone.aose.NativeValue.Text(t) => assert t == "x", _ => assert false }
+                match items[2u64].clone() { lealone.aose.NativeValue.Enum(x) => assert x == 2i64, _ => assert false }
+            },
+            _ => assert false,
+        }
+        match leaf.values[2u64].clone() {
+            lealone.aose.NativeValue.Bytes(b) => assert b.len() == 3u64 && b[0u64] == 1u8 && b[2u64] == 3u8,
+            _ => assert false,
+        }
+        let reencoded = lealone.aose.encode_value_kv_leaf_page(leaf.clone(), 1u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(reencoded.clone(), page_bytes)
+        let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+        pages.push(lealone.aose.NativeChunkPageEntry.new(pos, reencoded.len().to_u32()))
+        let removed: Vec<u64> = Vec.new()
+        let rebuilt = lealone.aose.NativeChunkFile.encode(chunk.header.clone(), reencoded, pages, removed)
+        assert nbt_t_vec_eq(rebuilt, raw)
+    }
+}
+
+test "Java AOSE node page and multi-leaf chunk decode encode byte-identical" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_node_c_2_2.db".clone())?
+        assert raw.len() == 15867u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        assert chunk.pages.len() == 3u64
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        assert lealone.aose.page_chunk_id(root_pos) == 2u32
+        assert lealone.aose.page_offset(root_pos) == 0u32
+        assert lealone.aose.page_type(root_pos) == 1u32
+        let root_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert root_bytes.len() == 35u64
+        let node = lealone.aose.decode_primary_node_page(root_bytes.clone(), 2u32, 0u32, 2u32)?
+        assert node.keys.len() == 1u64 && node.keys[0] == 19i64
+        assert node.children.len() == 2u64
+        assert node.children[0] == 0x8_0000_008cu64
+        assert node.children[1] == 0x8_0000_35d4u64
+        assert node.child_replication_host_ids.len() == 2u64
+        assert node.child_replication_host_ids[0] == 0i32
+        assert node.child_replication_host_ids[1] == 0i32
+        let node_re = lealone.aose.encode_primary_node_page(node.clone(), 2u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(node_re, root_bytes)
+
+        // Decode both leaf pages semantically and count 40 rows in total.
+        let total_rows = 0u64
+        let leaf_count = 0u64
+        for i in 0..chunk.pages.len() {
+            let p = chunk.pages[i].pos
+            if lealone.aose.page_type(p) == 0u32 {
+                let pb = match chunk.clone().page_bytes(p) {
+                    .Some(b) => b,
+                    .None => Vec.new(),
+                }
+                let leaf = lealone.aose.decode_primary_row_leaf_page(
+                    pb.clone(),
+                    lealone.aose.page_chunk_id(p),
+                    lealone.aose.page_offset(p),
+                    2u32,
+                )?
+                total_rows += leaf.keys.len()
+                leaf_count += 1u64
+                let lre = lealone.aose.encode_primary_row_leaf_page(
+                    leaf,
+                    lealone.aose.page_chunk_id(p),
+                    lealone.aose.page_offset(p),
+                    2u32,
+                )
+                assert nbt_t_vec_eq(lre, pb)
+            }
+        }
+        assert leaf_count == 2u64
+        assert total_rows == 40u64
+
+        // Reassemble page-data region by offset, then rebuild full chunk exactly.
+        let page_data: Vec<u8> = Vec.with_capacity(7639u64)
+        let cursor = 0u64
+        while cursor < 7639u64 {
+            for i in 0..chunk.pages.len() {
+                let p = chunk.pages[i].pos
+                if lealone.aose.page_offset(p).to_u64() == cursor {
+                    let pb = match chunk.clone().page_bytes(p) {
+                        .Some(b) => b,
+                        .None => Vec.new(),
+                    }
+                    for j in 0..pb.len() { page_data.push(pb[j]) }
+                    cursor += chunk.pages[i].length.to_u64()
+                }
+            }
+        }
+        let rebuilt = lealone.aose.NativeChunkFile.encode(
+            chunk.header.clone(),
+            page_data,
+            chunk.pages.clone(),
+            chunk.removed_pages.clone(),
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "d2188d2f1ac85f352ab7ef64f457abdc"
+    }
+}
+
+test "Java AOSE secondary index KeyPage leaf semantic read and byte-identical rewrite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_index_c_1_1.db".clone())?
+        assert raw.len() == 8224u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        assert lealone.aose.page_chunk_id(root_pos) == 1u32
+        assert lealone.aose.page_offset(root_pos) == 0u32
+        assert lealone.aose.page_type(root_pos) == 0u32
+        let page_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert page_bytes.len() == 20u64
+        let page = lealone.aose.decode_index_leaf_page(page_bytes.clone(), 1u32, 0u32, 2u32)?
+        assert page.entries.len() == 2u64
+        assert page.replication_host_ids == 0i32
+        assert page.meta_version == 0i32
+        assert page.entries[0].row_key == 1i64
+        assert page.entries[1].row_key == 2i64
+        assert page.entries[0].columns.len() == 1u64
+        assert page.entries[1].columns.len() == 1u64
+        match page.entries[0].columns[0].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "a",
+            _ => assert false,
+        }
+        match page.entries[1].columns[0].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "b",
+            _ => assert false,
+        }
+        let reencoded = lealone.aose.encode_index_leaf_page(page.clone(), 1u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(reencoded.clone(), page_bytes.clone())
+        let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+        pages.push(lealone.aose.NativeChunkPageEntry.new(root_pos, reencoded.len().to_u32()))
+        let removed: Vec<u64> = Vec.new()
+        let rebuilt = lealone.aose.NativeChunkFile.encode(
+            chunk.header.clone(),
+            reencoded,
+            pages,
+            removed,
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "4df9fcd7e554ceda83109180b236e3a8"
+    }
+}
+
+test "native composite secondary index key array roundtrip" {
+    let p = lealone.aose.NativeIndexLeafPage.new()
+    let e1 = lealone.aose.NativeIndexEntry.new()
+    e1.columns.push(lealone.aose.NativeValue.Text("ka".clone()))
+    e1.columns.push(lealone.aose.NativeValue.Int(5i32))
+    e1.row_key = 10i64
+    p.entries.push(e1)
+    let e2 = lealone.aose.NativeIndexEntry.new()
+    e2.columns.push(lealone.aose.NativeValue.Text("kb".clone()))
+    e2.columns.push(lealone.aose.NativeValue.Int(-2i32))
+    e2.row_key = 20i64
+    p.entries.push(e2)
+    p.meta_version = 3i32
+    let raw = lealone.aose.encode_index_leaf_page(p.clone(), 4u32, 16u32, 2u32)
+    let dec = lealone.aose.decode_index_leaf_page(raw, 4u32, 16u32, 2u32)?
+    assert dec.entries.len() == 2u64
+    assert dec.meta_version == 3i32
+    assert dec.entries[0].row_key == 10i64
+    assert dec.entries[0].columns.len() == 2u64
+    match dec.entries[0].columns[0].clone() {
+        lealone.aose.NativeValue.Text(v) => assert v == "ka",
+        _ => assert false,
+    }
+    match dec.entries[0].columns[1].clone() {
+        lealone.aose.NativeValue.Int(v) => assert v == 5i32,
+        _ => assert false,
+    }
+    assert dec.entries[1].row_key == 20i64
+    match dec.entries[1].columns[1].clone() {
+        lealone.aose.NativeValue.Int(v) => assert v == -2i32,
+        _ => assert false,
+    }
+}
+
+test "Java AOSE column-storage leaf and ColumnPage semantic read and byte-identical rewrite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_column_c_2_2.db".clone())?
+        assert raw.len() == 8323u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        assert chunk.pages.len() == 4u64
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        let leaf_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert leaf_bytes.len() == 42u64
+        let leaf = lealone.aose.decode_column_storage_leaf_page(leaf_bytes.clone(), 2u32, 0u32, 2u32)?
+        assert leaf.keys.len() == 3u64
+        assert leaf.keys[0] == 1i64 && leaf.keys[1] == 2i64 && leaf.keys[2] == 3i64
+        assert leaf.column_positions.len() == 3u64
+        assert leaf.column_positions[0] == 0x8_0000_00aau64
+        assert leaf.column_positions[1] == 0x8_0000_00d6u64
+        assert leaf.column_positions[2] == 0x8_0000_011au64
+        assert leaf.replication_host_ids == 0i32
+        assert leaf.meta_version == 0i32
+        let leaf_re = lealone.aose.encode_column_storage_leaf_page(leaf.clone(), 2u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(leaf_re, leaf_bytes)
+
+        // Decode the three column data pages and transpose to semantic rows.
+        let cols: Vec<Vec<lealone.aose.NativeValue>> = Vec.new()
+        for ci in 0..leaf.column_positions.len() {
+            let pos = leaf.column_positions[ci]
+            let pb = match chunk.clone().page_bytes(pos) {
+                .Some(b) => b,
+                .None => Vec.new(),
+            }
+            let vals = lealone.aose.decode_column_page(
+                pb.clone(),
+                lealone.aose.page_chunk_id(pos),
+                lealone.aose.page_offset(pos),
+                2u32,
+                3u64,
+            )?
+            let re = lealone.aose.encode_column_page(
+                vals.clone(),
+                lealone.aose.page_chunk_id(pos),
+                lealone.aose.page_offset(pos),
+                2u32,
+            )
+            assert nbt_t_vec_eq(re, pb)
+            cols.push(vals.values.clone())
+        }
+        match cols[0][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 1i32,
+            _ => assert false,
+        }
+        match cols[0][2].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 3i32,
+            _ => assert false,
+        }
+        match cols[1][0].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "v1",
+            _ => assert false,
+        }
+        match cols[1][2].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "v3",
+            _ => assert false,
+        }
+        match cols[2][1].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 20i32,
+            _ => assert false,
+        }
+        match cols[2][2].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 30i32,
+            _ => assert false,
+        }
+
+        // Rebuild full chunk from its pages by offset and compare with Java.
+        let page_data: Vec<u8> = Vec.with_capacity(0x83u64)
+        let cursor = 0u64
+        let end = chunk.header.page_position_and_length_offset.to_u64()
+        while cursor < end {
+            for i in 0..chunk.pages.len() {
+                let p = chunk.pages[i].pos
+                if lealone.aose.page_offset(p).to_u64() == cursor {
+                    let pb = match chunk.clone().page_bytes(p) {
+                        .Some(b) => b,
+                        .None => Vec.new(),
+                    }
+                    for j in 0..pb.len() { page_data.push(pb[j]) }
+                    cursor += chunk.pages[i].length.to_u64()
+                }
+            }
+        }
+        let rebuilt = lealone.aose.NativeChunkFile.encode(
+            chunk.header.clone(),
+            page_data,
+            chunk.pages.clone(),
+            chunk.removed_pages.clone(),
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "e25b24b8c84ed0c90135f4481ce0c898"
+    }
+}
+
+test "Java AOSE LZF-compressed row leaf page semantic read and byte-identical rewrite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_compressed_c_2_2.db".clone())?
+        assert raw.len() == 9849u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        let page_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert page_bytes.len() == 234u64
+        assert page_bytes[8u64] == 2u8
+        let page = lealone.aose.decode_primary_row_leaf_page(page_bytes.clone(), 2u32, 0u32, 2u32)?
+        assert page.compress_type == 2u8
+        assert page.keys.len() == 20u64
+        assert page.keys[0] == 1i64 && page.keys[19] == 20i64
+        assert page.rows.len() == 20u64
+        match page.rows[0][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 1i32,
+            _ => assert false,
+        }
+        let pad = std.text.repeat("x".clone(), 80u64)
+        let expect0 = "v1${pad}"
+        let expect19 = "v20${pad}"
+        match page.rows[0][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == expect0,
+            _ => assert false,
+        }
+        match page.rows[19][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 20i32,
+            _ => assert false,
+        }
+        match page.rows[19][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == expect19,
+            _ => assert false,
+        }
+        let reencoded = lealone.aose.encode_primary_row_leaf_page(page.clone(), 2u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(reencoded.clone(), page_bytes.clone())
+        let pages: Vec<lealone.aose.NativeChunkPageEntry> = Vec.new()
+        pages.push(lealone.aose.NativeChunkPageEntry.new(root_pos, reencoded.len().to_u32()))
+        let removed: Vec<u64> = Vec.new()
+        let redo_start = 8192u64 + chunk.header.removed_page_offset.to_u64()
+            + chunk.header.removed_page_count.to_u64() * 8u64
+        let redo_log: Vec<u8> = Vec.with_capacity(raw.len() - redo_start)
+        for i in redo_start..raw.len() { redo_log.push(raw[i]) }
+        let rebuilt = lealone.aose.NativeChunkFile.encode_with_redo(
+            chunk.header.clone(),
+            reencoded,
+            pages,
+            removed,
+            redo_log,
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "ecdbb16917358ab7d253da576b1bcbaf"
+    }
+}
+
+test "Java AOSE LZF-compressed column storage leaf and ColumnPage roundtrip" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_column_compressed_c_2_2.db".clone())?
+        assert raw.len() == 8466u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        assert chunk.pages.len() == 4u64
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        let leaf_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert leaf_bytes.len() == 44u64
+        let leaf = lealone.aose.decode_column_storage_leaf_page(leaf_bytes.clone(), 2u32, 0u32, 2u32)?
+        assert leaf.keys.len() == 5u64
+        assert leaf.keys[0] == 1i64 && leaf.keys[4] == 5i64
+        assert leaf.column_positions.len() == 3u64
+        let leaf_re = lealone.aose.encode_column_storage_leaf_page(leaf.clone(), 2u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(leaf_re, leaf_bytes)
+        let pad = std.text.repeat("x".clone(), 80u64)
+        let compressed_cols = 0u64
+        for ci in 0..leaf.column_positions.len() {
+            let pos = leaf.column_positions[ci]
+            let pb = match chunk.clone().page_bytes(pos) {
+                .Some(b) => b,
+                .None => Vec.new(),
+            }
+            let vals = lealone.aose.decode_column_page(
+                pb.clone(),
+                lealone.aose.page_chunk_id(pos),
+                lealone.aose.page_offset(pos),
+                2u32,
+                5u64,
+            )?
+            if vals.compress_type == 2u8 { compressed_cols += 1u64 }
+            let re = lealone.aose.encode_column_page(
+                vals.clone(),
+                lealone.aose.page_chunk_id(pos),
+                lealone.aose.page_offset(pos),
+                2u32,
+            )
+            assert nbt_t_vec_eq(re, pb)
+            if ci == 1u64 {
+                assert vals.compress_type == 2u8
+                match vals.values[0].clone() {
+                    lealone.aose.NativeValue.Text(v) => assert v == "v1${pad}",
+                    _ => assert false,
+                }
+                match vals.values[4].clone() {
+                    lealone.aose.NativeValue.Text(v) => assert v == "v5${pad}",
+                    _ => assert false,
+                }
+            }
+            if ci == 2u64 {
+                match vals.values[0].clone() {
+                    lealone.aose.NativeValue.Int(v) => assert v == 10i32,
+                    _ => assert false,
+                }
+                match vals.values[4].clone() {
+                    lealone.aose.NativeValue.Int(v) => assert v == 50i32,
+                    _ => assert false,
+                }
+            }
+        }
+        assert compressed_cols == 1u64
+
+        let page_data: Vec<u8> = Vec.with_capacity(0x83u64)
+        let cursor = 0u64
+        let end = chunk.header.page_position_and_length_offset.to_u64()
+        while cursor < end {
+            for i in 0..chunk.pages.len() {
+                let p = chunk.pages[i].pos
+                if lealone.aose.page_offset(p).to_u64() == cursor {
+                    let pb = match chunk.clone().page_bytes(p) {
+                        .Some(b) => b,
+                        .None => Vec.new(),
+                    }
+                    for j in 0..pb.len() { page_data.push(pb[j]) }
+                    cursor += chunk.pages[i].length.to_u64()
+                }
+            }
+        }
+        let redo_start = 8192u64 + chunk.header.removed_page_offset.to_u64()
+            + chunk.header.removed_page_count.to_u64() * 8u64
+        let redo_log: Vec<u8> = Vec.with_capacity(raw.len() - redo_start)
+        for i in redo_start..raw.len() { redo_log.push(raw[i]) }
+        let rebuilt = lealone.aose.NativeChunkFile.encode_with_redo(
+            chunk.header.clone(),
+            page_data,
+            chunk.pages.clone(),
+            chunk.removed_pages.clone(),
+            redo_log,
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "53a289e2233fa203f3ac9c7c041e75b1"
+    }
+}
+
+test "Java AOSE secondary index NodePage and multi-leaf chunk byte-identical" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_index_node_c_1_1.db".clone())?
+        assert raw.len() == 17633u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        assert chunk.pages.len() == 3u64
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        assert lealone.aose.page_chunk_id(root_pos) == 1u32
+        assert lealone.aose.page_offset(root_pos) == 0u32
+        assert lealone.aose.page_type(root_pos) == 1u32
+        let root_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert root_bytes.len() == 201u64
+        let node = lealone.aose.decode_index_node_page(root_bytes.clone(), 1u32, 0u32, 2u32)?
+        assert node.keys.len() == 1u64
+        assert node.children.len() == 2u64
+        assert node.children[0] == 0x4_0000_0324u64
+        assert node.children[1] == 0x4_0000_3cbcu64
+        assert node.child_replication_host_ids.len() == 2u64
+        assert node.child_replication_host_ids[0] == 0i32
+        assert node.child_replication_host_ids[1] == 0i32
+        assert node.keys[0].row_key == 30i64
+        assert node.keys[0].columns.len() == 1u64
+        let node_pad = "v30${std.text.repeat("x".clone(), 160u64)}"
+        match node.keys[0].columns[0].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == node_pad,
+            _ => assert false,
+        }
+        let node_re = lealone.aose.encode_index_node_page(node.clone(), 1u32, 0u32, 2u32)
+        assert nbt_t_vec_eq(node_re, root_bytes)
+
+        let total_entries = 0u64
+        let leaf_count = 0u64
+        for i in 0..chunk.pages.len() {
+            let p = chunk.pages[i].pos
+            if lealone.aose.page_type(p) == 0u32 {
+                let pb = match chunk.clone().page_bytes(p) {
+                    .Some(b) => b,
+                    .None => Vec.new(),
+                }
+                let leaf = lealone.aose.decode_index_leaf_page(
+                    pb.clone(),
+                    lealone.aose.page_chunk_id(p),
+                    lealone.aose.page_offset(p),
+                    2u32,
+                )?
+                total_entries += leaf.entries.len()
+                leaf_count += 1u64
+                let lre = lealone.aose.encode_index_leaf_page(
+                    leaf,
+                    lealone.aose.page_chunk_id(p),
+                    lealone.aose.page_offset(p),
+                    2u32,
+                )
+                assert nbt_t_vec_eq(lre, pb)
+            }
+        }
+        assert leaf_count == 2u64
+        assert total_entries == 55u64
+
+        let page_data: Vec<u8> = Vec.with_capacity(0x24bdu64)
+        let cursor = 0u64
+        let end = chunk.header.page_position_and_length_offset.to_u64()
+        while cursor < end {
+            for i in 0..chunk.pages.len() {
+                let p = chunk.pages[i].pos
+                if lealone.aose.page_offset(p).to_u64() == cursor {
+                    let pb = match chunk.clone().page_bytes(p) {
+                        .Some(b) => b,
+                        .None => Vec.new(),
+                    }
+                    for j in 0..pb.len() { page_data.push(pb[j]) }
+                    cursor += chunk.pages[i].length.to_u64()
+                }
+            }
+        }
+        let rebuilt = lealone.aose.NativeChunkFile.encode(
+            chunk.header.clone(),
+            page_data,
+            chunk.pages.clone(),
+            chunk.removed_pages.clone(),
+        )
+        assert nbt_t_vec_eq(rebuilt.clone(), raw.clone())
+        assert nbt_t_md5_hex(rebuilt) == "5530407b7b421b2c345cf95282ba9a25"
+    }
+}
+
+test "Java AOSE Deflate high-compression row leaf page read and semantic rewrite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("aose/fixtures/java_deflate_c_2_2.db".clone())?
+        assert raw.len() == 8365u64
+        let chunk = match lealone.aose.NativeChunkFile.decode(raw.clone()) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let root_pos = chunk.header.root_page_pos.to_u64()
+        let page_bytes = match chunk.clone().page_bytes(root_pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        assert page_bytes.len() == 161u64
+        assert page_bytes[8u64] == 6u8
+        let page = lealone.aose.decode_primary_row_leaf_page(page_bytes.clone(), 2u32, 0u32, 2u32)?
+        assert page.compress_type == 6u8
+        assert page.keys.len() == 20u64
+        assert page.keys[0] == 1i64 && page.keys[19] == 20i64
+        let pad = std.text.repeat("x".clone(), 80u64)
+        match page.rows[0][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "v1${pad}",
+            _ => assert false,
+        }
+        match page.rows[19][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "v20${pad}",
+            _ => assert false,
+        }
+        // Blood writes a valid zlib/DEFLATE compressed page from semantic values.
+        let reencoded = lealone.aose.encode_primary_row_leaf_page(page.clone(), 2u32, 0u32, 2u32)
+        assert reencoded[8u64] == 6u8
+        let reparsed = lealone.aose.decode_primary_row_leaf_page(reencoded.clone(), 2u32, 0u32, 2u32)?
+        assert reparsed.compress_type == 6u8
+        assert reparsed.keys.len() == 20u64
+        assert reparsed.keys[0] == 1i64 && reparsed.keys[19] == 20i64
+        match reparsed.rows[0][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 1i32,
+            _ => assert false,
+        }
+        match reparsed.rows[0][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "v1${pad}",
+            _ => assert false,
+        }
+        match reparsed.rows[19][0].clone() {
+            lealone.aose.NativeValue.Int(v) => assert v == 20i32,
+            _ => assert false,
+        }
+        match reparsed.rows[19][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "v20${pad}",
+            _ => assert false,
+        }
+    }
+}
+
+test "native AOSE map directory assembly from semantic pages" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = "/tmp/opencode/blood_aose_dir_assembly".clone()
+        std.sys.Fs.make_dir_all(root.clone())?
+
+        let lp = lealone.aose.NativeRowLeafPage.new()
+        lp.keys.push(1i64)
+        lp.keys.push(2i64)
+        let r1: Vec<lealone.aose.NativeValue> = Vec.new()
+        r1.push(lealone.aose.NativeValue.Int(1i32))
+        r1.push(lealone.aose.NativeValue.Text("a".clone()))
+        lp.rows.push(r1)
+        let r2: Vec<lealone.aose.NativeValue> = Vec.new()
+        r2.push(lealone.aose.NativeValue.Int(2i32))
+        r2.push(lealone.aose.NativeValue.Text("b".clone()))
+        lp.rows.push(r2)
+        lealone.aose.assemble_row_map_dir(root.clone(), "t_8_8".clone(), "c_2_2.db".clone(), 2u32, lp)?
+
+        let row_raw = std.sys.Fs.read("/tmp/opencode/blood_aose_dir_assembly/t_8_8/c_2_2.db".clone())?
+        let chunk = match lealone.aose.NativeChunkFile.decode(row_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let pos = chunk.header.root_page_pos.to_u64()
+        let pb = match chunk.clone().page_bytes(pos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        let leaf = lealone.aose.decode_primary_row_leaf_page(pb, 2u32, 0u32, 2u32)?
+        assert leaf.keys.len() == 2u64 && leaf.keys[0] == 1i64 && leaf.keys[1] == 2i64
+        match leaf.rows[0][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "a",
+            _ => assert false,
+        }
+        match leaf.rows[1][1].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "b",
+            _ => assert false,
+        }
+
+        let ip = lealone.aose.NativeIndexLeafPage.new()
+        let e1 = lealone.aose.NativeIndexEntry.new()
+        e1.columns.push(lealone.aose.NativeValue.Text("a".clone()))
+        e1.row_key = 1i64
+        ip.entries.push(e1)
+        let e2 = lealone.aose.NativeIndexEntry.new()
+        e2.columns.push(lealone.aose.NativeValue.Text("b".clone()))
+        e2.row_key = 2i64
+        ip.entries.push(e2)
+        lealone.aose.assemble_index_map_dir(root.clone(), "i_8_11".clone(), "c_1_1.db".clone(), 1u32, ip)?
+        let idx_raw = std.sys.Fs.read("/tmp/opencode/blood_aose_dir_assembly/i_8_11/c_1_1.db".clone())?
+        let ichunk = match lealone.aose.NativeChunkFile.decode(idx_raw) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                lealone.aose.NativeChunkFile {
+                    header: lealone.aose.NativeChunkHeader.new(),
+                    pages: Vec.new(),
+                    removed_pages: Vec.new(),
+                    data: Vec.new(),
+                }
+            },
+        }
+        let ipos = ichunk.header.root_page_pos.to_u64()
+        let ipb = match ichunk.clone().page_bytes(ipos) {
+            .Some(b) => b,
+            .None => Vec.new(),
+        }
+        let ileaf = lealone.aose.decode_index_leaf_page(ipb, 1u32, 0u32, 2u32)?
+        assert ileaf.entries.len() == 2u64
+        assert ileaf.entries[0].row_key == 1i64 && ileaf.entries[1].row_key == 2i64
+        match ileaf.entries[0].columns[0].clone() {
+            lealone.aose.NativeValue.Text(v) => assert v == "a",
+            _ => assert false,
+        }
+    }
+}
+
+test "native row page decimal uses Java DECIMAL tag 6 scale and BigInteger bytes" {
+    let p = lealone.aose.NativeRowLeafPage.new()
+    p.keys.push(1i64)
+    let row: Vec<lealone.aose.NativeValue> = Vec.new()
+    row.push(lealone.aose.NativeValue.Decimal { digits: "123456789012345678901234567890".clone(), scale: 10i64 })
+    row.push(lealone.aose.NativeValue.Decimal { digits: "-12345678901234567890".clone(), scale: 0i64 })
+    row.push(lealone.aose.NativeValue.Decimal { digits: "0".clone(), scale: 0i64 })
+    p.rows.push(row)
+    let raw = lealone.aose.encode_primary_row_leaf_page(p.clone(), 2u32, 0u32, 2u32)
+    // The row starts with Java DECIMAL tag 6 followed by zigzag-free varint scale
+    // 10 (0x0a), bigint byte length 13 (0x0d), and minimal two's-complement bytes.
+    assert raw[11u64] == 6u8 && raw[12u64] == 10u8 && raw[13u64] == 13u8
+    let dec = lealone.aose.decode_primary_row_leaf_page(raw, 2u32, 0u32, 2u32)?
+    assert dec.rows.len() == 1u64 && dec.rows[0].len() == 3u64
+    match dec.rows[0][0].clone() {
+        lealone.aose.NativeValue.Decimal { digits, scale } => {
+            assert digits == "123456789012345678901234567890" && scale == 10i64
+        },
+        _ => assert false,
+    }
+    match dec.rows[0][1].clone() {
+        lealone.aose.NativeValue.Decimal { digits, scale } => {
+            assert digits == "-12345678901234567890" && scale == 0i64
+        },
+        _ => assert false,
+    }
+    match dec.rows[0][2].clone() {
+        lealone.aose.NativeValue.Decimal { digits, scale } => {
+            assert digits == "0" && scale == 0i64
+        },
+        _ => assert false,
+    }
+}

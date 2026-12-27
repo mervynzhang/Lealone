@@ -1,0 +1,63 @@
+namespace lealone.demo.tests;
+
+test "embedded SQL end to end" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("demo", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'blood')")?
+        let res = lealone.sql.execute(mut db, mut s, "SELECT name FROM t WHERE id = 1")?
+        assert res.rows.len() == 1u64
+        assert lealone.common.Value.to_text(res.rows[0].values[0].clone()) == "blood"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "client session talks to server over loopback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("netdemo", lealone.common.default_config())
+        let setup = db.create_session()
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+        db.close_session(mut setup)
+
+        let ok: bool = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let srv = lealone.net.NetServer.listen(0u16)?
+            let port = srv.port
+            scope {
+                let client = fork {
+                    let good = try {
+                        let c = lealone.client.ClientSession.open(port)?
+                        defer c.close()
+                        let r1 = c.execute("INSERT INTO t VALUES (7, 'net')")?
+                        let a = match r1 {
+                            .Ok { changes, .. } => changes == 1u64,
+                            .Error { msg } => { dbg(msg); false },
+                        }
+                        let r2 = c.execute("SELECT name FROM t WHERE id = 7")?
+                        let b = match r2 {
+                            .Ok { rows, .. } => {
+                                if rows.len() != 1u64 { false }
+                                else { lealone.common.Value.to_text(rows[0][0].clone()) == "net" }
+                            },
+                            .Error { msg } => { dbg(msg); false },
+                        }
+                        a && b
+                    } catch {
+                        err => { dbg(err); false },
+                    }
+                    good
+                }
+                let served = try {
+                    lealone.server.serve_once(mut db, move srv)?
+                } catch {
+                    err => { dbg(err); 0u64 },
+                }
+                let client_ok = client.join_ok()
+                client_ok && served >= 2u64
+            }
+        }
+        assert ok
+        db.close()
+    }
+}

@@ -1,0 +1,153 @@
+/// Secondary index range/equality scans returning primary-table rows.
+namespace lealone.db;
+
+/// Java-style row-snapshot/dedupe key ceiling: after this many distinct row
+/// keys the scan stops tracking snapshots/duplicates so memory stays bounded,
+/// while still returning every row (Java QFlat MAX_DEDUPE_KEYS semantics).
+pub const INDEX_ROW_SNAPSHOT_LIMIT: u64 = 100000u64
+
+pub struct IndexRowSnapshot {
+    priv keys: std.BTreeSet<lealone.common.Value>,
+    priv count: u64,
+    pub limit_reached: bool,
+}
+
+pub fn IndexRowSnapshot.new() -> IndexRowSnapshot {
+    IndexRowSnapshot {
+        keys: std.BTreeSet.new<lealone.common.Value>(),
+        count: 0u64,
+        limit_reached: false,
+    }
+}
+
+pub fn IndexRowSnapshot.len(s: IndexRowSnapshot) -> u64 {
+    s.count
+}
+
+/// Returns true when `key` was already seen in this scan snapshot. Once the
+/// ceiling is reached no new keys are stored or checked (dedupe disabled).
+pub fn IndexRowSnapshot.seen(mut s: IndexRowSnapshot, key: lealone.common.Value) -> bool {
+    if s.count >= INDEX_ROW_SNAPSHOT_LIMIT {
+        s.limit_reached = true
+        return false
+    }
+    if std.BTreeSet.contains(s.keys, key.clone()) {
+        return true
+    }
+    if std.BTreeSet.insert(mut s.keys, key.clone()) {
+        s.count += 1u64
+    }
+    false
+}
+
+fn iscan_rows_for_keys(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    entries: Vec<(lealone.common.Value, lealone.common.Value)>,
+    mut snapshot: IndexRowSnapshot,
+) -> Vec<Row> fails { lealone.common.DbError } {
+    let rows: Vec<Row> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let pk = entries[i].1.clone()
+        if snapshot.seen(pk.clone()) { continue }
+        match Database.get(db, tx, table_id, pk)? {
+            Option.Some(row) => rows.push(row),
+            Option.None => {},
+        }
+    }
+    rows
+}
+
+fn iscan_prefix_matches(key: lealone.common.Value, prefix: Vec<lealone.common.Value>) -> bool {
+    match key {
+        lealone.common.Value.Array(parts) => {
+            if parts.len() < prefix.len() { return false }
+            for i in 0..prefix.len() {
+                if parts[i] != prefix[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn iscan_in_bounds(
+    key: lealone.common.Value,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> bool {
+    let past_lo = match lo {
+        std.Bound.Unbounded => true,
+        std.Bound.Included { value } => !(std.Ord.cmp(key.clone(), value) is std.Ordering.Less),
+        std.Bound.Excluded { value } => std.Ord.cmp(key.clone(), value) is std.Ordering.Greater,
+    }
+    if !past_lo { return false }
+    match hi {
+        std.Bound.Unbounded => true,
+        std.Bound.Included { value } => !(std.Ord.cmp(key, value) is std.Ordering.Greater),
+        std.Bound.Excluded { value } => std.Ord.cmp(key, value) is std.Ordering.Less,
+    }
+}
+
+fn iscan_tail_after_build(idx: Index, pk: lealone.common.Value) -> bool {
+    match idx.build_last_key.clone() {
+        Option.Some(last) => std.Ord.cmp(pk, last) is std.Ordering.Greater,
+        Option.None => true,
+    }
+}
+
+pub fn Database.scan_index_equal(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    idx: Index,
+    value: lealone.common.Value,
+) -> Vec<Row> fails { lealone.common.DbError } {
+    let prefix: Vec<lealone.common.Value> = Vec.new()
+    prefix.push(value.clone())
+    let entries = lealone.aote.AOTransactionEngine.scan_array_prefix(db.engine, tx, idx.map, prefix.clone())
+    let snapshot = IndexRowSnapshot.new()
+    let rows = iscan_rows_for_keys(db, tx, table_id, entries, mut snapshot)?
+    if !idx.building { return rows }
+    let rt = db.tables[table_id].row_type.clone()
+    let all = Database.scan(db, tx, table_id)?
+    for i in 0..all.len() {
+        let row = all[i].clone()
+        let pk = primary_key_of(rt.clone(), row.clone())?
+        if iscan_tail_after_build(idx.clone(), pk.clone()) {
+            let key = index_key(rt.clone(), idx.clone(), row.clone(), pk.clone())
+            if iscan_prefix_matches(key, prefix.clone()) && !snapshot.seen(pk.clone()) {
+                rows.push(row)
+            }
+        }
+    }
+    rows
+}
+
+pub fn Database.scan_index_bounds(
+    db: Database,
+    tx: lealone.aote.AOTransaction,
+    table_id: u64,
+    idx: Index,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> Vec<Row> fails { lealone.common.DbError } {
+    let entries = lealone.aote.AOTransactionEngine.scan_array_bounds(db.engine, tx, idx.map, lo.clone(), hi.clone())
+    let snapshot = IndexRowSnapshot.new()
+    let rows = iscan_rows_for_keys(db, tx, table_id, entries, mut snapshot)?
+    if !idx.building { return rows }
+    let rt = db.tables[table_id].row_type.clone()
+    let all = Database.scan(db, tx, table_id)?
+    for i in 0..all.len() {
+        let row = all[i].clone()
+        let pk = primary_key_of(rt.clone(), row.clone())?
+        if iscan_tail_after_build(idx.clone(), pk.clone()) {
+            let key = index_key(rt.clone(), idx.clone(), row.clone(), pk.clone())
+            if iscan_in_bounds(key, lo.clone(), hi.clone()) && !snapshot.seen(pk.clone()) {
+                rows.push(row)
+            }
+        }
+    }
+    rows
+}

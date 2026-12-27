@@ -1,0 +1,232 @@
+/// Built-in agent tool registry dispatch over JSON arguments.
+namespace lealone.agent;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum BuiltinTool {
+    Echo,
+    Add,
+    Upper,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolBinding {
+    pub name: str,
+    pub description: str,
+    pub tool: BuiltinTool,
+}
+
+pub struct ToolRegistry {
+    priv tools: Vec<ToolBinding>,
+}
+
+pub fn ToolRegistry.new() -> ToolRegistry {
+    ToolRegistry { tools: Vec.new() }
+}
+
+pub fn ToolRegistry.builtins() -> ToolRegistry {
+    let r = ToolRegistry.new()
+    let r = ToolRegistry.register(r, "echo".clone(), "echo text".clone(), BuiltinTool.Echo)
+    let r = ToolRegistry.register(r, "add".clone(), "add two numbers".clone(), BuiltinTool.Add)
+    ToolRegistry.register(r, "upper".clone(), "uppercase text".clone(), BuiltinTool.Upper)
+}
+
+pub fn ToolRegistry.register(r: ToolRegistry, name: str, description: str, tool: BuiltinTool) -> ToolRegistry {
+    let ts = r.tools.clone()
+    ts.push(ToolBinding { name: name.clone(), description: description.clone(), tool })
+    ToolRegistry { tools: ts }
+}
+
+pub fn ToolRegistry.names(r: ToolRegistry) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..r.tools.len() { out.push(r.tools[i].name.clone()) }
+    out
+}
+
+fn tool_arg_str(j: std.json.Value, key: str) -> str {
+    match lealone.orm.json.json_get(j, key.clone()) {
+        .Some(v) => match lealone.orm.json.json_str(v) { .Some(s) => s, .None => "".clone() },
+        .None => "".clone(),
+    }
+}
+
+fn tool_arg_i64(j: std.json.Value, key: str) -> i64 {
+    match lealone.orm.json.json_get(j, key.clone()) {
+        .Some(v) => match lealone.orm.json.json_i64(v) { .Some(n) => n, .None => 0i64 },
+        .None => 0i64,
+    }
+}
+
+pub fn ToolRegistry.call(r: ToolRegistry, name: str, args_json: str) -> str fails { lealone.common.DbError } {
+    let found: Option<ToolBinding> = Option.None
+    for i in 0..r.tools.len() {
+        if r.tools[i].name == name { found = Option.Some(r.tools[i].clone()) }
+    }
+    let b = match found {
+        .Some(t) => t,
+        .None => fail lealone.common.general("unknown tool: ${name}"),
+    }
+    let j = lealone.orm.json.json_decode(args_json)?
+    match b.tool {
+        BuiltinTool.Echo => tool_arg_str(j, "text".clone()),
+        BuiltinTool.Add => {
+            let sum = tool_arg_i64(j.clone(), "a".clone()) + tool_arg_i64(j, "b".clone())
+            let out = ""
+            std.text.push_i64(mut out, sum)
+            out
+        },
+        BuiltinTool.Upper => {
+            let t = tool_arg_str(j, "text".clone())
+            let up = ""
+            for i in 0..t.len() {
+                let c = t.byte(i)
+                let one = std.bytes.Bytes.with_capacity(1u64)
+                if c >= 'a' && c <= 'z' { one.push_byte(c - 32u8) } else { one.push_byte(c) }
+                std.text.push(mut up, std.bytes.to_str(one.view_of()) ?? "")
+            }
+            up
+        },
+    }
+}
+
+pub fn ToolRegistry.execute_calls(r: ToolRegistry, calls: Vec<ToolCall>) -> Vec<(str, str)> fails { lealone.common.DbError } {
+    let out: Vec<(str, str)> = Vec.new()
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        let res = ToolRegistry.call(r.clone(), c.name.clone(), c.arguments.clone())?
+        out.push((c.id.clone(), res))
+    }
+    out
+}
+
+
+@derive(std.Eq, std.Show)
+pub struct ToolStep {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+    pub result: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolLoopResult {
+    pub steps: Vec<ToolStep>,
+    pub final_text: str,
+}
+
+/// Multi-step tool-call loop over a sequence of assistant responses.
+pub fn run_tool_loop(reg: ToolRegistry, responses: Vec<str>) -> ToolLoopResult fails { lealone.common.DbError } {
+    let steps: Vec<ToolStep> = Vec.new()
+    let final_text = ""
+    for i in 0..responses.len() {
+        let resp = responses[i].clone()
+        let calls: Vec<ToolCall> = try {
+            parse_tool_calls(resp.clone())?
+        } catch {
+            err => {
+                let _ = err
+                Vec.new()
+            },
+        }
+        if calls.len() > 0u64 {
+            for j in 0..calls.len() {
+                let c = calls[j].clone()
+                let res = ToolRegistry.call(reg.clone(), c.name.clone(), c.arguments.clone())?
+                steps.push(ToolStep { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone(), result: res })
+            }
+        } else {
+            match parse_agent_response(resp.clone()) {
+                AgentResponse.FreeText { text } => final_text = text,
+                _ => final_text = resp,
+            }
+        }
+    }
+    ToolLoopResult { steps, final_text }
+}
+
+
+pub fn parse_responses_text(text: str) -> Option<str> fails { lealone.common.DbError } {
+    let j = lealone.orm.json.json_decode(text)?
+    let outs = match lealone.orm.json.json_get(j, "output".clone()) { .Some(v) => v, .None => return Option.None }
+    let items = match outs {
+        std.json.Value.List { items } => items,
+        _ => return Option.None,
+    }
+    for i in 0..items.len() {
+        let it = items.get(i).clone()
+        let typ = match lealone.orm.json.json_get(it.clone(), "type".clone()) {
+            .Some(v) => match lealone.orm.json.json_str(v) { .Some(s) => s, .None => "".clone() },
+            .None => "".clone(),
+        }
+        if typ == "message" {
+            match lealone.orm.json.json_get(it, "content".clone()) {
+                .Some(cv) => match cv {
+                    std.json.Value.List { items: carr } => {
+                        for k in 0..carr.len() {
+                            let c = carr.get(k).clone()
+                            match lealone.orm.json.json_get(c, "text".clone()) {
+                                .Some(tv) => match lealone.orm.json.json_str(tv) {
+                                    .Some(s) => return Option.Some(s),
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+/// Multi-step tool loop for Responses API response JSONs.
+pub fn run_responses_tool_loop(reg: ToolRegistry, responses: Vec<str>) -> ToolLoopResult fails { lealone.common.DbError } {
+    let steps: Vec<ToolStep> = Vec.new()
+    let final_text = ""
+    for i in 0..responses.len() {
+        let resp = responses[i].clone()
+        let calls: Vec<ToolCall> = try { parse_tool_calls(resp.clone())? } catch { err => { let _ = err; Vec.new() } }
+        if calls.len() > 0u64 {
+            for j in 0..calls.len() {
+                let c = calls[j].clone()
+                let res = ToolRegistry.call(reg.clone(), c.name.clone(), c.arguments.clone())?
+                steps.push(ToolStep { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone(), result: res })
+            }
+        } else {
+            match parse_responses_text(resp.clone())? {
+                .Some(t) => final_text = t,
+                .None => match parse_agent_response(resp.clone()) {
+                    AgentResponse.FreeText { text } => final_text = text,
+                    _ => final_text = resp,
+                },
+            }
+        }
+    }
+    ToolLoopResult { steps, final_text }
+}
+
+/// Multi-turn streaming chat loop: each response is an SSE stream; aggregated text may itself
+/// contain a tool-call JSON payload or a final `0:`/free-text answer.
+pub fn run_streaming_chat_loop(reg: ToolRegistry, streams: Vec<str>) -> ToolLoopResult fails { lealone.common.DbError } {
+    let steps: Vec<ToolStep> = Vec.new()
+    let final_text = ""
+    for i in 0..streams.len() {
+        let content = collect_chat_stream(streams[i].clone())?
+        let calls: Vec<ToolCall> = try { parse_tool_calls(content.clone())? } catch { err => { let _ = err; Vec.new() } }
+        if calls.len() > 0u64 {
+            for j in 0..calls.len() {
+                let c = calls[j].clone()
+                let res = ToolRegistry.call(reg.clone(), c.name.clone(), c.arguments.clone())?
+                steps.push(ToolStep { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone(), result: res })
+            }
+        } else {
+            match parse_agent_response(content.clone()) {
+                AgentResponse.FreeText { text } => final_text = text,
+                _ => final_text = content,
+            }
+        }
+    }
+    ToolLoopResult { steps, final_text }
+}

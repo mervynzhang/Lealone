@@ -1,0 +1,28 @@
+namespace lealone.sql.tests;
+
+test "DynamicExecutorServiceTest add delete find via dynamic executor service" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("dynamic_service_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS user")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE user(name char(10) primary key, notes varchar, phone int, id long, phones ARRAY)")?
+        lealone.sql.execute(mut db, mut s, "DROP SERVICE IF EXISTS dynamic_executor_service")?
+        lealone.sql.execute(mut db, mut s, "create service if not exists dynamic_executor_service ( add(user user) long, delete(name varchar) int, find(name varchar) user) implement by 'com.lealone.test.service.impl.DynamicExecutorServiceImpl'")?
+
+        let del0 = lealone.sql.execute(mut db, mut s, "EXECUTE SERVICE dynamic_executor_service delete('dynamic')")?
+        assert lealone.common.Value.to_text(del0.rows[0u64].values[0u64].clone()) == "0"
+
+        lealone.sql.execute(mut db, mut s, "EXECUTE SERVICE dynamic_executor_service add('{\"name\":\"dynamic\",\"phone\":123}')")?
+        let found = lealone.sql.execute(mut db, mut s, "EXECUTE SERVICE dynamic_executor_service find('dynamic')")?
+        let json = lealone.common.Value.to_text(found.rows[0u64].values[0u64].clone())
+        assert json.contains("\"name\":\"dynamic\"")
+        assert json.contains("\"phone\":123")
+
+        let del1 = lealone.sql.execute(mut db, mut s, "EXECUTE SERVICE dynamic_executor_service delete('dynamic')")?
+        assert lealone.common.Value.to_text(del1.rows[0u64].values[0u64].clone()) == "1"
+        let none = lealone.sql.execute(mut db, mut s, "EXECUTE SERVICE dynamic_executor_service find('dynamic')")?
+        assert none.rows[0u64].values[0u64].clone().is_null()
+        db.close_session(mut s)
+        db.close()
+    }
+}

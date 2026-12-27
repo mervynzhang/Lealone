@@ -1,0 +1,59 @@
+namespace lealone.sql.tests;
+
+priv fn ua_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "CREATE FORCE AGGREGATE IF NOT EXISTS MEDIAN and DROP AGGREGATE" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("agg1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE FORCE AGGREGATE IF NOT EXISTS MEDIAN FOR \"com.lealone.test.db.schema.UserAggregateTest$$MedianString\"")?
+        let ag = match db.find_aggregate("MEDIAN".clone()) { .Some(a) => a, .None => { assert false; lealone.db.AggregateDef { name: "".clone(), class_name: "".clone() } } }
+        assert ag.name == "MEDIAN" && ag.class_name.contains("MedianString")
+        let r = lealone.sql.execute(mut db, mut s, "SELECT MEDIAN(X) FROM SYSTEM_RANGE(1, 5)")?
+        assert lealone.common.Value.as_f64(r.rows[0].values[0].clone()) == Option.Some(3.0f64)
+        lealone.sql.execute(mut db, mut s, "DROP AGGREGATE MEDIAN")?
+        assert db.find_aggregate("MEDIAN".clone()) is .None
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        // Duplicate / IF NOT EXISTS / drop error behavior.
+        lealone.sql.execute(mut db, mut s, "CREATE AGGREGATE myagg FOR \"x.y.MyAggregate\"")?
+        lealone.sql.execute(mut db, mut s, "CREATE AGGREGATE IF NOT EXISTS myagg FOR \"z.w.Other\"")?
+        let my = match db.find_aggregate("MYAGG".clone()) { .Some(a) => a, .None => { assert false; lealone.db.AggregateDef { name: "".clone(), class_name: "".clone() } } }
+        assert my.class_name == "x.y.MyAggregate"
+        let dup = try { lealone.sql.execute(mut db, mut s, "CREATE AGGREGATE myagg FOR \"z.w.Other\"")?; false } catch { lealone.common.DbError.Duplicate { .. } => true, _ => ? }
+        assert dup
+        let miss = try { lealone.sql.execute(mut db, mut s, "DROP AGGREGATE nope")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert miss
+        lealone.sql.execute(mut db, mut s, "DROP AGGREGATE IF EXISTS nope")?
+        assert db.aggregate_count() == 1u64
+        db.close()
+    }
+}
+
+test "aggregate metadata persists rolls back and appears in information_schema" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-agg-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("agg2", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE AGGREGATE PAGG FOR \"pkg.MyAggregate\"")?
+        // Rollback restores dropped aggregate and removes created aggregate.
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "CREATE AGGREGATE TAGG FOR \"pkg.Temp\"")?
+        lealone.sql.execute(mut db, mut s, "DROP AGGREGATE PAGG")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert db.find_aggregate("PAGG".clone()) is .Some(_)
+        assert db.find_aggregate("TAGG".clone()) is .None
+        let info = lealone.sql.execute(mut db, mut s, "SELECT aggregate_name, class_name FROM information_schema.aggregates WHERE aggregate_name = 'PAGG'")?
+        assert info.rows.len() == 1u64 && ua_text(info.clone(), 0u64, 0u64) == "PAGG" && ua_text(info, 0u64, 1u64) == "pkg.MyAggregate"
+        db.close_session(mut s)
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("agg2", cfg)?
+        let p2 = match db2.find_aggregate("PAGG".clone()) { .Some(a) => a, .None => { assert false; lealone.db.AggregateDef { name: "".clone(), class_name: "".clone() } } }
+        assert p2.class_name == "pkg.MyAggregate"
+        db2.close()
+    }
+}

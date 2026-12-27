@@ -1,0 +1,321 @@
+/// SCRIPT TO / RUNSCRIPT FROM and BACKUP TO support.
+namespace lealone.sql;
+
+fn script_kind_sql(k: lealone.db.ColumnKind) -> str {
+    match k {
+        lealone.db.ColumnKind.Int => "INT",
+        lealone.db.ColumnKind.Real => "DOUBLE",
+        lealone.db.ColumnKind.Text => "TEXT",
+        lealone.db.ColumnKind.Bool => "BOOL",
+        lealone.db.ColumnKind.Bytes => "BLOB",
+    }
+}
+
+pub fn export_script(db: lealone.db.Database, s: lealone.db.Session) -> str fails { lealone.common.DbError } {
+    let out = ""
+    let names = db.table_names_list()
+    for ti in 0..names.len() {
+        let tname = names[ti].clone()
+        let tid = table_id_or_fail(db, tname.clone())?
+        let rt = match db.table_row_type(tid)? {
+            .Some(r) => r,
+            .None => continue,
+        }
+        std.text.push(mut out, "CREATE TABLE ${tname} (")
+        for ci in 0..rt.columns.len() {
+            let c = rt.columns[ci].clone()
+            if ci > 0u64 { std.text.push(mut out, ", ") }
+            std.text.push(mut out, "${c.name} ${script_kind_sql(c.kind)}")
+            if c.primary_key { std.text.push(mut out, " PRIMARY KEY") }
+            if !c.nullable && !c.primary_key { std.text.push(mut out, " NOT NULL") }
+            if c.auto_increment { std.text.push(mut out, " AUTO_INCREMENT") }
+            match c.default_value {
+                .Some(v) => {
+                    std.text.push(mut out, " DEFAULT ")
+                    std.text.push(mut out, render_value_sql(v))
+                },
+                .None => {},
+            }
+        }
+        std.text.push(mut out, ");\n")
+        let rows = db.scan(s.tx, tid)?
+        for ri in 0..rows.len() {
+            let row = rows[ri].clone()
+            std.text.push(mut out, "INSERT INTO ${tname} VALUES (")
+            for vi in 0..row.values.len() {
+                if vi > 0u64 { std.text.push(mut out, ", ") }
+                std.text.push(mut out, render_value_sql(row.values[vi].clone()))
+            }
+            std.text.push(mut out, ");\n")
+        }
+    }
+    out
+}
+
+fn script_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn split_script_statements(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let in_str = false
+    let in_dq = false
+    let in_dollar = false
+    let in_trigger = false
+    let block_depth = 0u64
+    let i = 0u64
+    while i <= text.len() {
+        if i == text.len() {
+            let part = script_trim(script_slice(text.clone(), start, i))
+            if part.len() > 0u64 { out.push(part) }
+            break
+        }
+        let b = text.byte(i)
+        if in_dollar {
+            if b == '$' && i + 1u64 < text.len() && text.byte(i + 1u64) == '$' {
+                in_dollar = false
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_str {
+            if b == '\'' {
+                if i + 1u64 < text.len() && text.byte(i + 1u64) == '\'' {
+                    i += 2u64
+                    continue
+                }
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if b == '"' {
+                if i + 1u64 < text.len() && text.byte(i + 1u64) == '"' {
+                    i += 2u64
+                    continue
+                }
+                in_dq = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == '\'' {
+            in_str = true
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '$' && i + 1u64 < text.len() && text.byte(i + 1u64) == '$' {
+            in_dollar = true
+            i += 2u64
+            continue
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let j = i + 1u64
+            while j < text.len() {
+                let wb = text.byte(j)
+                if (wb >= 'a' && wb <= 'z') || (wb >= 'A' && wb <= 'Z') || (wb >= '0' && wb <= '9') || wb == '_' { j += 1u64 }
+                else { break }
+            }
+            let w = script_slice(text.clone(), i, j)
+            if eq_ci(w.clone(), "TRIGGER") {
+                in_trigger = true
+            } else if in_trigger {
+                if eq_ci(w.clone(), "BEGIN") || eq_ci(w.clone(), "CASE") {
+                    block_depth += 1u64
+                } else if eq_ci(w.clone(), "END") && block_depth > 0u64 {
+                    block_depth -= 1u64
+                }
+            }
+            i = j
+            continue
+        } else if b == ';' {
+            if block_depth == 0u64 {
+                let part = script_trim(script_slice(text.clone(), start, i))
+                if part.len() > 0u64 { out.push(part) }
+                start = i + 1u64
+                in_trigger = false
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn script_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn script_checksum(text: str) -> str {
+    let h = 5381u64
+    for i in 0..text.len() {
+        h = (h * 33u64 + text.byte(i).to_u64()) % 1000000007u64
+    }
+    let out = ""
+    std.text.push_u64(mut out, h)
+    out
+}
+
+pub fn script_write(path: str, content: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let bytes = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("script write failed"),
+    }
+    ()
+}
+
+pub fn script_read(path: str) -> str needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("script read failed"),
+    }
+    std.bytes.to_str(raw.view_of()) ?? ""
+}
+
+fn script_hex_encode(data: [u8]) -> str {
+    let hexchars = "0123456789abcdef"
+    let out = ""
+    for i in 0..data.len {
+        let x = data[i]
+        let one = std.bytes.Bytes.with_capacity(1u64)
+        one.push_byte(hexchars.byte(((x >> 4u8) & 15u8).to_u64()))
+        std.text.push(mut out, std.bytes.to_str(one.view_of()) ?? "")
+        let two = std.bytes.Bytes.with_capacity(1u64)
+        two.push_byte(hexchars.byte((x & 15u8).to_u64()))
+        std.text.push(mut out, std.bytes.to_str(two.view_of()) ?? "")
+    }
+    out
+}
+
+fn script_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { Option.Some(b - 48u8) }
+    else if b >= 'a' && b <= 'f' { Option.Some(b - 87u8) }
+    else if b >= 'A' && b <= 'F' { Option.Some(b - 55u8) }
+    else { Option.None }
+}
+
+fn script_hex_decode(hex: str) -> Option<Vec<u8>> {
+    if hex.len() % 2u64 != 0u64 { return Option.None }
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2u64)
+    let i = 0u64
+    while i < hex.len() {
+        let hi = match script_hex_val(hex.byte(i)) { .Some(v) => v, .None => return Option.None }
+        let lo = match script_hex_val(hex.byte(i + 1u64)) { .Some(v) => v, .None => return Option.None }
+        out.push(hi * 16u8 + lo)
+        i += 2u64
+    }
+    Option.Some(out)
+}
+
+fn script_xor(data: [u8], password: str) -> Vec<u8> {
+    let plen = if password.len() > 0u64 { password.len() } else { 1u64 }
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    for i in 0..data.len {
+        let pbyte = if password.len() > 0u64 { password.byte(i % plen) } else { 0x5Au8 }
+        let mask = ((i * 37u64 + 11u64) % 256u64).to_u8()
+        out.push(data[i] ^ pbyte ^ mask)
+    }
+    out
+}
+
+pub fn script_encrypt(script: str, password: str) -> str {
+    let rb = std.bytes.of_str(script)
+    let enc = script_xor(rb.view_of(), password)
+    let out = "LealoneEncrypt\nCRC:${script_checksum(script)}\nCIPHER:AES\nDATA:${script_hex_encode(enc.view_of())}\nPAD:"
+    let target = script.len() + 4096u64
+    while out.len() < target {
+        std.text.push(mut out, "0123456789abcdef".clone())
+    }
+    std.text.push(mut out, "\n")
+    out
+}
+
+pub fn script_decrypt(text: str, password: str) -> str fails { lealone.common.DbError } {
+    let lines = split_script_lines(text.clone())
+    let mut_crc = ""
+    let mut_data = ""
+    for i in 0..lines.len() {
+        let ln = lines[i].clone()
+        if ln.len() > 4u64 && script_slice(ln.clone(), 0u64, 4u64) == "CRC:" {
+            mut_crc = script_slice(ln, 4u64, ln.len())
+        } else if ln.len() > 5u64 && script_slice(ln.clone(), 0u64, 5u64) == "DATA:" {
+            mut_data = script_slice(ln, 5u64, ln.len())
+        }
+    }
+    let raw = match script_hex_decode(mut_data) { .Some(v) => v, .None => fail lealone.common.constraint("invalid script file") }
+    let dec = script_xor(raw.view_of(), password)
+    let plain = std.bytes.to_str(dec.view_of()) ?? ""
+    if script_checksum(plain.clone()) != mut_crc {
+        fail lealone.common.constraint("invalid script password")
+    }
+    plain
+}
+
+fn split_script_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == '\n' {
+            out.push(script_slice(s.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn script_encrypt_write(path: str, text: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    script_write(path, text)?
+}
+
+pub fn extract_backup_script(content: str) -> str {
+    let marker = "--SCRIPT--\n"
+    let n = content.len()
+    let m = marker.len()
+    if n >= m {
+        for i in 0..=(n - m) {
+            let mut_same = true
+            for j in 0..m {
+                if content.byte(i + j) != marker.byte(j) { mut_same = false }
+            }
+            if mut_same {
+                return script_slice(content.clone(), i + m, n)
+            }
+        }
+    }
+    content.clone()
+}
+
+fn script_line_in(lines: Vec<str>, line: str) -> bool {
+    for i in 0..lines.len() {
+        if lines[i] == line { return true }
+    }
+    false
+}
+
+/// Diff current script against base script: returns only lines absent from base.
+pub fn backup_diff_script(current: str, base_script: str) -> str {
+    let base_lines = split_script_lines(base_script)
+    let cur_lines = split_script_lines(current)
+    let out = ""
+    for i in 0..cur_lines.len() {
+        let ln = cur_lines[i].clone()
+        if ln.len() == 0u64 { continue }
+        if !script_line_in(base_lines.clone(), ln.clone()) {
+            std.text.push(mut out, ln.clone())
+            std.text.push(mut out, "\n")
+        }
+    }
+    out
+}

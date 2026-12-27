@@ -1,0 +1,71 @@
+namespace lealone.db.tests;
+
+test "ValueJsonTest nested map is json object" {
+    let nested: Vec<(str, lealone.common.JsonNode)> = Vec.new()
+    nested.push(("x".clone(), lealone.common.JsonNode.Int(2i64)))
+    let root: Vec<(str, lealone.common.JsonNode)> = Vec.new()
+    root.push(("name".clone(), lealone.common.JsonNode.Text("alice".clone())))
+    root.push(("id".clone(), lealone.common.JsonNode.Int(1i64)))
+    root.push(("nested".clone(), lealone.common.JsonNode.Object(nested)))
+    let json = lealone.common.JsonNode.get_json(lealone.common.JsonNode.Object(root))
+    assert json.contains("\"name\":\"alice\"")
+    assert json.contains("\"id\":1")
+    assert json.contains("\"nested\":{\"x\":2}")
+}
+
+test "ValueJsonTest list is json array" {
+    let items: Vec<lealone.common.JsonNode> = Vec.new()
+    items.push(lealone.common.JsonNode.Int(1i64))
+    items.push(lealone.common.JsonNode.Text("two".clone()))
+    let root: Vec<(str, lealone.common.JsonNode)> = Vec.new()
+    root.push(("list".clone(), lealone.common.JsonNode.Array(items)))
+    let json = lealone.common.JsonNode.get_json(lealone.common.JsonNode.Object(root))
+    assert json == "{\"list\":[1,\"two\"]}"
+}
+
+test "ValueJsonTest control characters are escaped" {
+    let raw = "a"
+    std.text.push_byte(mut raw, 1u8)
+    std.text.push(mut raw, "b\"c\\d")
+    std.text.push_byte(mut raw, '\n')
+    std.text.push(mut raw, "e")
+    let json = lealone.common.value_map_json_with_string("ctrl".clone(), raw.clone())
+    let ctrl = ""
+    std.text.push_byte(mut ctrl, 1u8)
+    assert !json.contains(ctrl)
+    assert json.contains("a\\u0001b")
+    assert json.contains("\\\"c")
+    assert json.contains("\\\\d")
+    assert json.contains("\\ne")
+}
+
+test "ValueJsonTest primitive and null array elements" {
+    let ints: Vec<lealone.common.Value> = Vec.new()
+    ints.push(lealone.common.Value.Int(1i64))
+    ints.push(lealone.common.Value.Int(2i64))
+    ints.push(lealone.common.Value.Int(3i64))
+    let a = lealone.common.Value.Array(ints)
+    let arr: Vec<lealone.common.Value> = match a.clone() {
+        lealone.common.Value.Array(xs) => xs,
+        _ => { assert false; Vec.new() },
+    }
+    assert arr.len() == 3u64
+    match arr[0u64].clone() { lealone.common.Value.Int(v) => assert v == 1i64, _ => assert false }
+    match arr[2u64].clone() { lealone.common.Value.Int(v) => assert v == 3i64, _ => assert false }
+    assert lealone.common.JsonNode.get_json(lealone.common.JsonNode.from_value(a)) == "[1,2,3]"
+
+    let mixed: Vec<lealone.common.Value> = Vec.new()
+    mixed.push(lealone.common.Value.Text("a".clone()))
+    mixed.push(lealone.common.Value.Null)
+    mixed.push(lealone.common.Value.Int(5i64))
+    let a2 = lealone.common.Value.Array(mixed)
+    let arr2: Vec<lealone.common.Value> = match a2.clone() {
+        lealone.common.Value.Array(xs) => xs,
+        _ => { assert false; Vec.new() },
+    }
+    assert arr2.len() == 3u64
+    match arr2[0u64].clone() { lealone.common.Value.Text(t) => assert t == "a", _ => assert false }
+    assert arr2[1u64].is_null()
+    match arr2[2u64].clone() { lealone.common.Value.Int(v) => assert v == 5i64, _ => assert false }
+    assert lealone.common.JsonNode.get_json(lealone.common.JsonNode.from_value(a2)) == "[\"a\",null,5]"
+}

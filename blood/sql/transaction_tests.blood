@@ -1,0 +1,177 @@
+namespace lealone.sql.tests;
+
+priv fn tx_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "CommitTest async commit result and committed row visibility" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("commit_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS CommitTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS CommitTest (f1 int, f2 long)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO CommitTest(f1, f2) VALUES(1, 1)")?
+        let conn = lealone.client.JdbcDriver.open("jdbc:lealone:embed:commit_java".clone())?
+        assert lealone.common.AsyncResult.is_ok(lealone.client.JdbcConnection.commit_async(conn.clone()))
+        assert lealone.common.AsyncResult.is_ok(lealone.client.JdbcConnection.commit_async(conn.clone()))
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM CommitTest WHERE f1 = 1")?
+        assert tx_text(r, 0u64, 0u64) == "1"
+        lealone.client.JdbcConnection.close(mut conn)
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "RollbackAfterQueryTest rollback undoes DML even after in-tx query" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("raq_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS raq_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE raq_t(id int primary key)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO raq_t VALUES(1),(2)")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DELETE FROM raq_t WHERE id = 1")?
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM raq_t")?
+        assert tx_text(r1, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT true")?
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM raq_t")?
+        assert tx_text(r2, 0u64, 0u64) == "2"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "ReaCommittedTest read committed insert update delete visibility" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("rc_java", lealone.common.default_config())
+        let setup = db.create_session()
+        // insert visibility
+        lealone.sql.execute(mut db, mut setup, "DROP TABLE IF EXISTS rctest")?
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE IF NOT EXISTS rctest (f1 int primary key, f2 long)")?
+        let a = db.create_session()
+        let b = db.create_session()
+        lealone.sql.execute(mut db, mut a, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut a, "INSERT INTO rctest(f1, f2) VALUES(1, 1)")?
+        lealone.sql.execute(mut db, mut b, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?
+        lealone.sql.execute(mut db, mut b, "SET AUTOCOMMIT false")?
+        let i0 = lealone.sql.execute(mut db, mut b, "SELECT f2 FROM rctest WHERE f2 = 1")?
+        assert i0.rows.len() == 0u64
+        lealone.sql.execute(mut db, mut a, "COMMIT")?
+        lealone.sql.execute(mut db, mut a, "SET AUTOCOMMIT true")?
+        let i1 = lealone.sql.execute(mut db, mut b, "SELECT f2 FROM rctest WHERE f2 = 1")?
+        assert i1.rows.len() == 1u64 && tx_text(i1, 0u64, 0u64) == "1"
+        db.close_session(mut a)
+        db.close_session(mut b)
+
+        // update visibility
+        lealone.sql.execute(mut db, mut setup, "DROP TABLE IF EXISTS rctest")?
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE IF NOT EXISTS rctest (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut setup, "INSERT INTO rctest(f1, f2) VALUES(1, 1)")?
+        let u1 = db.create_session()
+        let u2 = db.create_session()
+        lealone.sql.execute(mut db, mut u1, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut u1, "UPDATE rctest SET f2 = 2 WHERE f1 = 1")?
+        lealone.sql.execute(mut db, mut u2, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?
+        lealone.sql.execute(mut db, mut u2, "SET AUTOCOMMIT false")?
+        let ur0 = lealone.sql.execute(mut db, mut u2, "SELECT f2 FROM rctest WHERE f1 = 1")?
+        assert ur0.rows.len() == 1u64 && tx_text(ur0, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut u1, "COMMIT")?
+        lealone.sql.execute(mut db, mut u1, "SET AUTOCOMMIT true")?
+        let ur1 = lealone.sql.execute(mut db, mut u2, "SELECT f2 FROM rctest WHERE f1 = 1")?
+        assert ur1.rows.len() == 1u64 && tx_text(ur1, 0u64, 0u64) == "2"
+        db.close_session(mut u1)
+        db.close_session(mut u2)
+
+        // delete visibility
+        lealone.sql.execute(mut db, mut setup, "DROP TABLE IF EXISTS rctest")?
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE IF NOT EXISTS rctest (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut setup, "INSERT INTO rctest(f1, f2) VALUES(1, 1)")?
+        let d1 = db.create_session()
+        let d2 = db.create_session()
+        lealone.sql.execute(mut db, mut d1, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut d1, "DELETE FROM rctest WHERE f1 = 1")?
+        lealone.sql.execute(mut db, mut d2, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?
+        lealone.sql.execute(mut db, mut d2, "SET AUTOCOMMIT false")?
+        let dr0 = lealone.sql.execute(mut db, mut d2, "SELECT f2 FROM rctest WHERE f1 = 1")?
+        assert dr0.rows.len() == 1u64
+        lealone.sql.execute(mut db, mut d1, "COMMIT")?
+        lealone.sql.execute(mut db, mut d1, "SET AUTOCOMMIT true")?
+        let dr1 = lealone.sql.execute(mut db, mut d2, "SELECT f2 FROM rctest WHERE f1 = 1")?
+        assert dr1.rows.len() == 0u64
+        db.close_session(mut d1)
+        db.close_session(mut d2)
+        db.close_session(mut setup)
+        db.close()
+    }
+}
+
+test "RepeatableReadTest repeatable read insert update delete snapshot" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("rr_java", lealone.common.default_config())
+        let setup = db.create_session()
+        lealone.sql.execute(mut db, mut setup, "DROP TABLE IF EXISTS rrtest")?
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE IF NOT EXISTS rrtest (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut setup, "CREATE INDEX IF NOT EXISTS rrtest_idx2 ON rrtest(f2)")?
+        // insert remains invisible after other commit
+        let a = db.create_session()
+        let b = db.create_session()
+        lealone.sql.execute(mut db, mut a, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut a, "INSERT INTO rrtest(f1, f2) VALUES(1, 1)")?
+        lealone.sql.execute(mut db, mut b, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?
+        lealone.sql.execute(mut db, mut b, "SET AUTOCOMMIT false")?
+        let i0 = lealone.sql.execute(mut db, mut b, "SELECT f2 FROM rrtest WHERE f2 = 1")?
+        assert i0.rows.len() == 0u64
+        lealone.sql.execute(mut db, mut a, "COMMIT")?
+        lealone.sql.execute(mut db, mut a, "SET AUTOCOMMIT true")?
+        let i1 = lealone.sql.execute(mut db, mut b, "SELECT f2 FROM rrtest WHERE f2 = 1")?
+        assert i1.rows.len() == 0u64
+        db.close_session(mut a)
+        db.close_session(mut b)
+
+        // update keeps snapshot value 1
+        lealone.sql.execute(mut db, mut setup, "DROP TABLE IF EXISTS rrtest")?
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE IF NOT EXISTS rrtest (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut setup, "CREATE INDEX IF NOT EXISTS rrtest_idx2 ON rrtest(f2)")?
+        lealone.sql.execute(mut db, mut setup, "INSERT INTO rrtest(f1, f2) VALUES(1, 1)")?
+        let u1 = db.create_session()
+        let u2 = db.create_session()
+        lealone.sql.execute(mut db, mut u1, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut u1, "UPDATE rrtest SET f2 = 2 WHERE f1 = 1")?
+        lealone.sql.execute(mut db, mut u2, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?
+        lealone.sql.execute(mut db, mut u2, "SET AUTOCOMMIT false")?
+        let ur0 = lealone.sql.execute(mut db, mut u2, "SELECT f2 FROM rrtest WHERE f2 = 1")?
+        assert ur0.rows.len() == 1u64 && tx_text(ur0, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut u1, "COMMIT")?
+        lealone.sql.execute(mut db, mut u1, "SET AUTOCOMMIT true")?
+        let ur1 = lealone.sql.execute(mut db, mut u2, "SELECT f2 FROM rrtest WHERE f2 = 1")?
+        assert ur1.rows.len() == 1u64 && tx_text(ur1, 0u64, 0u64) == "1"
+        db.close_session(mut u1)
+        db.close_session(mut u2)
+
+        // delete keeps snapshot row
+        lealone.sql.execute(mut db, mut setup, "DROP TABLE IF EXISTS rrtest")?
+        lealone.sql.execute(mut db, mut setup, "CREATE TABLE IF NOT EXISTS rrtest (f1 int primary key, f2 long)")?
+        lealone.sql.execute(mut db, mut setup, "CREATE INDEX IF NOT EXISTS rrtest_idx2 ON rrtest(f2)")?
+        lealone.sql.execute(mut db, mut setup, "INSERT INTO rrtest(f1, f2) VALUES(1, 1)")?
+        let d1 = db.create_session()
+        let d2 = db.create_session()
+        lealone.sql.execute(mut db, mut d1, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut d1, "DELETE FROM rrtest WHERE f1 = 1")?
+        lealone.sql.execute(mut db, mut d2, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?
+        lealone.sql.execute(mut db, mut d2, "SET AUTOCOMMIT false")?
+        let dr0 = lealone.sql.execute(mut db, mut d2, "SELECT f2 FROM rrtest WHERE f2 = 1")?
+        assert dr0.rows.len() == 1u64
+        lealone.sql.execute(mut db, mut d1, "COMMIT")?
+        lealone.sql.execute(mut db, mut d1, "SET AUTOCOMMIT true")?
+        let dr1 = lealone.sql.execute(mut db, mut d2, "SELECT f2 FROM rrtest WHERE f2 = 1")?
+        assert dr1.rows.len() == 1u64
+        db.close_session(mut d1)
+        db.close_session(mut d2)
+        db.close_session(mut setup)
+        db.close()
+    }
+}

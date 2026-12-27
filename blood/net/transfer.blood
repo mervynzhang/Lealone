@@ -1,0 +1,204 @@
+/// TransferOutputStream / TransferInputStream, the binary protocol primitives.
+namespace lealone.net;
+
+pub struct TransferOutputStream {
+    priv buf: lealone.common.DataBuffer,
+}
+
+pub fn TransferOutputStream.new() -> TransferOutputStream {
+    TransferOutputStream { buf: lealone.common.DataBuffer.new() }
+}
+
+pub fn TransferOutputStream.with_capacity(cap: u64) -> TransferOutputStream {
+    TransferOutputStream { buf: lealone.common.DataBuffer.with_capacity(cap) }
+}
+
+pub fn TransferOutputStream.put_byte(mut o: TransferOutputStream, v: u8) {
+    lealone.common.DataBuffer.put_byte(mut o.buf, v)
+}
+
+pub fn TransferOutputStream.put_u32(mut o: TransferOutputStream, v: u32) {
+    lealone.common.DataBuffer.put_u32(mut o.buf, v)
+}
+
+pub fn TransferOutputStream.put_u64(mut o: TransferOutputStream, v: u64) {
+    lealone.common.DataBuffer.put_u64(mut o.buf, v)
+}
+
+pub fn TransferOutputStream.put_i64(mut o: TransferOutputStream, v: i64) {
+    lealone.common.DataBuffer.put_i64(mut o.buf, v)
+}
+
+pub fn TransferOutputStream.put_str(mut o: TransferOutputStream, s: str) {
+    lealone.common.DataBuffer.put_str(mut o.buf, s)
+}
+
+pub fn TransferOutputStream.put_bytes(mut o: TransferOutputStream, bs: [u8]) {
+    lealone.common.DataBuffer.put_bytes(mut o.buf, bs)
+}
+
+pub fn TransferOutputStream.put_u32_be(mut o: TransferOutputStream, v: u32) {
+    lealone.common.DataBuffer.put_u32_be(mut o.buf, v)
+}
+
+pub fn TransferOutputStream.put_u16_be(mut o: TransferOutputStream, v: u16) {
+    lealone.common.DataBuffer.put_u16_be(mut o.buf, v)
+}
+
+/// Java-compatible writeString: 4-byte big-endian char count (-1 for null),
+/// followed by UTF-16BE code units (including lone surrogates).
+pub fn TransferOutputStream.put_java_string(mut o: TransferOutputStream, units: Option<Vec<u16>>) {
+    match units {
+        Option.None => lealone.common.DataBuffer.put_u32_be(mut o.buf, (-1i32).to_u32()),
+        Option.Some(us) => {
+            lealone.common.DataBuffer.put_u32_be(mut o.buf, us.len().to_u32())
+            for i in 0..us.len() {
+                lealone.common.DataBuffer.put_u16_be(mut o.buf, us[i])
+            }
+        },
+    }
+}
+
+pub fn TransferOutputStream.view_of(o: TransferOutputStream) -> [u8] {
+    lealone.common.DataBuffer.view_of(o.buf)
+}
+
+pub fn TransferOutputStream.into_vec(move o: TransferOutputStream) -> Vec<u8> {
+    let bytes = lealone.common.DataBuffer.into_bytes(move o.buf)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub struct TransferInputStream {
+    priv data: Vec<u8>,
+    priv pos: u64,
+}
+
+pub fn TransferInputStream.new(move data: Vec<u8>) -> TransferInputStream {
+    TransferInputStream { data, pos: 0u64 }
+}
+
+pub fn TransferInputStream.from_view(bs: [u8]) -> TransferInputStream {
+    let data: Vec<u8> = Vec.with_capacity(bs.len)
+    for b in bs { data.push(b) }
+    TransferInputStream { data, pos: 0u64 }
+}
+
+pub fn TransferInputStream.remaining(r: TransferInputStream) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+fn need(r: TransferInputStream, n: u64) -> bool fails { lealone.common.DbError } {
+    if r.remaining() < n { fail lealone.common.corrupt("truncated transfer stream") }
+    true
+}
+
+pub fn TransferInputStream.read_byte(mut r: TransferInputStream) -> u8 fails { lealone.common.DbError } {
+    let _ = need(r, 1u64)?
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn TransferInputStream.read_u16(mut r: TransferInputStream) -> u16 fails { lealone.common.DbError } {
+    let _ = need(r, 2u64)?
+    let v = std.bytes.load_u16_le(r.data.view_of(), r.pos)
+    r.pos += 2u64
+    v
+}
+
+pub fn TransferInputStream.read_u32(mut r: TransferInputStream) -> u32 fails { lealone.common.DbError } {
+    let _ = need(r, 4u64)?
+    let v = std.bytes.load_u32_le(r.data.view_of(), r.pos)
+    r.pos += 4u64
+    v
+}
+
+pub fn TransferInputStream.read_u64(mut r: TransferInputStream) -> u64 fails { lealone.common.DbError } {
+    let _ = need(r, 8u64)?
+    let v = std.bytes.load_u64_le(r.data.view_of(), r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn TransferInputStream.read_i64(mut r: TransferInputStream) -> i64 fails { lealone.common.DbError } {
+    let _ = need(r, 8u64)?
+    let v = std.bytes.load_i64_le(r.data.view_of(), r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn TransferInputStream.read_str(mut r: TransferInputStream) -> str fails { lealone.common.DbError } {
+    let len = r.read_u64()?
+    let _ = need(r, len)?
+    let start = r.pos
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(r.data[start + i])
+    }
+    r.pos += len
+    match (try std.bytes.to_str(out.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => fail lealone.common.corrupt("invalid UTF-8 in stream"),
+    }
+}
+
+pub fn TransferInputStream.read_bytes(mut r: TransferInputStream) -> Vec<u8> fails { lealone.common.DbError } {
+    let len = r.read_u64()?
+    let _ = need(r, len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let start = r.pos
+    for i in 0..len {
+        out.push(r.data[start + i])
+    }
+    r.pos += len
+    out
+}
+
+pub fn TransferInputStream.read_u16_be(mut r: TransferInputStream) -> u16 fails { lealone.common.DbError } {
+    let _ = need(r, 2u64)?
+    let v = std.bytes.load_u16_be(r.data.view_of(), r.pos)
+    r.pos += 2u64
+    v
+}
+
+pub fn TransferInputStream.read_u32_be(mut r: TransferInputStream) -> u32 fails { lealone.common.DbError } {
+    let _ = need(r, 4u64)?
+    let v = std.bytes.load_u32_be(r.data.view_of(), r.pos)
+    r.pos += 4u64
+    v
+}
+
+/// Java-compatible readString: 4-byte big-endian char count (-1 is null).
+pub fn TransferInputStream.read_java_string(mut r: TransferInputStream) -> Option<Vec<u16>> fails { lealone.common.DbError } {
+    let raw = r.read_u32_be()?
+    let len_i = raw.to_i32()
+    if len_i == -1i32 { return Option.None }
+    if len_i < 0i32 || len_i > (2147483647i32 >> 1) {
+        fail lealone.common.corrupt("非法的字符串长度: ${len_i}")
+    }
+    let len = len_i.to_u64()
+    let bytes = len * 2u64
+    let _ = need(r, bytes)?
+    let out: Vec<u16> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(std.bytes.load_u16_be(r.data.view_of(), r.pos + i * 2u64))
+    }
+    r.pos += bytes
+    Option.Some(out)
+}
+
+pub fn TransferInputStream.read_byte_or_eof(mut r: TransferInputStream) -> Option<u8> {
+    if r.remaining() == 0u64 { return Option.None }
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    Option.Some(v)
+}
+
+/// Java InputStream.read(byte[], off, len) tail semantics: -1 at EOF.
+pub fn TransferInputStream.read_some_or_eof(mut r: TransferInputStream, max: u64) -> i64 {
+    let rem = r.remaining()
+    if rem == 0u64 { return -1i64 }
+    let n = if rem < max { rem } else { max }
+    r.pos += n
+    n.to_i64()
+}

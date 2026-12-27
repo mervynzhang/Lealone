@@ -1,0 +1,43 @@
+namespace lealone.db.tests;
+
+test "LobWithoutHandlerTest missing handler reports lobId and tableId" {
+    let lob = lealone.db.value.ValueLob.create(
+        lealone.db.value.LobKind.Blob, false, 7i64, 123i64, Option.None, 100i64)
+    let res = try {
+        let _ = lealone.db.value.ValueLob.get_input_stream(lob)?
+        "ok".clone()
+    } catch {
+        err => lealone.common.DbError.message(err),
+    }
+    assert res.contains("123")
+    assert res.contains("7")
+    assert res.contains("no data handler")
+}
+
+test "LobLinkWithoutHandlerTest link with no handler keeps stored lob unchanged" {
+    let stored = lealone.db.value.ValueLob.create(
+        lealone.db.value.LobKind.Blob, false, 7i64, 123i64, Option.None, 100i64)
+    let linked = lealone.db.value.ValueLob.link(stored.clone(), false, 9i64)
+    assert linked == stored
+    assert lealone.db.value.ValueLob.get_table_id(linked) == 7i64
+
+    let data: Vec<u8> = Vec.new()
+    data.push(1u8); data.push(2u8); data.push(3u8)
+    let small = lealone.db.value.ValueLob.create_small_lob(lealone.db.value.LobKind.Blob, data)
+    let linked_small = lealone.db.value.ValueLob.link(small, false, 9i64)
+    assert lealone.db.value.ValueLob.is_stored(linked_small) == false
+}
+
+test "LobUnlinkWithoutHandlerTest unlink with no handler keeps table link" {
+    let lob = lealone.db.value.ValueLob.create(
+        lealone.db.value.LobKind.Blob, false, 7i64, 123i64, Option.None, 100i64)
+    lealone.db.value.ValueLob.unlink(mut lob, false)
+    assert lealone.db.value.ValueLob.get_table_id(lob.clone()) == 7i64
+    assert lealone.db.value.ValueLob.is_linked(lob)
+
+    let data: Vec<u8> = Vec.new()
+    data.push(1u8); data.push(2u8)
+    let small = lealone.db.value.ValueLob.create_small_lob(lealone.db.value.LobKind.Blob, data)
+    lealone.db.value.ValueLob.unlink(mut small, false)
+    assert lealone.db.value.ValueLob.get_table_id(small) == 0i64
+}

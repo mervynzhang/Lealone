@@ -1,0 +1,218 @@
+/// EXPLAIN plan formatting with basic index/scan/sort selection.
+namespace lealone.sql;
+
+fn explain_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn explain_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn explain_unqual(name: str) -> str {
+    let last_dot = 0u64
+    let has_dot = false
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if has_dot { var_slice(name.clone(), last_dot + 1u64, name.len()) } else { name.clone() }
+}
+
+fn explain_expr_has_or(e: Expr) -> bool {
+    match e {
+        Expr.Or { .. } => true,
+        Expr.And { left, right } => explain_expr_has_or(left) || explain_expr_has_or(right),
+        Expr.Not { expr } => explain_expr_has_or(expr),
+        _ => false,
+    }
+}
+
+fn explain_operand_column(op: Operand) -> Option<str> {
+    match op {
+        Operand.Column { name } => Option.Some(explain_unqual(name)),
+        Operand.QualifiedColumn { table: _, name } => Option.Some(explain_unqual(name)),
+        _ => Option.None,
+    }
+}
+
+fn explain_filter_column(e: Expr) -> Option<str> {
+    match e {
+        Expr.Compare { left, op: _, right } => {
+            match explain_operand_column(left.clone()) {
+                .Some(c) => Option.Some(c),
+                .None => explain_operand_column(right.clone()),
+            }
+        },
+        Expr.InList { left, values: _, negated } => {
+            if negated { Option.None } else { explain_operand_column(left.clone()) }
+        },
+        Expr.Between { left, low: _, high: _, negated } => {
+            if negated { Option.None } else { explain_operand_column(left.clone()) }
+        },
+        Expr.And { left, right } => {
+            match explain_filter_column(left) {
+                .Some(c) => Option.Some(c),
+                .None => explain_filter_column(right),
+            }
+        },
+        Expr.Or { .. } => Option.None,
+        Expr.Not { .. } => Option.None,
+        _ => Option.None,
+    }
+}
+
+fn explain_index_label_for_column(
+    rt: lealone.db.RowType,
+    idxs: Vec<lealone.db.Index>,
+    col: str,
+) -> Option<str> {
+    for ci in 0..rt.columns.len() {
+        if rt.columns[ci].primary_key && explain_eq_ci(rt.columns[ci].name.clone(), col.clone()) {
+            return Option.Some("PUBLIC.PRIMARY_KEY".clone())
+        }
+    }
+    for ii in 0..idxs.len() {
+        let idx = idxs[ii].clone()
+        if idx.columns.len() > 0u64 {
+            let ci = idx.columns[0]
+            if ci < rt.columns.len() && explain_eq_ci(rt.columns[ci].name.clone(), col.clone()) {
+                return Option.Some("PUBLIC.${explain_upper(idx.name.clone())}".clone())
+            }
+        }
+    }
+    Option.None
+}
+
+fn explain_order_index_label(
+    rt: lealone.db.RowType,
+    idxs: Vec<lealone.db.Index>,
+    order_by: Vec<OrderSpec>,
+) -> Option<str> {
+    if order_by.len() == 0u64 { return Option.None }
+    for ii in 0..idxs.len() {
+        let idx = idxs[ii].clone()
+        if idx.columns.len() >= order_by.len() {
+            let ok = true
+            for oi in 0..order_by.len() {
+                let ci = idx.columns[oi]
+                let col = explain_unqual(order_by[oi].column.clone())
+                if ci >= rt.columns.len() || !explain_eq_ci(rt.columns[ci].name.clone(), col) {
+                    ok = false
+                }
+            }
+            if ok {
+                return Option.Some("PUBLIC.${explain_upper(idx.name.clone())}".clone())
+            }
+        }
+    }
+    Option.None
+}
+
+fn explain_group_index_label(
+    rt: lealone.db.RowType,
+    idxs: Vec<lealone.db.Index>,
+    group_by: Vec<str>,
+) -> Option<str> {
+    if group_by.len() == 0u64 { return Option.None }
+    for ii in 0..idxs.len() {
+        let idx = idxs[ii].clone()
+        if idx.columns.len() >= group_by.len() {
+            let ok = true
+            for gi in 0..group_by.len() {
+                let ci = idx.columns[gi]
+                let col = explain_unqual(group_by[gi].clone())
+                if ci >= rt.columns.len() || !explain_eq_ci(rt.columns[ci].name.clone(), col) {
+                    ok = false
+                }
+            }
+            if ok {
+                return Option.Some("PUBLIC.${explain_upper(idx.name.clone())}".clone())
+            }
+        }
+    }
+    Option.None
+}
+
+fn explain_table_plan(db: lealone.db.Database, table: str, filter: Option<Expr>, group_by: Vec<str>, order_by: Vec<OrderSpec>) -> str fails { lealone.common.DbError } {
+    let tid = match db.find_table(table.clone()) {
+        .Some(t) => t,
+        .None => return "PLAN: PUBLIC.${explain_upper(table)}.tableScan".clone(),
+    }
+    let rt = match db.table_row_type(tid)? {
+        .Some(r) => r,
+        .None => return "PLAN: PUBLIC.${explain_upper(table)}.tableScan".clone(),
+    }
+    let idxs = db.table_indexes(tid)?
+    let tup = explain_upper(table)
+    let has_or = match filter.clone() {
+        .Some(f) => explain_expr_has_or(f),
+        .None => false,
+    }
+    if has_or { return "PLAN: PUBLIC.${tup}.tableScan".clone() }
+    match filter.clone() {
+        .Some(f) => {
+            match explain_filter_column(f) {
+                .Some(col) => {
+                    match explain_index_label_for_column(rt.clone(), idxs.clone(), col) {
+                        .Some(label) => return "PLAN: ${label}".clone(),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    if group_by.len() > 0u64 {
+        match explain_group_index_label(rt.clone(), idxs.clone(), group_by.clone()) {
+            .Some(label) => return "PLAN: ${label} group sorted".clone(),
+            .None => {},
+        }
+    }
+    if order_by.len() > 0u64 {
+        match explain_order_index_label(rt.clone(), idxs.clone(), order_by.clone()) {
+            .Some(label) => return "PLAN: ${label} index sorted".clone(),
+            .None => {},
+        }
+    }
+    "PLAN: PUBLIC.${tup}.tableScan".clone()
+}
+
+fn explain_statement_plan(db: lealone.db.Database, stmt: Statement) -> str fails { lealone.common.DbError } {
+    match stmt {
+        Statement.SelectQuery { table, derived, joins, items, filter, group_by, order_by, .. } => {
+            if lealone.sql.window_items_has_window(items.clone()) {
+                let info = lealone.sql.window_plan_info(items)?
+                return "PLAN: WINDOW ${info.plan_sql}".clone()
+            }
+            if table.len() == 0u64 { return "PLAN: DUAL".clone() }
+            if derived is .Some(_) || joins.len() > 0u64 { return "PLAN: JOIN".clone() }
+            explain_table_plan(db, table, filter, group_by, order_by)?
+        },
+        Statement.Select { table, filter, .. } => {
+            if table.len() == 0u64 { return "PLAN: DUAL".clone() }
+            let fexpr: Option<Expr> = match filter {
+                .Some(f) => Option.Some(Expr.Compare {
+                    left: Operand.Column { name: f.column.clone() },
+                    op: CompareOp.Eq,
+                    right: Operand.Literal { value: f.value.clone() },
+                }),
+                .None => Option.None,
+            }
+            explain_table_plan(db, table, fexpr, Vec.new(), Vec.new())?
+        },
+        _ => "PLAN: statement".clone(),
+    }
+}

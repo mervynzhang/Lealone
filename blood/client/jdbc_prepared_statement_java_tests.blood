@@ -1,0 +1,228 @@
+namespace lealone.client.tests;
+
+priv fn jps_reset(mut db: lealone.db.Database, mut s: lealone.db.Session) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS test")?
+    lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS test (f1 int primary key, f2 long)")?
+    ()
+}
+
+priv fn jps_err_code<T>(
+    r: lealone.common.AsyncResult<T, lealone.common.DbError>,
+) -> i32 {
+    match r.error {
+        Option.Some(e) => lealone.common.DbError.error_code(e),
+        Option.None => 0i32,
+    }
+}
+
+test "JdbcPreparedStatementTest exceptions metadata async and parameter type validation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("jps_java_1", lealone.common.default_config())
+        let s = db.create_session()
+        let conn = lealone.sql.PreparedConnection.new()
+
+        // testException: duplicate key insert sync/async
+        jps_reset(mut db, mut s)?
+        let ins = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(1, 2)".clone())
+        assert lealone.sql.JdbcPreparedStatement.execute_update(ins.clone(), conn.clone(), mut db, mut s)? == 1i64
+        let dup_code = try { let _ = lealone.sql.JdbcPreparedStatement.execute_update(ins.clone(), conn.clone(), mut db, mut s)?; 0i32 } catch { e => lealone.common.DbError.error_code(e) }
+        assert dup_code == 23505
+        let async_dup = lealone.sql.JdbcPreparedStatement.execute_update_async(ins.clone(), conn.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_error(async_dup)
+
+        // closed connection sync/async update
+        let c2 = lealone.sql.PreparedConnection.new()
+        let ins2 = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(2, 3)".clone())
+        lealone.sql.PreparedConnection.close(mut c2)
+        let closed_code = try { let _ = lealone.sql.JdbcPreparedStatement.execute_update(ins2.clone(), c2.clone(), mut db, mut s)?; 0i32 } catch { e => lealone.common.DbError.error_code(e) }
+        assert closed_code == 90007
+        let async_closed = lealone.sql.JdbcPreparedStatement.execute_update_async(ins2.clone(), c2.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_error(async_closed)
+
+        // invalid primary key parameter string sync/async query
+        let q = lealone.sql.JdbcPreparedStatement.new("Select * From test Where f1=?".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_string(mut q, 1u64, "abc".clone())
+        let bad_code = try { let _ = lealone.sql.JdbcPreparedStatement.execute_query(q.clone(), conn.clone(), mut db, mut s)?; 0i32 } catch { e => lealone.common.DbError.error_code(e) }
+        assert bad_code == 22018
+        let async_bad = lealone.sql.JdbcPreparedStatement.execute_query_async(q.clone(), conn.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_error(async_bad)
+
+        // closed connection query sync/async
+        let c3 = lealone.sql.PreparedConnection.new()
+        let q2 = lealone.sql.JdbcPreparedStatement.new("Select * FROM test".clone())
+        lealone.sql.PreparedConnection.close(mut c3)
+        let qclosed = try { let _ = lealone.sql.JdbcPreparedStatement.execute_query(q2.clone(), c3.clone(), mut db, mut s)?; 0i32 } catch { e => lealone.common.DbError.error_code(e) }
+        assert qclosed == 90007
+        let async_qclosed = lealone.sql.JdbcPreparedStatement.execute_query_async(q2.clone(), c3.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_error(async_qclosed)
+
+        // testMetaData
+        jps_reset(mut db, mut s)?
+        let ins_m = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(?, ?)".clone())
+        assert lealone.sql.JdbcPreparedStatement.result_meta_columns(ins_m.clone(), db)? is .None
+        assert lealone.sql.JdbcPreparedStatement.param_meta_count(ins_m.clone()) == 2u64
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_m, 1u64, 10i64)
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_m, 2u64, 20i64)
+        assert lealone.sql.JdbcPreparedStatement.execute_update(ins_m.clone(), conn.clone(), mut db, mut s)? == 1i64
+        let async_ok_count = 0i64
+        for i in 1..=4i64 {
+            assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_m, 1u64, i * 100i64)
+            assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_m, 2u64, 2i64 * i * 200i64)
+            let ar = lealone.sql.JdbcPreparedStatement.execute_update_async(ins_m.clone(), conn.clone(), mut db, mut s)
+            assert lealone.common.AsyncResult.is_ok(ar)
+            match ar.value {
+                Option.Some(v) => async_ok_count += v,
+                Option.None => assert false,
+            }
+        }
+        assert async_ok_count == 4i64
+
+        let sel_m = lealone.sql.JdbcPreparedStatement.new("SELECT * FROM test where f2 > ?".clone())
+        match lealone.sql.JdbcPreparedStatement.result_meta_columns(sel_m.clone(), db)? {
+            Option.Some(cols) => assert cols.len() == 2u64,
+            Option.None => assert false,
+        }
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut sel_m, 1u64, 2i64)
+        let arq = lealone.sql.JdbcPreparedStatement.execute_query_async(sel_m.clone(), conn.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_ok(arq)
+        match arq.value {
+            Option.Some(rs) => assert lealone.sql.JdbcPreparedResultSet.row_count(rs) == 5u64,
+            Option.None => assert false,
+        }
+
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "JdbcPreparedStatementTest fetch size batch and async ordering" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("jps_java_2", lealone.common.default_config())
+        let s = db.create_session()
+        let conn = lealone.sql.PreparedConnection.new()
+
+        // testFetchSize
+        jps_reset(mut db, mut s)?
+        let ins_b = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(?, ?)".clone())
+        for i in 1..=200i64 {
+            assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_b, 1u64, i * 10i64)
+            assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_b, 2u64, i * 20i64)
+            assert lealone.sql.JdbcPreparedStatement.add_batch(mut ins_b)
+        }
+        let counts = lealone.sql.JdbcPreparedStatement.execute_batch(ins_b.clone(), conn.clone(), mut db, mut s)?
+        assert counts.len() == 200u64 && counts[0u64] == 1u64
+
+        let sel_b = lealone.sql.JdbcPreparedStatement.new("SELECT * FROM test WHERE f1 >= ?".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut sel_b, 1u64, 1i64)
+        let rs1 = lealone.sql.JdbcPreparedStatement.execute_query(sel_b.clone(), conn.clone(), mut db, mut s)?
+        assert lealone.sql.JdbcPreparedResultSet.row_count(rs1.clone()) == 200u64
+        assert lealone.sql.JdbcPreparedResultSet.current_row_count(rs1.clone()) == lealone.sql.PREPARED_DEFAULT_FETCH_SIZE
+        assert lealone.sql.JdbcPreparedResultSet.fetch_size(rs1.clone()) == lealone.sql.PREPARED_DEFAULT_FETCH_SIZE
+        lealone.sql.JdbcPreparedResultSet.close(rs1)
+
+        lealone.sql.JdbcPreparedStatement.set_fetch_size(mut sel_b, 2u64)
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut sel_b, 1u64, 1i64)
+        let rs2 = lealone.sql.JdbcPreparedStatement.execute_query(sel_b.clone(), conn.clone(), mut db, mut s)?
+        assert lealone.sql.JdbcPreparedResultSet.row_count(rs2.clone()) == 200u64
+        assert lealone.sql.JdbcPreparedResultSet.current_row_count(rs2.clone()) == 2u64
+        assert lealone.sql.JdbcPreparedResultSet.fetch_size(rs2.clone()) == 2u64
+        lealone.sql.JdbcPreparedResultSet.close(rs2)
+
+        // testFetchSizeZero
+        jps_reset(mut db, mut s)?
+        let ins_z = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(?, ?)".clone())
+        for i in 1..=10i64 {
+            assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_z, 1u64, i * 10i64)
+            assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_z, 2u64, i * 20i64)
+            assert lealone.sql.JdbcPreparedStatement.add_batch(mut ins_z)
+        }
+        let zcounts = lealone.sql.JdbcPreparedStatement.execute_batch(ins_z.clone(), conn.clone(), mut db, mut s)?
+        assert zcounts.len() == 10u64
+        let sel_z = lealone.sql.JdbcPreparedStatement.new("SELECT * FROM test".clone())
+        lealone.sql.JdbcPreparedStatement.set_fetch_size(mut sel_z, 0u64)
+        assert lealone.sql.JdbcPreparedStatement.get_fetch_size(sel_z.clone()) == lealone.sql.PREPARED_DEFAULT_FETCH_SIZE
+        let rsz = lealone.sql.JdbcPreparedStatement.execute_query(sel_z.clone(), conn.clone(), mut db, mut s)?
+        assert lealone.sql.JdbcPreparedResultSet.row_count(rsz.clone()) == 10u64
+        assert lealone.sql.JdbcPreparedResultSet.fetch_size(rsz.clone()) == lealone.sql.PREPARED_DEFAULT_FETCH_SIZE
+        assert lealone.sql.JdbcPreparedResultSet.next(mut rsz)
+        lealone.sql.JdbcPreparedResultSet.close(rsz)
+
+        // testBatch
+        jps_reset(mut db, mut s)?
+        let ins_x = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(?, ?)".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_x, 1u64, 1000i64)
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_x, 2u64, 2000i64)
+        assert lealone.sql.JdbcPreparedStatement.add_batch(mut ins_x)
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_x, 1u64, 8000i64)
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_x, 2u64, 9000i64)
+        assert lealone.sql.JdbcPreparedStatement.add_batch(mut ins_x)
+        let bcounts = lealone.sql.JdbcPreparedStatement.execute_batch(ins_x.clone(), conn.clone(), mut db, mut s)?
+        assert bcounts.len() == 2u64 && bcounts[0u64] == 1u64 && bcounts[1u64] == 1u64
+
+        // testAsync: sync+async update, sync+async query, two sequential async queries
+        jps_reset(mut db, mut s)?
+        let ins_a = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(?, ?)".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_a, 1u64, 1i64)
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut ins_a, 2u64, 2i64)
+        assert lealone.sql.JdbcPreparedStatement.execute_update(ins_a.clone(), conn.clone(), mut db, mut s)? == 1i64
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins_a, 1u64, 2i64)
+        let aru = lealone.sql.JdbcPreparedStatement.execute_update_async(ins_a.clone(), conn.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_ok(aru)
+        match aru.value {
+            Option.Some(v) => assert v == 1i64,
+            Option.None => assert false,
+        }
+        let qa = lealone.sql.JdbcPreparedStatement.new("SELECT * FROM test where f2 = ?".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut qa, 1u64, 2i64)
+        let rsa = lealone.sql.JdbcPreparedStatement.execute_query(qa.clone(), conn.clone(), mut db, mut s)?
+        let cnt_a = 0i64
+        while lealone.sql.JdbcPreparedResultSet.next(mut rsa) { cnt_a += 1i64 }
+        assert cnt_a == 2i64
+        let arqa = lealone.sql.JdbcPreparedStatement.execute_query_async(qa.clone(), conn.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_ok(arqa)
+        match arqa.value {
+            Option.Some(rs) => assert lealone.sql.JdbcPreparedResultSet.row_count(rs) == 2u64,
+            Option.None => assert false,
+        }
+        let qone = lealone.sql.JdbcPreparedStatement.new("SELECT * FROM test where f1 = ?".clone())
+        let cnt2 = 0i64
+        for i in 1..=2i64 {
+            assert lealone.sql.JdbcPreparedStatement.set_int(mut qone, 1u64, i)
+            let ar = lealone.sql.JdbcPreparedStatement.execute_query_async(qone.clone(), conn.clone(), mut db, mut s)
+            match ar.value {
+                Option.Some(rs) => cnt2 += lealone.sql.JdbcPreparedResultSet.row_count(rs).to_i64(),
+                Option.None => assert false,
+            }
+        }
+        assert cnt2 == 2i64
+
+        // testAsync2: two consecutive async updates then two async queries
+        jps_reset(mut db, mut s)?
+        let ins2 = lealone.sql.JdbcPreparedStatement.new("INSERT INTO test(f1, f2) VALUES(?, ?)".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins2, 1u64, 10i64)
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut ins2, 2u64, 20i64)
+        let a1 = lealone.sql.JdbcPreparedStatement.execute_update_async(ins2.clone(), conn.clone(), mut db, mut s)
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut ins2, 1u64, 100i64)
+        assert lealone.sql.JdbcPreparedStatement.set_long(mut ins2, 2u64, 200i64)
+        let a2 = lealone.sql.JdbcPreparedStatement.execute_update_async(ins2.clone(), conn.clone(), mut db, mut s)
+        assert lealone.common.AsyncResult.is_ok(a1) && lealone.common.AsyncResult.is_ok(a2)
+        let q2 = lealone.sql.JdbcPreparedStatement.new("SELECT * FROM test WHERE f1 = ?".clone())
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut q2, 1u64, 10i64)
+        let aq1 = lealone.sql.JdbcPreparedStatement.execute_query_async(q2.clone(), conn.clone(), mut db, mut s)
+        assert lealone.sql.JdbcPreparedStatement.set_int(mut q2, 1u64, 100i64)
+        let aq2 = lealone.sql.JdbcPreparedStatement.execute_query_async(q2.clone(), conn.clone(), mut db, mut s)
+        let total2 = 0i64
+        match aq1.value {
+            Option.Some(rs) => total2 += lealone.sql.JdbcPreparedResultSet.row_count(rs).to_i64(),
+            Option.None => assert false,
+        }
+        match aq2.value {
+            Option.Some(rs) => total2 += lealone.sql.JdbcPreparedResultSet.row_count(rs).to_i64(),
+            Option.None => assert false,
+        }
+        assert total2 == 2i64
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

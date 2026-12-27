@@ -1,0 +1,22 @@
+/// MemDiskTest equivalent helpers: folder size and G/M unit formatting.
+namespace lealone.fs;
+
+pub struct MemDisk {
+    pub ready: bool,
+}
+
+pub fn MemDisk.to_g(size: u64) -> str {
+    "${size / 1024u64 / 1024u64 / 1024u64}G"
+}
+
+pub fn MemDisk.to_m(size: u64) -> str {
+    "${size / 1024u64 / 1024u64}M"
+}
+
+pub fn MemDisk.folder_size(path: str) -> u64 needs { std.sys.Fs } {
+    FileUtils.folder_size(path)
+}
+
+pub fn MemDisk.disk_line(root: str, total: u64, usable: u64) -> str {
+    "${root}  Total Space：${MemDisk.to_g(total)}  Used Space：${MemDisk.to_g(total - usable)}  Free Space：${MemDisk.to_g(usable)}"
+}

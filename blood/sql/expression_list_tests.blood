@@ -1,0 +1,34 @@
+namespace lealone.sql.tests;
+
+priv fn el_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "ExpressionList row value lexicographic comparison" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("explist1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ExpressionListTest (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 int, f3 int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExpressionListTest(pk, f1, f2) VALUES('01', 'a1', 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExpressionListTest(pk, f1, f2) VALUES('02', 'a2', 50)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExpressionListTest(pk, f1, f2) VALUES('03', 'a3', 30)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExpressionListTest(pk, f1, f2) VALUES('04', 'a4', 40)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExpressionListTest(pk, f1, f2) VALUES('05', 'a5', 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ExpressionListTest(pk, f1, f2) VALUES('06', 'a6', 60)")?
+        let c1 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM ExpressionListTest WHERE (f1,f2) >= ('a1', 10)")?
+        assert el_text(c1, 0u64, 0u64) == "6"
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM ExpressionListTest WHERE (f1,f2) >= ('a2', 10)")?
+        assert el_text(c2, 0u64, 0u64) == "5"
+        // additional lexicographic order operators and length behavior
+        let c3 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM ExpressionListTest WHERE (f1,f2) < ('a3', 30)")?
+        assert el_text(c3, 0u64, 0u64) == "2"
+        let c4 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM ExpressionListTest WHERE (f1,f2) > ('a5', 20)")?
+        assert el_text(c4, 0u64, 0u64) == "1"
+        let c5 = lealone.sql.execute(mut db, mut s, "SELECT count(*) FROM ExpressionListTest WHERE (f1,f2) <= ('a2', 50)")?
+        assert el_text(c5, 0u64, 0u64) == "2"
+        let nullc = lealone.sql.execute(mut db, mut s, "SELECT (1, NULL) >= (1, 0)")?
+        assert lealone.common.Value.is_null(nullc.rows[0].values[0].clone())
+        db.close_session(mut s)
+        db.close()
+    }
+}

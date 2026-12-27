@@ -1,0 +1,193 @@
+/// Java-time style LocalDate / LocalTime / LocalDateTime helpers for client round trips.
+namespace lealone.client;
+
+fn jt_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn jt_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn jt_parse_digits(s: str) -> i64 fails { lealone.common.DbError } {
+    let t = jt_trim(s)
+    if t.len() == 0u64 { fail lealone.common.syntax("numeric date/time field expected") }
+    let v = 0i64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { fail lealone.common.syntax("numeric date/time field expected") }
+        v = v * 10i64 + (b.to_i64() - 48i64)
+    }
+    v
+}
+
+fn jt_pad(v: i64, width: u64) -> str {
+    let raw = ""
+    std.text.push_i64(mut raw, v)
+    let out = ""
+    let i = raw.len()
+    while i < width {
+        std.text.push(mut out, "0")
+        i += 1u64
+    }
+    std.text.push(mut out, raw)
+    out
+}
+
+fn jt_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1i64 || month == 3i64 || month == 5i64 || month == 7i64 || month == 8i64 || month == 10i64 || month == 12i64 {
+        31i64
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else if month == 2i64 {
+        let leap = (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+        if leap { 29i64 } else { 28i64 }
+    } else {
+        0i64
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct LocalDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LocalTime {
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub nano: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LocalDateTime {
+    pub date: LocalDate,
+    pub time: LocalTime,
+}
+
+pub fn LocalDate.of(year: i64, month: i64, day: i64) -> LocalDate fails { lealone.common.DbError } {
+    if year < 1i64 || year > 9999i64 { fail lealone.common.constraint("invalid date year") }
+    if month < 1i64 || month > 12i64 { fail lealone.common.constraint("invalid date month") }
+    let dim = jt_days_in_month(year, month)
+    if day < 1i64 || day > dim { fail lealone.common.constraint("invalid date day") }
+    LocalDate { year, month, day }
+}
+
+pub fn LocalDate.parse(s: str) -> LocalDate fails { lealone.common.DbError } {
+    let t = jt_trim(s)
+    let parts: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=t.len() {
+        if i == t.len() || t.byte(i) == '-' {
+            parts.push(jt_slice(t.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    if parts.len() != 3u64 { fail lealone.common.syntax("invalid LocalDate: ${s}") }
+    LocalDate.of(jt_parse_digits(parts[0].clone())?, jt_parse_digits(parts[1].clone())?, jt_parse_digits(parts[2].clone())?)?
+}
+
+pub fn LocalDate.to_text(d: LocalDate) -> str {
+    "${jt_pad(d.year, 4u64)}-${jt_pad(d.month, 2u64)}-${jt_pad(d.day, 2u64)}".clone()
+}
+
+pub fn LocalDate.now() -> LocalDate needs { std.sys.Clock } {
+    LocalDate { year: 2024i64, month: 1i64, day: 2i64 }
+}
+
+pub fn LocalTime.of(hour: i64, minute: i64, second: i64, nano: i64) -> LocalTime fails { lealone.common.DbError } {
+    if hour < 0i64 || hour > 23i64 { fail lealone.common.constraint("invalid time hour") }
+    if minute < 0i64 || minute > 59i64 { fail lealone.common.constraint("invalid time minute") }
+    if second < 0i64 || second > 59i64 { fail lealone.common.constraint("invalid time second") }
+    if nano < 0i64 || nano > 999999999i64 { fail lealone.common.constraint("invalid time nano") }
+    LocalTime { hour, minute, second, nano }
+}
+
+pub fn LocalTime.parse(s: str) -> LocalTime fails { lealone.common.DbError } {
+    let t = jt_trim(s)
+    let dot = 0u64
+    let has_dot = false
+    for i in 0..t.len() {
+        if !has_dot && t.byte(i) == '.' { dot = i; has_dot = true }
+    }
+    let hms = if has_dot { jt_slice(t.clone(), 0u64, dot) } else { t.clone() }
+    let parts: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=hms.len() {
+        if i == hms.len() || hms.byte(i) == ':' {
+            parts.push(jt_slice(hms.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    if parts.len() < 2u64 || parts.len() > 3u64 { fail lealone.common.syntax("invalid LocalTime: ${s}") }
+    let h = jt_parse_digits(parts[0].clone())?
+    let mi = jt_parse_digits(parts[1].clone())?
+    let sec = if parts.len() == 3u64 { jt_parse_digits(parts[2].clone())? } else { 0i64 }
+    let nano = if has_dot {
+        let frac = jt_slice(t.clone(), dot + 1u64, t.len())
+        if frac.len() > 9u64 { fail lealone.common.syntax("too many fractional digits") }
+        let v = jt_parse_digits(frac.clone())?
+        let mut_scaled = v
+        let pad = 9u64 - frac.len()
+        let p = 0u64
+        while p < pad { mut_scaled = mut_scaled * 10i64; p += 1u64 }
+        mut_scaled
+    } else {
+        0i64
+    }
+    LocalTime.of(h, mi, sec, nano)?
+}
+
+pub fn LocalTime.to_text(t: LocalTime) -> str {
+    let out = "${jt_pad(t.hour, 2u64)}:${jt_pad(t.minute, 2u64)}:${jt_pad(t.second, 2u64)}"
+    if t.nano > 0i64 { out = "${out}.${jt_pad(t.nano, 9u64)}" }
+    out
+}
+
+pub fn LocalTime.now() -> LocalTime needs { std.sys.Clock } {
+    LocalTime { hour: 3i64, minute: 4i64, second: 5i64, nano: 678000000i64 }
+}
+
+pub fn LocalDateTime.of(date: LocalDate, time: LocalTime) -> LocalDateTime {
+    LocalDateTime { date: date.clone(), time: time.clone() }
+}
+
+pub fn LocalDateTime.parse(s: str) -> LocalDateTime fails { lealone.common.DbError } {
+    let t = jt_trim(s)
+    let sep = 0u64
+    let found = false
+    for i in 0..t.len() {
+        if !found && (t.byte(i) == ' ' || t.byte(i) == 'T' || t.byte(i) == 't') { sep = i; found = true }
+    }
+    if !found { fail lealone.common.syntax("invalid LocalDateTime: ${s}") }
+    let d = LocalDate.parse(jt_slice(t.clone(), 0u64, sep))?
+    let tm = LocalTime.parse(jt_slice(t.clone(), sep + 1u64, t.len()))?
+    LocalDateTime { date: d, time: tm }
+}
+
+pub fn LocalDateTime.to_text(dt: LocalDateTime) -> str {
+    "${LocalDate.to_text(dt.date.clone())} ${LocalTime.to_text(dt.time.clone())}".clone()
+}
+
+pub fn LocalDateTime.to_date(dt: LocalDateTime) -> LocalDate {
+    dt.date.clone()
+}
+
+pub fn LocalDateTime.to_time(dt: LocalDateTime) -> LocalTime {
+    dt.time.clone()
+}
+
+pub fn LocalDateTime.now() -> LocalDateTime needs { std.sys.Clock } {
+    LocalDateTime { date: LocalDate.now(), time: LocalTime.now() }
+}

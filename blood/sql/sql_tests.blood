@@ -1,0 +1,469 @@
+namespace lealone.sql.tests;
+
+test "sql create table insert select update delete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sql", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (1, 'Ada')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (2, 'Bob')")?
+        let res = lealone.sql.execute(mut db, mut s, "SELECT * FROM users")?
+        assert res.columns.len() == 2u64
+        assert res.columns[0] == "id" && res.columns[1] == "name"
+        assert res.rows.len() == 2u64
+        let one = lealone.sql.execute(mut db, mut s, "SELECT name FROM users WHERE id = 2")?
+        assert one.rows.len() == 1u64
+        assert lealone.common.Value.to_text(one.rows[0].values[0].clone()) == "Bob"
+        let upd = lealone.sql.execute(mut db, mut s, "UPDATE users SET name = 'Bobby' WHERE id = 2")?
+        assert upd.changes == 1u64
+        let after = lealone.sql.execute(mut db, mut s, "SELECT name FROM users WHERE id = 2")?
+        assert lealone.common.Value.to_text(after.rows[0].values[0].clone()) == "Bobby"
+        let del = lealone.sql.execute(mut db, mut s, "DELETE FROM users WHERE id = 1")?
+        assert del.changes == 1u64
+        let left = lealone.sql.execute(mut db, mut s, "SELECT * FROM users")?
+        assert left.rows.len() == 1u64
+        db.close()
+    }
+}
+
+test "sql parser rejects bad statement" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let failed = try {
+            let _ = lealone.sql.parse("NOT A STATEMENT")?
+            false
+        } catch {
+            lealone.common.DbError.Syntax { .. } => true,
+            _ => ?,
+        }
+        assert failed
+    }
+}
+
+test "SQL database survives reopen via WAL and checkpoint" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-sql-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("sqldb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO users VALUES (1, 'Ada')")?
+        let db2 = lealone.db.Database.open_persistent("sqldb", cfg.clone())?
+        let s2 = db2.create_session()
+        let res = lealone.sql.execute(mut db2, mut s2, "SELECT name FROM users WHERE id = 1")?
+        assert res.rows.len() == 1u64
+        assert lealone.common.Value.to_text(res.rows[0].values[0].clone()) == "Ada"
+        lealone.sql.execute(mut db2, mut s2, "INSERT INTO users VALUES (2, 'Bob')")?
+        let cp = db2.checkpoint_persistent()?
+        assert cp == 1u64
+        db2.close()
+        db.close()
+
+        let db3 = lealone.db.Database.open_persistent("sqldb", cfg)?
+        let s3 = db3.create_session()
+        let all = lealone.sql.execute(mut db3, mut s3, "SELECT * FROM users")?
+        assert all.rows.len() == 2u64
+        db3.close()
+    }
+}
+
+priv fn res_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn assert_col(res: lealone.sql.QueryResult, col: u64, expected: Vec<str>) {
+    assert res.rows.len() == expected.len()
+    for i in 0..expected.len() {
+        assert res_text(res, i, col) == expected[i]
+    }
+}
+
+test "sql where comparisons logical null like in between" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqlw", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, age INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'Alice', 30)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'bob', NULL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (3, 'ALICE', 25)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (4, 'charlie', 40)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (5, 'dave', 25)")?
+
+        let r1 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age > 25 AND age <= 40")?
+        assert_col(r1, 0u64, vec_text("1", "4"))
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE id = 1 OR id = 3")?
+        assert_col(r2, 0u64, vec_text("1", "3"))
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE NOT (id = 1 OR id = 3)")?
+        assert_col(r3, 0u64, vec_text3("2", "4", "5"))
+        let r4 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age IS NULL")?
+        assert_col(r4, 0u64, vec_text1("2"))
+        let r5 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age IS NOT NULL")?
+        assert_col(r5, 0u64, vec_text4("1", "3", "4", "5"))
+        let r6 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE name LIKE 'A%'")?
+        assert_col(r6, 0u64, vec_text("1", "3"))
+        let r7 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE name LIKE '_ob'")?
+        assert_col(r7, 0u64, vec_text1("2"))
+        let r8 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age IN (25, 40)")?
+        assert_col(r8, 0u64, vec_text3("3", "4", "5"))
+        let r9 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age NOT IN (25, 40)")?
+        assert_col(r9, 0u64, vec_text1("1"))
+        let r10 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age BETWEEN 25 AND 30")?
+        assert_col(r10, 0u64, vec_text3("1", "3", "5"))
+        let r11 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age NOT BETWEEN 25 AND 30")?
+        assert_col(r11, 0u64, vec_text1("4"))
+        let r12 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age <> 25")?
+        assert_col(r12, 0u64, vec_text("1", "4"))
+        let r13 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age != 25")?
+        assert_col(r13, 0u64, vec_text("1", "4"))
+        let r14 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE age = NULL")?
+        assert r14.rows.len() == 0u64
+        let r15 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE NOT (age = 25)")?
+        assert_col(r15, 0u64, vec_text("1", "4"))
+        let r16 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t WHERE name NOT LIKE 'A%'")?
+        assert_col(r16, 0u64, vec_text3("2", "4", "5"))
+        db.close()
+    }
+}
+
+priv fn vec_text1(a: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out
+}
+
+priv fn vec_text(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn vec_text4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out.push(d.clone())
+    out
+}
+
+priv fn vec_text3(a: str, b: str, c: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out
+}
+
+test "sql select distinct order limit offset aliases" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqlq", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, age INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'Alice', 30)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'bob', NULL)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (3, 'ALICE', 25)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (4, 'charlie', 40)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (5, 'dave', 25)")?
+
+        let d = lealone.sql.execute(mut db, mut s, "SELECT DISTINCT age FROM t WHERE age IS NOT NULL ORDER BY age DESC")?
+        assert_col(d, 0u64, vec_text3("40", "30", "25"))
+        let o = lealone.sql.execute(mut db, mut s, "SELECT id FROM t ORDER BY age DESC, id ASC")?
+        assert_col(o, 0u64, vec_text5("4", "1", "3", "5", "2"))
+        let l1 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t ORDER BY id LIMIT 2")?
+        assert_col(l1, 0u64, vec_text("1", "2"))
+        let l2 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1")?
+        assert_col(l2, 0u64, vec_text("2", "3"))
+        let l3 = lealone.sql.execute(mut db, mut s, "SELECT id FROM t ORDER BY id LIMIT 1, 2")?
+        assert_col(l3, 0u64, vec_text("2", "3"))
+        let a = lealone.sql.execute(mut db, mut s, "SELECT id AS x, name AS n FROM t WHERE id = 1")?
+        assert a.columns.len() == 2u64
+        assert a.columns[0] == "x" && a.columns[1] == "n"
+        assert res_text(a, 0u64, 0u64) == "1"
+        assert res_text(a, 0u64, 1u64) == "Alice"
+        // ORDER BY a select alias
+        let al = lealone.sql.execute(mut db, mut s, "SELECT id AS x FROM t ORDER BY x DESC LIMIT 1")?
+        assert_col(al, 0u64, vec_text1("5"))
+        db.close()
+    }
+}
+
+priv fn vec_text5(a: str, b: str, c: str, d: str, e: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out.push(d.clone())
+    out.push(e.clone())
+    out
+}
+
+test "sql aggregates group by having" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqla", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE sales (id INT PRIMARY KEY, cat TEXT, amount INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sales VALUES (1, 'a', 10)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sales VALUES (2, 'a', 20)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sales VALUES (3, 'b', 5)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sales VALUES (4, 'b', 15)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sales VALUES (5, 'c', NULL)")?
+
+        let c = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM sales")?
+        assert res_text(c, 0u64, 0u64) == "5"
+        let cc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(amount) FROM sales")?
+        assert res_text(cc, 0u64, 0u64) == "4"
+        let sm = lealone.sql.execute(mut db, mut s, "SELECT SUM(amount) FROM sales")?
+        assert res_text(sm, 0u64, 0u64) == "50"
+        let mm = lealone.sql.execute(mut db, mut s, "SELECT MIN(amount), MAX(amount) FROM sales")?
+        assert res_text(mm, 0u64, 0u64) == "5"
+        assert res_text(mm, 0u64, 1u64) == "20"
+        let av = lealone.sql.execute(mut db, mut s, "SELECT AVG(amount) FROM sales")?
+        assert res_text(av, 0u64, 0u64) == "12.5"
+
+        let g = lealone.sql.execute(mut db, mut s, "SELECT cat, COUNT(*), SUM(amount) FROM sales GROUP BY cat ORDER BY cat")?
+        assert g.rows.len() == 3u64
+        assert res_text(g, 0u64, 0u64) == "a"
+        assert res_text(g, 0u64, 1u64) == "2"
+        assert res_text(g, 0u64, 2u64) == "30"
+        assert res_text(g, 1u64, 0u64) == "b"
+        assert res_text(g, 1u64, 1u64) == "2"
+        assert res_text(g, 1u64, 2u64) == "20"
+        assert res_text(g, 2u64, 0u64) == "c"
+        assert res_text(g, 2u64, 1u64) == "1"
+        assert res_text(g, 2u64, 2u64) == "NULL"
+
+        let h = lealone.sql.execute(mut db, mut s, "SELECT cat, COUNT(*) FROM sales GROUP BY cat HAVING COUNT(*) > 1 ORDER BY cat")?
+        assert h.rows.len() == 2u64
+        assert res_text(h, 0u64, 0u64) == "a"
+        assert res_text(h, 1u64, 0u64) == "b"
+
+        let empty = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*), SUM(amount) FROM sales WHERE id > 100")?
+        assert empty.rows.len() == 1u64
+        assert res_text(empty, 0u64, 0u64) == "0"
+        assert res_text(empty, 0u64, 1u64) == "NULL"
+
+        let wg = lealone.sql.execute(mut db, mut s, "SELECT cat, SUM(amount) FROM sales WHERE id <= 4 GROUP BY cat ORDER BY cat")?
+        assert wg.rows.len() == 2u64
+        assert res_text(wg, 0u64, 1u64) == "30"
+        assert res_text(wg, 1u64, 1u64) == "20"
+        db.close()
+    }
+}
+
+test "sql insert columns multirow defaults not null" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqli", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT DEFAULT 5, tag TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items (id, name) VALUES (1, 'x')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items (id, name, qty) VALUES (2, 'y', 9), (3, 'z', 1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO items VALUES (4, 'w', 7, 't')")?
+        let all = lealone.sql.execute(mut db, mut s, "SELECT id, name, qty, tag FROM items ORDER BY id")?
+        assert all.rows.len() == 4u64
+        assert res_text(all, 0u64, 0u64) == "1"
+        assert res_text(all, 0u64, 1u64) == "x"
+        assert res_text(all, 0u64, 2u64) == "5"
+        assert res_text(all, 0u64, 3u64) == "NULL"
+        assert res_text(all, 1u64, 1u64) == "y"
+        assert res_text(all, 1u64, 2u64) == "9"
+        assert res_text(all, 2u64, 2u64) == "1"
+        assert res_text(all, 3u64, 3u64) == "t"
+        let failed = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO items (id, qty) VALUES (5, 2)")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        let still = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM items")?
+        assert res_text(still, 0u64, 0u64) == "4"
+        // multi-row atomicity on error
+        let failed2 = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO items (id, name) VALUES (6, 'ok'), (1, 'dup')")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert failed2
+        let after = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM items")?
+        assert res_text(after, 0u64, 0u64) == "4"
+        db.close()
+    }
+}
+
+test "sql ddl if not exists drop create index autoincrement" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqlddl", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS people (id INT PRIMARY KEY, email TEXT, note TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS people (id INT PRIMARY KEY, email TEXT, note TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO people VALUES (1, 'a@x', 'n')")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX idx_email ON people (email)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX IF NOT EXISTS idx_email ON people (email)")?
+        let dup_idx = try {
+            lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX idx_email ON people (email)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_idx
+        let dup_mail = try {
+            lealone.sql.execute(mut db, mut s, "INSERT INTO people VALUES (2, 'a@x', 'n2')")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_mail
+        lealone.sql.execute(mut db, mut s, "DROP INDEX idx_email")?
+        lealone.sql.execute(mut db, mut s, "DROP INDEX IF EXISTS idx_email")?
+        let missing_idx = try {
+            lealone.sql.execute(mut db, mut s, "DROP INDEX idx_email")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing_idx
+        lealone.sql.execute(mut db, mut s, "INSERT INTO people VALUES (2, 'a@x', 'n2')")?
+
+        lealone.sql.execute(mut db, mut s, "DROP TABLE people")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS people")?
+        let missing_tbl = try {
+            lealone.sql.execute(mut db, mut s, "DROP TABLE people")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing_tbl
+        let gone = try {
+            lealone.sql.execute(mut db, mut s, "SELECT * FROM people")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert gone
+
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE auto (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO auto (val) VALUES ('a'), ('b')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO auto (id, val) VALUES (10, 'c')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO auto (val) VALUES ('d')")?
+        let ai = lealone.sql.execute(mut db, mut s, "SELECT id, val FROM auto ORDER BY id")?
+        assert ai.rows.len() == 4u64
+        assert res_text(ai, 0u64, 0u64) == "1"
+        assert res_text(ai, 1u64, 0u64) == "2"
+        assert res_text(ai, 2u64, 0u64) == "10"
+        assert res_text(ai, 3u64, 0u64) == "11"
+        db.close()
+    }
+}
+
+test "sql transactions begin commit rollback" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqltx", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "BEGIN TRANSACTION")?
+        assert !s.auto_commit
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "UPDATE t SET v = 'A' WHERE id = 1")?
+        let inside = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t")?
+        assert res_text(inside, 0u64, 0u64) == "2"
+        lealone.sql.execute(mut db, mut s, "ROLLBACK TRANSACTION")?
+        assert s.auto_commit
+        let after_rb = lealone.sql.execute(mut db, mut s, "SELECT id, v FROM t ORDER BY id")?
+        assert after_rb.rows.len() == 1u64
+        assert res_text(after_rb, 0u64, 1u64) == "a"
+
+        lealone.sql.execute(mut db, mut s, "BEGIN")?
+        assert !s.auto_commit
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t VALUES (3, 'c')")?
+        lealone.sql.execute(mut db, mut s, "DELETE FROM t WHERE id = 1")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        assert s.auto_commit
+        let after_commit = lealone.sql.execute(mut db, mut s, "SELECT id, v FROM t ORDER BY id")?
+        assert after_commit.rows.len() == 1u64
+        assert res_text(after_commit, 0u64, 0u64) == "3"
+        db.close()
+    }
+}
+
+test "sql real literals and defaults" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqlreal", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE prices (id INT PRIMARY KEY, price DOUBLE DEFAULT 1.5)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO prices (id) VALUES (1)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO prices VALUES (2, 2.25)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO prices VALUES (3, -0.5)")?
+        let all = lealone.sql.execute(mut db, mut s, "SELECT price FROM prices ORDER BY id")?
+        assert res_text(all, 0u64, 0u64) == "1.5"
+        assert res_text(all, 1u64, 0u64) == "2.25"
+        assert res_text(all, 2u64, 0u64) == "-0.5"
+        let gt = lealone.sql.execute(mut db, mut s, "SELECT id FROM prices WHERE price > 1.0 ORDER BY id")?
+        assert_col(gt, 0u64, vec_text("1", "2"))
+        db.close()
+    }
+}
+
+test "sql update delete with expressions and index maintenance" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sqlud", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE u (id INT PRIMARY KEY, name TEXT, grp INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX idx_name ON u (name)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO u VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 2), (4, 'd', 2)")?
+        let up1 = lealone.sql.execute(mut db, mut s, "UPDATE u SET grp = 9 WHERE id >= 2 AND grp = 1")?
+        assert up1.changes == 1u64
+        let up2 = lealone.sql.execute(mut db, mut s, "UPDATE u SET id = 10 WHERE name LIKE 'c%'")?
+        assert up2.changes == 1u64
+        let check = lealone.sql.execute(mut db, mut s, "SELECT id, name, grp FROM u ORDER BY id")?
+        assert check.rows.len() == 4u64
+        assert res_text(check, 0u64, 0u64) == "1"
+        assert res_text(check, 1u64, 0u64) == "2"
+        assert res_text(check, 1u64, 2u64) == "9"
+        assert res_text(check, 2u64, 0u64) == "4"
+        assert res_text(check, 3u64, 0u64) == "10"
+        assert res_text(check, 3u64, 1u64) == "c"
+        // Unique index violation on update rolls back cleanly in auto-commit.
+        let bad_up = try {
+            lealone.sql.execute(mut db, mut s, "UPDATE u SET name = 'a' WHERE id = 10")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert bad_up
+        let still = lealone.sql.execute(mut db, mut s, "SELECT name FROM u WHERE id = 10")?
+        assert still.rows.len() == 1u64
+        assert res_text(still, 0u64, 0u64) == "c"
+        let del = lealone.sql.execute(mut db, mut s, "DELETE FROM u WHERE name NOT IN ('a', 'c') AND grp BETWEEN 1 AND 9")?
+        assert del.changes == 2u64
+        let left = lealone.sql.execute(mut db, mut s, "SELECT id, name FROM u ORDER BY id")?
+        assert left.rows.len() == 2u64
+        assert res_text(left, 0u64, 1u64) == "a"
+        assert res_text(left, 1u64, 1u64) == "c"
+
+        // Unique index creation over existing duplicates fails and leaves no index.
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dupes (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dupes VALUES (1, 'same'), (2, 'same')")?
+        let bad_idx = try {
+            lealone.sql.execute(mut db, mut s, "CREATE UNIQUE INDEX idx_v ON dupes (v)")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert bad_idx
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dupes VALUES (3, 'same')")?
+        let dc = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM dupes")?
+        assert res_text(dc, 0u64, 0u64) == "3"
+        db.close()
+    }
+}

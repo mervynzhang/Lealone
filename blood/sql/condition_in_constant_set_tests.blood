@@ -1,0 +1,66 @@
+namespace lealone.sql.tests;
+
+priv fn cics_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "ConditionInConstantSet IN empty/constant sets and OR expansion" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cics1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ConditionInConstantSetTest (id int, name varchar(50))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConditionInConstantSetTest(id, name) values(1, 'a1')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConditionInConstantSetTest(id, name) values(1, 'b1')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConditionInConstantSetTest(id, name) values(2, 'a2')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConditionInConstantSetTest(id, name) values(2, 'b2')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConditionInConstantSetTest(id, name) values(3, 'a3')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ConditionInConstantSetTest(id, name) values(3, 'b3')")?
+        let e = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInConstantSetTest where id in()")?
+        assert cics_text(e, 0u64, 0u64) == "0"
+        let s1 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInConstantSetTest where id in(3,2)")?
+        assert cics_text(s1, 0u64, 0u64) == "4"
+        let s2 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInConstantSetTest where id in(3,2) or id = 1")?
+        assert cics_text(s2, 0u64, 0u64) == "6"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "ConditionInTest IN empty lists negated lists subquery items nulls" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("cond_in_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "drop table IF EXISTS ConditionInTest")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS ConditionInTest(id int, name varchar(500))")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS ConditionInTestIndex ON ConditionInTest(name)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IF NOT EXISTS ConditionInTestIndex2 ON ConditionInTest(id)")?
+        for id in 1u64..=3u64 {
+            lealone.sql.execute(mut db, mut s, "insert into ConditionInTest(id, name) values(${id}, 'a${id}')")?
+            lealone.sql.execute(mut db, mut s, "insert into ConditionInTest(id, name) values(${id}, 'b${id}')")?
+        }
+        lealone.sql.execute(mut db, mut s, "drop table IF EXISTS SubqueryTest")?
+        lealone.sql.execute(mut db, mut s, "create table IF NOT EXISTS SubqueryTest(id int, name varchar(500))")?
+        for id in 1u64..=3u64 {
+            lealone.sql.execute(mut db, mut s, "insert into SubqueryTest(id, name) values(${id}, 'a${id}')")?
+            lealone.sql.execute(mut db, mut s, "insert into SubqueryTest(id, name) values(${id}, 'b${id}')")?
+        }
+        let r0 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where id in()")?
+        assert cics_text(r0, 0u64, 0u64) == "0"
+        let r1 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where not id in()")?
+        assert cics_text(r1, 0u64, 0u64) == "6"
+        let r2 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where id in(3,4)")?
+        assert cics_text(r2, 0u64, 0u64) == "2"
+        let r3 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where id in(+(select id from SubqueryTest where id=1 and name='a1'))")?
+        assert cics_text(r3, 0u64, 0u64) == "2"
+        let r4 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where id in(-(select id from SubqueryTest where id=1 and name='a1'))")?
+        assert cics_text(r4, 0u64, 0u64) == "0"
+        let r5 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where id in(3, (select id from SubqueryTest where id=1 and name='a1'))")?
+        assert cics_text(r5, 0u64, 0u64) == "4"
+        let r6 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where null in(1,2)")?
+        assert cics_text(r6, 0u64, 0u64) == "0"
+        let r7 = lealone.sql.execute(mut db, mut s, "select count(*) from ConditionInTest where id in(30,40,null)")?
+        assert cics_text(r7, 0u64, 0u64) == "0"
+        db.close_session(mut s)
+        db.close()
+    }
+}

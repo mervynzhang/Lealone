@@ -1,0 +1,127 @@
+namespace lealone.aose.tests;
+
+priv fn pop_put_if_absent_worker(shared: std.sync.Shared<std.sync.Mutex<lealone.aose.AOStorage>>, map_id: u64) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.aose.AOStorage>(move h)
+    h.with_mutex(|mut s: lealone.aose.AOStorage| -> bool {
+        let ok = true
+        for i in 1..=10u64 {
+            let _r = try {
+                lealone.aose.AOStorage.put_if_absent(
+                    mut s, map_id, lealone.common.Value.Int(i.to_i64()),
+                    lealone.common.Value.Text("value${i}".clone()))?
+            } catch {
+                _ => { ok = false; false }
+            }
+        }
+        ok
+    })
+}
+
+
+priv fn pop_get_two_worker(shared: std.sync.Shared<std.sync.Mutex<lealone.aose.AOStorage>>, map_id: u64) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.aose.AOStorage>(move h)
+    h.with_mutex(|mut st: lealone.aose.AOStorage| -> bool {
+        let r: Option<lealone.common.Value> = try {
+            lealone.aose.AOStorage.get(st, map_id, lealone.common.Value.Int(2i64))?
+        } catch { _ => Option.None }
+        match r {
+            Option.Some(v) => lealone.common.Value.to_text(v) == "b",
+            Option.None => true,
+        }
+    })
+}
+
+test "PageOperationTest concurrent putIfAbsent add/remove child and get remove" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = lealone.aose.AOStorage.new(lealone.common.default_config())
+        let map_id = lealone.aose.AOStorage.open_map(mut s, "PageOperationTest".clone())
+        lealone.aose.AOStorage.clear_map(mut s, map_id)
+
+        // concurrent putIfAbsent up to 60 keys
+        let shared = std.sync.Shared.new_mutex<lealone.aose.AOStorage>(move s)
+        let ok: bool = scope {
+            let t = fork { pop_put_if_absent_worker(shared, map_id) }
+            let main_ok = shared.with_mutex(|mut st: lealone.aose.AOStorage| -> bool {
+                let good = true
+                for i in 1..=60u64 {
+                    let _r = try {
+                        lealone.aose.AOStorage.put_if_absent(
+                            mut st, map_id, lealone.common.Value.Int(i.to_i64()),
+                            lealone.common.Value.Text("value${i}".clone()))?
+                    } catch { _ => { good = false; false } }
+                }
+                good
+            })
+            let j = t.join_ok()
+            let count = shared.with_mutex(|mut st: lealone.aose.AOStorage| -> u64 {
+                try { lealone.aose.AOStorage.map_len(st, map_id)? } catch { _ => 0u64 }
+            })
+            j && main_ok && count == 60u64
+        }
+        std.sync.Shared.release_mutex<lealone.aose.AOStorage>(move shared)
+        assert ok
+        // reopen storage from shared is gone; continue with new storage for structural operations
+        let s2 = lealone.aose.AOStorage.new(lealone.common.default_config())
+        let mid = lealone.aose.AOStorage.open_map(mut s2, "PageOperationTest".clone())
+        lealone.aose.AOStorage.clear_map(mut s2, mid)
+        for i in 1..=30u64 {
+            lealone.aose.AOStorage.put(mut s2, mid, lealone.common.Value.Int(i.to_i64()),
+                lealone.common.Value.Text("value${i}".clone()))?
+        }
+        lealone.aose.AOStorage.save_map(s2, mid)?
+        lealone.aose.AOStorage.close_map(mut s2, "PageOperationTest".clone())
+        let mid = lealone.aose.AOStorage.open_map(mut s2, "PageOperationTest".clone())
+        for i in 31..=60u64 {
+            lealone.aose.AOStorage.put(mut s2, mid, lealone.common.Value.Int(i.to_i64()),
+                lealone.common.Value.Text("value${i}".clone()))?
+        }
+        assert lealone.aose.AOStorage.map_len(s2, mid)? == 60u64
+
+        // remove child pages and reopen
+        let rmid = lealone.aose.AOStorage.open_map(mut s2, "TestRemoveChild".clone())
+        lealone.aose.AOStorage.clear_map(mut s2, rmid)
+        for i in 1..=30u64 {
+            lealone.aose.AOStorage.put(mut s2, rmid, lealone.common.Value.Int(i.to_i64()),
+                lealone.common.Value.Text("value${i}".clone()))?
+        }
+        for i in 1..=30u64 {
+            let _ = lealone.aose.AOStorage.remove(mut s2, rmid, lealone.common.Value.Int(i.to_i64()))?
+        }
+        assert lealone.aose.AOStorage.map_len(s2, rmid)? == 0u64
+        lealone.aose.AOStorage.clear_map(mut s2, rmid)
+        for i in 1..=300u64 {
+            lealone.aose.AOStorage.put(mut s2, rmid, lealone.common.Value.Int(i.to_i64()),
+                lealone.common.Value.Text("value${i}".clone()))?
+        }
+        lealone.aose.AOStorage.save_map(s2, rmid)?
+        lealone.aose.AOStorage.close_map(mut s2, "TestRemoveChild".clone())
+        let rmid = lealone.aose.AOStorage.open_map(mut s2, "TestRemoveChild".clone())
+        for i in 1..=84u64 {
+            let _ = lealone.aose.AOStorage.remove(mut s2, rmid, lealone.common.Value.Int(i.to_i64()))?
+        }
+        assert lealone.aose.AOStorage.map_len(s2, rmid)? == 216u64
+
+        // concurrent get/remove
+        let gmid = lealone.aose.AOStorage.open_map(mut s2, "TestConcurrentGetAndRemove".clone())
+        lealone.aose.AOStorage.clear_map(mut s2, gmid)
+        lealone.aose.AOStorage.put(mut s2, gmid, lealone.common.Value.Int(1i64), lealone.common.text("a".clone()))?
+        lealone.aose.AOStorage.put(mut s2, gmid, lealone.common.Value.Int(2i64), lealone.common.text("b".clone()))?
+        let shared2 = std.sync.Shared.new_mutex<lealone.aose.AOStorage>(move s2)
+        let observed: bool = scope {
+            let t = fork { pop_get_two_worker(shared2, gmid) }
+            let _ = shared2.with_mutex(|mut st: lealone.aose.AOStorage| -> bool {
+                let _ = try { let _ = lealone.aose.AOStorage.remove(mut st, gmid, lealone.common.Value.Int(1i64))?; true } catch { _ => false }
+                let _ = try { let _ = lealone.aose.AOStorage.remove(mut st, gmid, lealone.common.Value.Int(2i64))?; true } catch { _ => false }
+                true
+            })
+            t.join_ok()
+        }
+        let left = shared2.with_mutex(|mut st: lealone.aose.AOStorage| -> u64 {
+            try { lealone.aose.AOStorage.map_len(st, gmid)? } catch { _ => 999u64 }
+        })
+        std.sync.Shared.release_mutex<lealone.aose.AOStorage>(move shared2)
+        assert observed && left == 0u64
+    }
+}

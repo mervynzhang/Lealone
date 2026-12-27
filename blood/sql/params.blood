@@ -1,0 +1,350 @@
+/// Prepared-statement style parameter binding: replace `?` placeholders outside
+/// string literals with rendered SQL value literals.
+namespace lealone.sql;
+
+pub fn bind_params_sql(sql: str, params: Vec<lealone.common.Value>) -> str fails { lealone.common.DbError } {
+    let buf = std.bytes.Bytes.new()
+    let n = sql.len()
+    let i = 0u64
+    let pi = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if b == '\'' {
+            buf.push_byte(b)
+            i += 1u64
+            let closed = false
+            while i < n && !closed {
+                let c = sql.byte(i)
+                buf.push_byte(c)
+                i += 1u64
+                if c == '\'' {
+                    if i < n && sql.byte(i) == '\'' {
+                        buf.push_byte('\'')
+                        i += 1u64
+                    } else {
+                        closed = true
+                    }
+                }
+            }
+        } else if b == '?' {
+            if pi >= params.len() {
+                fail lealone.common.constraint("not enough parameters")
+            }
+            let rendered = render_value_sql(params[pi].clone())
+            for k in 0..rendered.len() {
+                buf.push_byte(rendered.byte(k))
+            }
+            pi += 1u64
+            i += 1u64
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    if pi != params.len() {
+        fail lealone.common.constraint("too many parameters")
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+fn ip_ws(s: str, i: u64) -> u64 {
+    let p = i
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p += 1u64 } else { break }
+    }
+    p
+}
+
+fn ip_kw(s: str, i: u64, kw: str) -> u64 {
+    if i + kw.len() > s.len() { return u64.MAX }
+    for k in 0..kw.len() {
+        let a = s.byte(i + k)
+        let b = kw.byte(k)
+        let la = if a >= 'a' && a <= 'z' { a - 32u8 } else { a }
+        let lb = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if la != lb { return u64.MAX }
+    }
+    let end = i + kw.len()
+    if end < s.len() && var_ident_part(s.byte(end)) { return u64.MAX }
+    end
+}
+
+fn ip_bare_ident(s: str, i: u64) -> (u64, bool) {
+    let p = i
+    while p < s.len() {
+        let b = s.byte(p)
+        if var_ident_part(b) || b == '.' || b == '$' { p += 1u64 } else { break }
+    }
+    (p, p > i)
+}
+
+fn simple_insert_params_table(sql: str) -> Option<(str, u64)> {
+    let n = sql.len()
+    let i = ip_ws(sql.clone(), 0u64)
+    let i = ip_kw(sql.clone(), i, "INSERT")
+    if i == u64.MAX { return Option.None }
+    let i = ip_ws(sql.clone(), i)
+    let i = ip_kw(sql.clone(), i, "INTO")
+    if i == u64.MAX { return Option.None }
+    let i = ip_ws(sql.clone(), i)
+    let (tend, tok) = ip_bare_ident(sql.clone(), i)
+    if !tok { return Option.None }
+    let table = var_slice(sql.clone(), i, tend)
+    let i = ip_ws(sql.clone(), tend)
+    let i = ip_kw(sql.clone(), i, "VALUES")
+    if i == u64.MAX { return Option.None }
+    let i = ip_ws(sql.clone(), i)
+    if i >= n || sql.byte(i) != '(' { return Option.None }
+    let i = ip_ws(sql.clone(), i + 1u64)
+    let slots = 0u64
+    let ok = true
+    if i < n && sql.byte(i) == ')' {
+        if slots == 0u64 { return Option.None }
+    } else {
+        loop {
+            if i >= n || sql.byte(i) != '?' { ok = false; break }
+            slots += 1u64
+            i = ip_ws(sql.clone(), i + 1u64)
+            if i < n && sql.byte(i) == ',' {
+                i = ip_ws(sql.clone(), i + 1u64)
+                continue
+            }
+            if i < n && sql.byte(i) == ')' {
+                i += 1u64
+                break
+            }
+            ok = false
+            break
+        }
+    }
+    if !ok || slots == 0u64 { return Option.None }
+    let tail = ip_ws(sql.clone(), i)
+    if tail != n { return Option.None }
+    Option.Some((table, slots))
+}
+
+pub fn execute_params(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    params: Vec<lealone.common.Value>,
+) -> QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    match simple_insert_params_table(sql.clone()) {
+        Option.Some((table, slots)) => {
+            if slots != params.len() { return execute(mut db, mut s, bind_params_sql(sql, params)?)? }
+            check_tbl_priv(db, s, table.clone(), "INSERT".clone())?
+            let rows: Vec<Vec<lealone.common.Value>> = Vec.new()
+            rows.push(params.clone())
+            let res = exec_insert_rows(mut db, mut s, table, Option.None, rows)?
+            if s.query_statistics_enabled {
+                db.record_query_stat(sql.clone(), s.query_statistics_max_entries)
+            }
+            res
+        },
+        Option.None => {
+            let bound = bind_params_sql(sql, params)?
+            execute(mut db, mut s, bound)?
+        },
+    }
+}
+
+pub struct PreparedStatement {
+    priv sql: str,
+    priv param_count: u64,
+    priv params: Vec<Option<lealone.common.Value>>,
+}
+
+fn count_params_sql(sql: str) -> u64 {
+    let n = sql.len()
+    let i = 0u64
+    let cnt = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if b == '\'' {
+            i += 1u64
+            let closed = false
+            while i < n && !closed {
+                let c = sql.byte(i)
+                i += 1u64
+                if c == '\'' {
+                    if i < n && sql.byte(i) == '\'' {
+                        i += 1u64
+                    } else {
+                        closed = true
+                    }
+                }
+            }
+        } else if b == '?' {
+            cnt += 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    cnt
+}
+
+pub fn prepare(sql: str) -> PreparedStatement {
+    let cnt = count_params_sql(sql.clone())
+    let params: Vec<Option<lealone.common.Value>> = Vec.new()
+    for _ in 0..cnt { params.push(Option.None) }
+    PreparedStatement { sql: sql.clone(), param_count: cnt, params }
+}
+
+pub fn PreparedStatement.param_count(p: PreparedStatement) -> u64 {
+    p.param_count
+}
+
+pub fn PreparedStatement.is_query(p: PreparedStatement) -> bool {
+    let t = p.sql.clone()
+    let i = 0u64
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t' || t.byte(i) == '\n' || t.byte(i) == '\r') { i += 1u64 }
+    let start = i
+    while i < t.len() && t.byte(i) != ' ' && t.byte(i) != '\t' && t.byte(i) != '\n' && t.byte(i) != '\r' && t.byte(i) != '(' { i += 1u64 }
+    let out = std.bytes.Bytes.with_capacity(i - start)
+    for j in start..i { out.push_byte(t.byte(j)) }
+    let w = std.bytes.to_str(out.view_of()) ?? ""
+    eq_ci_simple(w.clone(), "select".clone()) || eq_ci_simple(w.clone(), "with".clone())
+        || eq_ci_simple(w.clone(), "values".clone()) || eq_ci_simple(w.clone(), "table".clone())
+        || eq_ci_simple(w.clone(), "show".clone()) || eq_ci_simple(w.clone(), "describe".clone())
+        || eq_ci_simple(w.clone(), "desc".clone()) || eq_ci_simple(w.clone(), "call".clone())
+        || eq_ci_simple(w, "explain".clone())
+}
+
+pub fn PreparedStatement.sql_text(p: PreparedStatement) -> str {
+    p.sql.clone()
+}
+
+pub fn PreparedStatement.set_param(
+    mut p: PreparedStatement,
+    idx: u64,
+    value: lealone.common.Value,
+) -> () fails { lealone.common.DbError } {
+    if idx >= p.params.len() { fail lealone.common.constraint("parameter index out of range") }
+    p.params[idx] = Option.Some(value.clone())
+}
+
+pub fn PreparedStatement.param_is_set(p: PreparedStatement, idx: u64) -> bool {
+    if idx >= p.params.len() { return false }
+    p.params[idx] is .Some(_)
+}
+
+pub fn PreparedStatement.params_snapshot(p: PreparedStatement) -> Vec<Option<lealone.common.Value>> {
+    p.params.clone()
+}
+
+pub fn PreparedStatement.param_value(p: PreparedStatement, idx: u64) -> Option<lealone.common.Value> {
+    if idx >= p.params.len() { return Option.None }
+    p.params[idx].clone()
+}
+
+pub fn PreparedStatement.recompile_if_required(
+    p: PreparedStatement,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> PreparedStatement needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = db
+    let _ = s
+    let cnt = count_params_sql(p.sql.clone())
+    let params: Vec<Option<lealone.common.Value>> = Vec.new()
+    for i in 0..cnt {
+        if i < p.params.len() { params.push(p.params[i].clone()) } else { params.push(Option.None) }
+    }
+    PreparedStatement { sql: p.sql.clone(), param_count: cnt, params }
+}
+
+pub fn PreparedStatement.execute_stored(
+    p: PreparedStatement,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if p.params.len() != p.param_count {
+        fail lealone.common.constraint("parameter count mismatch")
+    }
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    for i in 0..p.params.len() {
+        match p.params[i].clone() {
+            .Some(v) => vals.push(v),
+            .None => fail lealone.common.constraint("parameter not set"),
+        }
+    }
+    execute_params(mut db, mut s, p.sql.clone(), vals)?
+}
+
+pub fn PreparedStatement.execute(
+    p: PreparedStatement,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    params: Vec<lealone.common.Value>,
+) -> QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if params.len() != p.param_count {
+        fail lealone.common.constraint("parameter count mismatch")
+    }
+    execute_params(mut db, mut s, p.sql.clone(), params)?
+}
+
+
+/// Execute a prepared statement for multiple parameter sets atomically (JDBC executeBatch shape).
+pub fn PreparedStatement.execute_batch(
+    p: PreparedStatement,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    batches: Vec<Vec<lealone.common.Value>>,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = execute(mut db, mut s, "BEGIN".clone())? }
+    let res = try {
+        let changes = 0u64
+        for i in 0..batches.len() {
+            let b = batches[i].clone()
+            if b.len() != p.param_count {
+                fail lealone.common.constraint("parameter count mismatch")
+            }
+            let r = PreparedStatement.execute(p.clone(), mut db, mut s, b)?
+            changes += r.changes
+        }
+        if own_tx { let _ = execute(mut db, mut s, "COMMIT".clone())? }
+        changes
+    } catch {
+        err => {
+            if own_tx {
+                let _ = try { execute(mut db, mut s, "ROLLBACK".clone())? } catch { _ => lealone.sql.empty_result() }
+            }
+            fail err
+        },
+    }
+    res
+}
+
+/// Execute multiple parameter sets and return each statement's update count (JDBC executeBatch int[] shape).
+pub fn PreparedStatement.execute_batch_counts(
+    p: PreparedStatement,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    batches: Vec<Vec<lealone.common.Value>>,
+) -> Vec<u64> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let own_tx = s.auto_commit
+    if own_tx { let _ = execute(mut db, mut s, "BEGIN".clone())? }
+    let res = try {
+        let counts: Vec<u64> = Vec.new()
+        for i in 0..batches.len() {
+            let b = batches[i].clone()
+            if b.len() != p.param_count {
+                fail lealone.common.constraint("parameter count mismatch")
+            }
+            let r = PreparedStatement.execute(p.clone(), mut db, mut s, b)?
+            counts.push(r.changes)
+        }
+        if own_tx { let _ = execute(mut db, mut s, "COMMIT".clone())? }
+        counts
+    } catch {
+        err => {
+            if own_tx {
+                let _ = try { execute(mut db, mut s, "ROLLBACK".clone())? } catch { _ => lealone.sql.empty_result() }
+            }
+            fail err
+        },
+    }
+    res
+}

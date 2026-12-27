@@ -1,0 +1,52 @@
+namespace lealone.db.tests;
+
+test "DatabaseTest create database params persistence and errors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("lealone", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS CreateDatabaseTest1")?
+        assert lealone.db.Database.find_database(db, "CreateDatabaseTest1".clone()) is .Some(_)
+        assert lealone.db.Database.database_id(db, "CreateDatabaseTest1".clone()) == Option.Some(1u64)
+        assert lealone.db.Database.database_is_persistent(db, "CreateDatabaseTest1".clone()) == Option.Some(true)
+        assert lealone.db.Database.database_has_meta_row(db, "CreateDatabaseTest1".clone())
+
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS CreateDatabaseTest2 PARAMETERS(OPTIMIZE_DISTINCT=true, PERSISTENT=false)")?
+        assert lealone.db.Database.find_database(db, "CreateDatabaseTest2".clone()) is .Some(_)
+        assert lealone.db.Database.database_id(db, "CreateDatabaseTest2".clone()) == Option.Some(2u64)
+        assert lealone.db.Database.database_is_persistent(db, "CreateDatabaseTest2".clone()) == Option.Some(false)
+        assert !lealone.db.Database.database_has_meta_row(db, "CreateDatabaseTest2".clone())
+
+        lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS CreateDatabaseTest3 PARAMETERS()")?
+        assert lealone.db.Database.find_database(db, "CreateDatabaseTest3".clone()) is .Some(_)
+        assert lealone.db.Database.database_has_meta_row(db, "CreateDatabaseTest3".clone())
+
+        let dup = try {
+            lealone.sql.execute(mut db, mut s, "CREATE DATABASE CreateDatabaseTest1")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+
+        let dup_lealone = try {
+            lealone.sql.execute(mut db, mut s, "CREATE DATABASE lealone")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_lealone
+
+        let bad = try {
+            lealone.sql.execute(mut db, mut s, "CREATE DATABASE IF NOT EXISTS CreateDatabaseTestXxx PARAMETERS(xxxx=false)")?
+            "".clone()
+        } catch {
+            err => lealone.common.DbError.message(err),
+        }
+        assert bad.contains("Unrecognized parameters")
+
+        db.close_session(mut s)
+        db.close()
+    }
+}

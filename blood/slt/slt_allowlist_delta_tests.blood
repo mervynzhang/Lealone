@@ -1,0 +1,58 @@
+namespace lealone.slt.tests;
+
+priv fn ad_failure(subtype: str, sql: str, detail: str) -> lealone.slt.Failure {
+    let f = lealone.slt.Failure.new()
+    f.file = "t.test".clone()
+    f.kind = "query".clone()
+    f.subtype = subtype.clone()
+    f.line = 1i64
+    f.sql = sql.clone()
+    f.detail = detail.clone()
+    f
+}
+
+priv fn ad_result(f: lealone.slt.Failure) -> lealone.slt.FileResult {
+    let r = lealone.slt.FileResult.new()
+    r.file = "t.test".clone()
+    r.failures.push(f.clone())
+    r.q_total = 1i64
+    r
+}
+
+test "SltBaseline allowlist rules classify allowlisted failures and rule usage" {
+    let text = "# allowlist\nDIV-ZERO\tDivision by zero\tSQLite returns NULL\nALL-SYNTAX\t^exception\\t.*Syntax error.*\\tALL\tALL quantifier syntax\n"
+    let rules = lealone.slt.SltBaseline.load_allowlist(text)?
+    assert rules.len() == 2u64
+    assert rules[0].id == "DIV-ZERO" && rules[0].reason.contains("SQLite")
+    assert lealone.slt.Rule.matches(rules[0].clone(), "exception\tselect 1/0\tDivision by zero".clone())
+    let f = ad_failure("exception".clone(), "select 1".clone(), "Syntax error".clone())
+    f.sql_has_all = true
+    assert lealone.slt.Rule.matches(rules[1].clone(), lealone.slt.Failure.signature(f.clone()))
+    let results: Vec<lealone.slt.FileResult> = Vec.new()
+    results.push(ad_result(f))
+    let baseline = lealone.slt.Baseline.new()
+    lealone.slt.SltBaseline.classify_with_rules(mut results, rules.clone(), baseline)
+    assert results[0].gated_fail == 1i64
+    assert results[0].allowlisted == 1i64
+    assert results[0].unexpected == 0i64
+    assert results[0].failures[0].allow_rule == "ALL-SYNTAX"
+    assert results[0].delta == 0i64 && results[0].status == "OK"
+    let usage = lealone.slt.SltBaseline.rule_usage(results.clone(), rules)
+    assert usage.starts_with("[slt] allowlisted failures by rule:") && usage.contains("ALL-SYNTAX 1")
+    let probs = lealone.slt.SltBaseline.regressions(results, false)
+    assert probs.len() == 0u64
+}
+
+test "SltBaseline delta table reports file rows details and total status" {
+    let f = ad_failure("value".clone(), "select 9".clone(), "".clone())
+    let results: Vec<lealone.slt.FileResult> = Vec.new()
+    results.push(ad_result(f))
+    let baseline = lealone.slt.Baseline.new()
+    lealone.slt.SltBaseline.classify_with_rules(mut results, Vec.new(), baseline)
+    let table = lealone.slt.SltBaseline.delta_table(results.clone(), true)
+    assert table.contains("file queries pass fail") && table.contains("t.test 1 0 1 0 1 0 1 NEW(+1)")
+    assert table.contains("! t.test: 1 new failure signature(s)")
+    assert table.contains("TOTAL 1 0 1 0 1 0 1 FAIL")
+    let brief = lealone.slt.SltBaseline.delta_table(results, false)
+    assert brief.contains("TOTAL") && !brief.contains("! t.test")
+}

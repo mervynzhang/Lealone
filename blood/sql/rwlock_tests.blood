@@ -1,0 +1,32 @@
+namespace lealone.sql.tests;
+
+test "JdkReadWriteLockTest write reentrancy read downgrade and exclusive release" {
+    let lock = lealone.db.ReadWriteLock.new()
+    // writer can reenter write and acquire read; other owners are blocked
+    assert lealone.db.ReadWriteLock.try_write_lock(mut lock, 1u64)
+    assert lealone.db.ReadWriteLock.try_write_lock(mut lock, 1u64)
+    assert lealone.db.ReadWriteLock.try_read_lock(mut lock, 1u64)
+    assert !lealone.db.ReadWriteLock.try_read_lock(mut lock, 2u64)
+    assert !lealone.db.ReadWriteLock.try_write_lock(mut lock, 2u64)
+    lealone.db.ReadWriteLock.unlock_write(mut lock, 1u64)
+    lealone.db.ReadWriteLock.unlock_read(mut lock, 1u64)
+    // one write hold remains
+    assert lealone.db.ReadWriteLock.is_write_locked(lock.clone())
+    assert !lealone.db.ReadWriteLock.try_write_lock(mut lock, 2u64)
+    lealone.db.ReadWriteLock.unlock_write(mut lock, 1u64)
+    assert !lealone.db.ReadWriteLock.is_write_locked(lock.clone())
+    assert lealone.db.ReadWriteLock.try_write_lock(mut lock, 2u64)
+    lealone.db.ReadWriteLock.unlock_write(mut lock, 2u64)
+
+    // shared read owners block other writers but not other readers
+    assert lealone.db.ReadWriteLock.try_read_lock(mut lock, 1u64)
+    assert lealone.db.ReadWriteLock.try_read_lock(mut lock, 1u64)
+    assert lealone.db.ReadWriteLock.is_read_locked(lock.clone())
+    assert !lealone.db.ReadWriteLock.try_write_lock(mut lock, 2u64)
+    lealone.db.ReadWriteLock.unlock_read(mut lock, 1u64)
+    assert lealone.db.ReadWriteLock.is_read_locked(lock.clone())
+    lealone.db.ReadWriteLock.unlock_read(mut lock, 1u64)
+    assert !lealone.db.ReadWriteLock.is_read_locked(lock.clone())
+    assert lealone.db.ReadWriteLock.try_write_lock(mut lock, 2u64)
+    lealone.db.ReadWriteLock.unlock_write(mut lock, 2u64)
+}

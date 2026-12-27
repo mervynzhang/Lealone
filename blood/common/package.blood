@@ -1,0 +1,11 @@
+/// Shared values, errors, async result shells, buffers and configuration.
+Package {
+    name: "common"
+    ffi: Ffi {}
+    caps: []
+    test_caps: [.Fs, .Clock]
+    batches: [
+        Batch { name: "common", include: ["common/*.blood"], exclude: ["common/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["common/*_tests.blood"] }
+    ]
+}

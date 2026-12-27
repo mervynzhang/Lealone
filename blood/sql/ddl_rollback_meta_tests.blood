@@ -1,0 +1,142 @@
+namespace lealone.sql.tests;
+
+priv fn dm_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "DDL rollback views sequences triggers indexes metadata" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ddlmeta1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW vk AS SELECT id, v FROM t")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE sq1 START WITH 5 INCREMENT BY 2")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE tg (id INT PRIMARY KEY, v INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER trk AFTER INSERT ON tg FOR EACH ROW AS UPDATE tg SET v = 10")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ix (id INT PRIMARY KEY, a INT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX i_keep ON ix(a)")?
+        // transaction: drop/replace view, sequence, trigger, index and create new ones
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP VIEW vk")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW vk AS SELECT id FROM t")?
+        lealone.sql.execute(mut db, mut s, "DROP SEQUENCE sq1")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE sq1 START WITH 99 INCREMENT BY 3")?
+        lealone.sql.execute(mut db, mut s, "DROP TRIGGER trk")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER trk AFTER INSERT ON tg FOR EACH ROW AS UPDATE tg SET v = 99")?
+        lealone.sql.execute(mut db, mut s, "DROP INDEX i_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX i_keep ON ix(id)")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v_tx AS SELECT id FROM t")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE sq_tx START WITH 1")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        let rv = lealone.sql.execute(mut db, mut s, "SELECT id, v FROM vk")?
+        assert rv.columns.len() == 2u64 && rv.columns[1] == "v"
+        let txv = try { lealone.sql.execute(mut db, mut s, "SELECT * FROM v_tx")?; false } catch { lealone.common.DbError.NotFound { .. } => true, _ => ? }
+        assert txv
+        match db.find_sequence("sq1".clone()) {
+            .Some(sq) => assert sq.increment == 2i64 && sq.current == 5i64,
+            .None => assert false,
+        }
+        assert db.find_sequence("sq_tx".clone()) is .None
+        let trigs = db.table_triggers("tg".clone(), "INSERT".clone())
+        assert trigs.len() == 1u64 && trigs[0].body.contains("v = 10")
+        let idx = match db.find_index("i_keep".clone()) { .Some(i) => i, .None => { assert false; lealone.db.Index { id: 0u64, name: "".clone(), table_id: 0u64, columns: Vec.new(), unique: false, map: lealone.aote.AOTransactionMap { map_id: 0u64 } } } }
+        assert idx.columns.len() == 1u64 && idx.columns[0] == 1u64
+        // commit path applies replacement
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP INDEX i_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX i_keep ON ix(id)")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        let idx2 = match db.find_index("i_keep".clone()) { .Some(i) => i, .None => { assert false; idx.clone() } }
+        assert idx2.columns[0] == 0u64
+        db.close()
+    }
+}
+
+test "DDL rollback users roles grants services" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ddlmeta2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE sec (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sec VALUES (1, 'ok')")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u_keep PASSWORD 'pw'")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r_keep")?
+        lealone.sql.execute(mut db, mut s, "GRANT r_keep TO u_keep")?
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON TABLE sec TO r_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE SERVICE svc_keep (echo(a VARCHAR) VARCHAR)")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u_tx PASSWORD 'p'")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r_tx")?
+        lealone.sql.execute(mut db, mut s, "CREATE SERVICE svc_tx (echo(a VARCHAR) VARCHAR)")?
+        // rollback users/roles/grants/services in explicit transaction
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE r_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r_keep")?
+        lealone.sql.execute(mut db, mut s, "REVOKE SELECT ON TABLE sec FROM r_keep")?
+        lealone.sql.execute(mut db, mut s, "DROP USER u_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u_keep PASSWORD 'bad'")?
+        lealone.sql.execute(mut db, mut s, "DROP SERVICE svc_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u_tx2 PASSWORD 'p'")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r_tx2")?
+        lealone.sql.execute(mut db, mut s, "ROLLBACK")?
+        assert db.find_user("u_tx".clone()) is .Some(_) && db.find_user("u_tx2".clone()) is .None
+        assert db.find_user("u_keep".clone()) is .Some(_)
+        assert db.role_count() == 2u64
+        assert db.find_service("svc_keep".clone()) is .Some(_)
+        assert db.find_service("svc_tx".clone()) is .Some(_)
+        let su = db.login_session("u_keep".clone(), "pw".clone())?
+        let r = lealone.sql.execute(mut db, mut su, "SELECT v FROM sec WHERE id = 1")?
+        assert dm_text(r, 0u64, 0u64) == "ok"
+        db.close_session(mut su)
+        // cleanup u_tx/r_tx/svc_tx from auto-commit setup
+        lealone.sql.execute(mut db, mut s, "DROP USER u_tx")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE r_tx")?
+        lealone.sql.execute(mut db, mut s, "DROP SERVICE svc_tx")?
+        // commit path for role/user/service
+        lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false")?
+        lealone.sql.execute(mut db, mut s, "DROP ROLE r_keep")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r_new")?
+        lealone.sql.execute(mut db, mut s, "COMMIT")?
+        assert lealone.db.Database.role_exists(db, "r_new".clone()) && db.role_count() == 1u64
+        db.close()
+    }
+}
+
+test "information_schema metadata tables" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("infoschema1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x', qty INT AUTO_INCREMENT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW v AS SELECT id FROM t")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX idx_t_name ON t(name)")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE seq_t START WITH 3 INCREMENT BY 2")?
+        lealone.sql.execute(mut db, mut s, "CREATE TRIGGER trg_t AFTER INSERT ON t FOR EACH ROW AS UPDATE t SET qty = 1")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u_inf PASSWORD 'p'")?
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE r_inf")?
+        lealone.sql.execute(mut db, mut s, "CREATE CONSTANT C_INF VALUE 4")?
+        lealone.sql.execute(mut db, mut s, "CREATE SERVICE svc_inf (echo(a VARCHAR) VARCHAR)")?
+        let c1 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 't'")?
+        assert dm_text(c1, 0u64, 0u64) == "3"
+        let c2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 't' AND column_name = 'name'")?
+        assert dm_text(c2, 0u64, 0u64) == "1"
+        let c3 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.tables WHERE table_type = 'TABLE'")?
+        assert dm_text(c3, 0u64, 0u64) == "1"
+        let c4 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.tables WHERE table_type = 'VIEW'")?
+        assert dm_text(c4, 0u64, 0u64) == "1"
+        let w = lealone.sql.execute(mut db, mut s, "SELECT view_name, query FROM information_schema.views WHERE view_name = 'v'")?
+        assert w.rows.len() == 1u64 && dm_text(w, 0u64, 0u64) == "v"
+        let i = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.indexes WHERE index_name = 'idx_t_name'")?
+        assert dm_text(i, 0u64, 0u64) == "1"
+        let sq = lealone.sql.execute(mut db, mut s, "SELECT current_value, increment FROM information_schema.sequences WHERE sequence_name = 'seq_t'")?
+        assert sq.rows.len() == 1u64 && dm_text(sq.clone(), 0u64, 0u64) == "3" && dm_text(sq, 0u64, 1u64) == "2"
+        let tr = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_name = 'trg_t'")?
+        assert dm_text(tr, 0u64, 0u64) == "1"
+        let us = lealone.sql.execute(mut db, mut s, "SELECT admin FROM information_schema.users WHERE user_name = 'u_inf'")?
+        assert us.rows.len() == 1u64 && dm_text(us, 0u64, 0u64) == "false"
+        let rl = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.roles WHERE role_name = 'r_inf'")?
+        assert dm_text(rl, 0u64, 0u64) == "1"
+        let cn = lealone.sql.execute(mut db, mut s, "SELECT value FROM information_schema.constants WHERE constant_name = 'C_INF'")?
+        assert cn.rows.len() == 1u64 && dm_text(cn, 0u64, 0u64) == "4"
+        let sv = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM information_schema.services WHERE service_name = 'svc_inf'")?
+        assert dm_text(sv, 0u64, 0u64) == "1"
+        db.close()
+    }
+}

@@ -1,0 +1,41 @@
+namespace lealone.aote.tests;
+
+test "CheckpointHandlerFailureTest handler failure is not swallowed" {
+    let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+    lealone.aote.AOTransactionEngine.set_before_checkpoint_error(mut e, Option.Some("boom".clone()))
+    let msg = try {
+        lealone.aote.AOTransactionEngine.run_before_checkpoint_handler(e)?
+        "".clone()
+    } catch {
+        err => lealone.common.DbError.message(err),
+    }
+    assert msg.contains("before checkpoint handler")
+    lealone.aote.AOTransactionEngine.set_before_checkpoint_error(mut e, Option.None)
+}
+
+test "CheckpointHandlerFailureTest checkpoint skipped when handler fails" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let map = e.open_map("CheckpointHandlerFailureTestckpt")
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        t.put(map, lealone.common.text("k1".clone()), lealone.common.text("v1".clone()))?
+        e.commit(mut t)?
+        assert lealone.aote.AOTransactionEngine.collect_dirty_memory(e) > 0u64
+
+        lealone.aote.AOTransactionEngine.set_before_checkpoint_error(mut e, Option.Some("boom".clone()))
+        let cp_before = e.log.checkpoint_count
+        let _ = e.checkpoint()
+        assert lealone.aote.AOTransactionEngine.collect_dirty_memory(e) > 0u64
+        assert e.log.checkpoint_count == cp_before
+        lealone.aote.AOTransactionEngine.set_before_checkpoint_error(mut e, Option.None)
+
+        let cp_after = e.checkpoint()
+        assert cp_after == cp_before + 1u64
+        assert lealone.aote.AOTransactionEngine.collect_dirty_memory(e) == 0u64
+        let r = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        match e.get(r, map, lealone.common.text("k1".clone()))? {
+            Option.Some(v) => assert lealone.common.Value.to_text(v) == "v1",
+            Option.None => assert false,
+        }
+    }
+}

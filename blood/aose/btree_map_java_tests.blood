@@ -1,0 +1,141 @@
+namespace lealone.aose.tests;
+
+test "BTreeMapTest sync operations ordering cursors close reopen" {
+    let m = lealone.aose.BTreeMap.new<i64, str>("BTreeMapTest".clone())
+    m.clear()
+    let v = m.put(10i64, "a".clone())
+    assert v is .None
+    match m.get_cloned(10i64) { Option.Some(x) => assert x == "a", Option.None => assert false }
+    assert m.contains(10i64)
+    let old = m.put_if_absent(10i64, "a1".clone())?
+    match old { Option.Some(x) => assert x == "a", Option.None => assert false }
+    let absent = m.put_if_absent(20i64, "b".clone())?
+    assert absent is .None
+    match m.get_cloned(20i64) { Option.Some(x) => assert x == "b", Option.None => assert false }
+    m.clear()
+    assert m.len() == 0u64
+
+    let size = 200u64
+    for i in 1i64..=200i64 {
+        let _ = m.put(i, "value${i}")
+    }
+    assert m.len() == size
+    match m.first_key() { Option.Some(k) => assert k == 1i64, Option.None => assert false }
+    match m.last_key() { Option.Some(k) => assert k == 200i64, Option.None => assert false }
+    match m.higher_key(101i64) { Option.Some(k) => assert k == 102i64, Option.None => assert false }
+    match m.ceiling_key(101i64) { Option.Some(k) => assert k == 101i64, Option.None => assert false }
+    match m.lower_key(101i64) { Option.Some(k) => assert k == 100i64, Option.None => assert false }
+    match m.floor_key(101i64) { Option.Some(k) => assert k == 101i64, Option.None => assert false }
+
+    let cur = m.cursor()
+    let count = 0u64
+    let running = true
+    while running {
+        match cur.next() { Option.Some(_) => count += 1u64, Option.None => running = false }
+    }
+    assert count == size
+    let cur2 = m.cursor_from(151i64)
+    let count2 = 0u64
+    let running2 = true
+    while running2 {
+        match cur2.next() { Option.Some(_) => count2 += 1u64, Option.None => running2 = false }
+    }
+    assert count2 == 50u64
+
+    let removed = m.remove(150i64)
+    match removed { Option.Some(x) => assert x == "value150", Option.None => assert false }
+    assert m.len() == 199u64
+
+    // close prevents put_checked; storage close_map/open_map preserves size 199
+    m.close()
+    assert m.is_closed()
+    let closed_put = try {
+        let _ = m.put_checked(10i64, "z".clone())?
+        false
+    } catch { lealone.common.DbError.Closed => true, _ => ? }
+    assert closed_put
+
+    let st = lealone.aose.AoseTestBase.open_storage()
+    let mid = lealone.aose.AOStorage.open_map(mut st, "BTreeMapReopen".clone())
+    for i in 1i64..=199i64 {
+        lealone.aose.AOStorage.put(mut st, mid, lealone.common.Value.Int(i), lealone.common.Value.Text("v${i}"))?
+    }
+    lealone.aose.AOStorage.close_map(mut st, "BTreeMapReopen".clone())
+    let mid2 = lealone.aose.AOStorage.open_map(mut st, "BTreeMapReopen".clone())
+    assert mid == mid2
+    assert lealone.aose.AOStorage.map_len(st, mid2)? == 199u64
+}
+
+test "BTreeMapTest async-equivalent split remove save append" {
+    // testAsyncOperations: operations are immediate, equivalent to completed callbacks
+    let m = lealone.aose.BTreeMap.new<i64, str>("async".clone())
+    m.clear()
+    let _ = m.put(10i64, "value-10".clone())
+    match m.get_cloned(10i64) { Option.Some(x) => assert x == "value-10", Option.None => assert false }
+    let a1 = m.put_if_absent(20i64, "value-20".clone())?
+    assert a1 is .None
+    let a2 = m.put_if_absent(10i64, "value-30".clone())?
+    match a2 { Option.Some(x) => assert x == "value-10", Option.None => assert false }
+    let r = m.remove(20i64)
+    assert r is .Some(_)
+    assert m.len() == 1u64
+
+    // testSplit
+    let sp = lealone.aose.BTreeMap.new<i64, str>("split".clone())
+    sp.clear()
+    for i in 1i64..=10000i64 {
+        let _ = sp.put(i, "value-${i}")
+    }
+    assert sp.len() == 10000u64
+    for i in 1i64..=40i64 {
+        if i % 2i64 == 1i64 { let _ = sp.put(i, "value${i}") }
+    }
+    sp.save()
+    for i in 1i64..=40i64 {
+        if i % 2i64 == 1i64 { let _ = sp.remove(i) }
+    }
+    assert sp.len() == 9980u64
+
+    // testRemove
+    let rm = lealone.aose.BTreeMap.new<i64, str>("remove".clone())
+    rm.clear()
+    let _ = rm.put(1i64, "a".clone())
+    let _ = rm.put(2i64, "b".clone())
+    let _ = rm.remove(1i64)
+    let _ = rm.remove(2i64)
+    let count = 20i64
+    for i in 1i64..=20i64 { let _ = rm.put(i, "value-${i}") }
+    let i = count
+    while i >= 9i64 {
+        let _ = rm.remove(i)
+        i -= 1i64
+    }
+    let _ = rm.remove(8i64)
+    for k in 8i64..=20i64 { let _ = rm.put(k, "value-${k}") }
+    assert rm.len() == 20u64
+
+    // testSave
+    let sv = lealone.aose.BTreeMap.new<i64, str>("save".clone())
+    sv.clear()
+    sv.save()
+    let _ = sv.put(1i64, "a".clone())
+    let _ = sv.put(2i64, "b".clone())
+    sv.save()
+    for i in 1i64..=20i64 { let _ = sv.put(i, "value-${i}") }
+    sv.save()
+    let _ = sv.put(1i64, "a1".clone())
+    let _ = sv.put(20i64, "b1".clone())
+    sv.save()
+    match sv.get_cloned(1i64) { Option.Some(x) => assert x == "a1", Option.None => assert false }
+    match sv.get_cloned(20i64) { Option.Some(x) => assert x == "b1", Option.None => assert false }
+
+    // testAppend
+    let am = lealone.aose.BTreeMap.new<i64, str>("BTreeMapTestAppend".clone())
+    am.clear()
+    assert lealone.aose.BTreeMap.get_max_key_i64(am) == 0i64
+    for i in 1i64..=20i64 {
+        let k = lealone.aose.BTreeMap.append_i64(mut am, "value-${i}")
+        assert k == i
+    }
+    assert lealone.aose.BTreeMap.get_max_key_i64(am) == 20i64
+}

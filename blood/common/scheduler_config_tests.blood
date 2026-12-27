@@ -1,0 +1,92 @@
+namespace lealone.common.tests;
+
+test "SchedulerConfig default available processors and overrides" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let empty: Vec<(str, str)> = Vec.new()
+        let cpus = lealone.common.MapUtils.available_processors()
+        assert cpus >= 1u64
+        assert lealone.common.MapUtils.get_scheduler_count(empty.clone()) == cpus
+        let c1: Vec<(str, str)> = Vec.new()
+        c1.push(("scheduler_count".clone(), "8".clone()))
+        assert lealone.common.MapUtils.get_scheduler_count(c1.clone()) == 8u64
+        let c0: Vec<(str, str)> = Vec.new()
+        c0.push(("scheduler_count".clone(), "0".clone()))
+        assert lealone.common.MapUtils.get_scheduler_count(c0) == 1u64
+    }
+}
+
+test "SchedulerConfig parsing keeps functional test scheduler_count small" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = std.sys.Fs.read("common/fixtures/lealone-test.sql".clone())?
+        let cfg_text = std.bytes.to_str(raw.view_of())?
+        assert !cfg_text.contains("scheduler_count: 192")
+        assert lealone.common.MapUtils.scheduler_count_in_config(cfg_text.clone()) == Option.Some(4u64)
+        assert lealone.common.MapUtils.config_scheduler_count(cfg_text.clone(), 16u64) == 4u64
+        match lealone.common.MapUtils.scheduler_count_in_config(cfg_text.clone()) {
+            .Some(n) => { assert n >= 1u64 && n <= 8u64 },
+            .None => { assert false },
+        }
+        let inline = "x -- scheduler_count : 7\ny\n"
+        assert lealone.common.MapUtils.scheduler_count_in_config(inline.clone()) == Option.Some(7u64)
+        assert lealone.common.MapUtils.scheduler_count_in_config("other: 1\n".clone()) == Option.None
+        let cfg_text2 = "# config\nscheduler_count: 4\nother: x\n"
+        assert lealone.common.MapUtils.config_scheduler_count(cfg_text2.clone(), 16u64) == 4u64
+        let bad_text = "scheduler_count: 192\n"
+        assert lealone.common.MapUtils.config_scheduler_count(bad_text.clone(), 16u64) == 192u64
+        assert lealone.common.MapUtils.config_scheduler_count("other: 1\n".clone(), 7u64) == 7u64
+        assert lealone.common.MapUtils.config_scheduler_count("scheduler_count: 0\n".clone(), 7u64) == 1u64
+    }
+}
+
+priv fn scfg_write_file(path: str, text: str) -> () needs { std.sys.Fs } {
+    let parent = std.path.parent(path.clone()) ?? ".".clone()
+    std.sys.Fs.make_dir_all(parent) ?? ()
+    std.sys.write_text(path, text) ?? ()
+}
+
+test "SchedulerConfig cgroup v2 and v1 available processors limits" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let root = "/tmp/opencode/blood-cgroup-${std.sys.Clock.now()}"
+        // cgroup v2 quota/period -> ceil(quota / period)
+        let r1 = "${root}/v2_quota"
+        scfg_write_file("${r1}/proc".clone(), "0::/docker/a\n".clone())
+        scfg_write_file("${r1}/cg/docker/a/cpu.max".clone(), "200000 100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 8u64) == 2u64
+        scfg_write_file("${r1}/cg/docker/a/cpu.max".clone(), "150000 100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 8u64) == 2u64
+        scfg_write_file("${r1}/cg/docker/a/cpu.max".clone(), "50000 100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 8u64) == 1u64
+        scfg_write_file("${r1}/cg/docker/a/cpu.max".clone(), "max 100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 8u64) == 8u64
+        // Capped by host CPU count when quota allows more, and floor at 1.
+        scfg_write_file("${r1}/cg/docker/a/cpu.max".clone(), "1000000 100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 4u64) == 4u64
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 0u64) == 1u64
+        // cpuset effective range/list limits below the quota.
+        scfg_write_file("${r1}/cg/docker/a/cpu.max".clone(), "max 100000\n".clone())
+        scfg_write_file("${r1}/cg/docker/a/cpuset.cpus.effective".clone(), "0-1,4\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r1}/cg".clone(), "${r1}/proc".clone(), 8u64) == 3u64
+        // cgroup root fallback when the process cgroup path has no cpu.max.
+        let r2 = "${root}/v2_root"
+        scfg_write_file("${r2}/proc".clone(), "0::/\n".clone())
+        scfg_write_file("${r2}/cg/cpu.max".clone(), "300000 100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r2}/cg".clone(), "${r2}/proc".clone(), 8u64) == 3u64
+        // cgroup v1 cpu.cfs_quota_us / cpu.cfs_period_us.
+        let r3 = "${root}/v1_quota"
+        scfg_write_file("${r3}/proc".clone(), "5:cpu,cpuacct:/docker/a\n0::/\n".clone())
+        scfg_write_file("${r3}/cg/cpu/docker/a/cpu.cfs_quota_us".clone(), "250000\n".clone())
+        scfg_write_file("${r3}/cg/cpu/docker/a/cpu.cfs_period_us".clone(), "100000\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r3}/cg".clone(), "${r3}/proc".clone(), 8u64) == 3u64
+        scfg_write_file("${r3}/cg/cpu/docker/a/cpu.cfs_quota_us".clone(), "-1\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r3}/cg".clone(), "${r3}/proc".clone(), 8u64) == 8u64
+        // cgroup v1 cpuset.cpus count.
+        let r4 = "${root}/v1_cpuset"
+        scfg_write_file("${r4}/proc".clone(), "5:cpu,cpuacct:/docker/a\n4:cpuset:/docker/a\n0::/\n".clone())
+        scfg_write_file("${r4}/cg/cpu/docker/a/cpu.cfs_quota_us".clone(), "-1\n".clone())
+        scfg_write_file("${r4}/cg/cpuset/docker/a/cpuset.cpus".clone(), "0-1,4\n".clone())
+        assert lealone.common.MapUtils.available_processors_from("${r4}/cg".clone(), "${r4}/proc".clone(), 8u64) == 3u64
+        // Default live query still returns a sane positive processor count.
+        let live = lealone.common.MapUtils.available_processors()
+        assert live >= 1u64
+    }
+}

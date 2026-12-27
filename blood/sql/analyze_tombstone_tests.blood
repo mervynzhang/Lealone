@@ -1,0 +1,50 @@
+namespace lealone.sql.tests;
+
+priv fn at_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+priv fn at_check_selectivity(mut db: lealone.db.Database, mut s: lealone.db.Session, sql: str) -> bool needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    if r.rows.len() == 0u64 || r.rows[0].values.len() < 3u64 { return false }
+    let ok = true
+    for c in 0..3u64 {
+        match r.rows[0].values[c].as_i64() {
+            .Some(v) => if v < 0i64 || v > 100i64 { ok = false },
+            .None => { ok = false },
+        }
+    }
+    ok
+}
+
+test "ANALYZE and SELECTIVITY after deletes and persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-analyze-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("analyzetomb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id int primary key, k int, payload varchar(200)) PARAMETERS(page_size='4k')")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX idx_t_k ON t(k)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO t SELECT X, X, 'p'||X FROM SYSTEM_RANGE(1, 4000)")?
+        lealone.sql.execute(mut db, mut s, "DELETE FROM t WHERE id <= 2000")?
+        lealone.sql.execute(mut db, mut s, "CHECKPOINT")?
+        assert at_check_selectivity(mut db, mut s, "SELECT SELECTIVITY(id), SELECTIVITY(k), SELECTIVITY(payload) FROM t".clone())?
+        let lim = lealone.sql.execute(mut db, mut s, "SELECT SELECTIVITY(id), SELECTIVITY(k), SELECTIVITY(payload) FROM t LIMIT 1 SAMPLE_SIZE 1000")?
+        assert lim.rows.len() == 1u64
+        lealone.sql.execute(mut db, mut s, "ANALYZE")?
+        assert at_check_selectivity(mut db, mut s, "SELECT SELECTIVITY(id), SELECTIVITY(k), SELECTIVITY(payload) FROM t".clone())?
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM t WHERE k >= 0")?
+        assert at_text(cnt, 0u64, 0u64) == "2000"
+        db.close_session(mut s)
+        db.close()
+        // reopen from persisted storage and repeat analyze/selectivity checks
+        let db2 = lealone.db.Database.open_persistent("analyzetomb", cfg)?
+        let s2 = db2.create_session()
+        let cnt2 = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM t WHERE k >= 0")?
+        assert at_text(cnt2, 0u64, 0u64) == "2000"
+        assert at_check_selectivity(mut db2, mut s2, "SELECT SELECTIVITY(id), SELECTIVITY(k), SELECTIVITY(payload) FROM t".clone())?
+        lealone.sql.execute(mut db2, mut s2, "ANALYZE")?
+        assert at_check_selectivity(mut db2, mut s2, "SELECT SELECTIVITY(id), SELECTIVITY(k), SELECTIVITY(payload) FROM t".clone())?
+        db2.close()
+    }
+}

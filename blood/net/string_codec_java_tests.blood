@@ -1,0 +1,146 @@
+namespace lealone.net.tests;
+
+priv fn sc_repeat_units(unit: u16, n: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(unit) }
+    out
+}
+
+priv fn sc_repeat_vec(units: Vec<u16>, n: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(units.len() * n)
+    for _ in 0..n {
+        for j in 0..units.len() { out.push(units[j]) }
+    }
+    out
+}
+
+priv fn sc_expected_payload(strings: Vec<Option<Vec<u16>>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..strings.len() {
+        match strings[i].clone() {
+            Option.None => b.push_u32_be((-1i32).to_u32()),
+            Option.Some(us) => {
+                b.push_u32_be(us.len().to_u32())
+                for j in 0..us.len() { b.push_u16_be(us[j]) }
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sc_assert_roundtrip(strings: Vec<Option<Vec<u16>>>) -> bool {
+    let packet = lealone.net.encode_java_string_packet(strings.clone())
+    if packet.len() < 4u64 { return false }
+    if lealone.net.java_packet_declared_length(packet.clone()) != (packet.len() - 4u64).to_u32() {
+        return false
+    }
+    let payload = lealone.net.java_packet_payload(packet.clone())
+    let expected = sc_expected_payload(strings.clone())
+    if !lealone.net.java_bytes_equal(payload.clone(), expected.clone()) { return false }
+    let r = lealone.net.TransferInputStream.new(move payload)
+    for i in 0..strings.len() {
+        let got = match (try r.read_java_string()) {
+            .Ok(v) => v,
+            .Err(_) => { return false },
+        }
+        match (strings[i].clone(), got) {
+            (Option.None, Option.None) => {},
+            (Option.Some(a), Option.Some(b)) => if !lealone.net.java_units_equal(a, b) { return false },
+            _ => return false,
+        }
+    }
+    r.remaining() == 0u64
+}
+
+test "StringCodecTest wire format and roundtrip with UTF-16BE surrogates" {
+    let long_str = sc_repeat_vec(lealone.net.java_string_units("0123456789"), 10000u64)
+    let strings: Vec<Option<Vec<u16>>> = Vec.new()
+    strings.push(Option.None)
+    let empty_u: Vec<u16> = Vec.new()
+    strings.push(Option.Some(empty_u))
+    strings.push(Option.Some(lealone.net.java_string_units("abc")))
+    strings.push(Option.Some(lealone.net.java_string_units("中文测试")))
+    strings.push(Option.Some(lealone.net.java_string_units("😀🚀")))
+    let hi: Vec<u16> = Vec.new(); hi.push(0xD800u16)
+    strings.push(Option.Some(hi))
+    let lo: Vec<u16> = Vec.new(); lo.push(0xDC00u16)
+    strings.push(Option.Some(lo))
+    let mixed: Vec<u16> = Vec.new(); mixed.push(97u16); mixed.push(0xD800u16); mixed.push(98u16)
+    strings.push(Option.Some(mixed))
+    strings.push(Option.Some(long_str))
+    assert sc_assert_roundtrip(strings)
+
+    let one: Vec<Option<Vec<u16>>> = Vec.new()
+    one.push(Option.Some(lealone.net.java_string_units("x")))
+    assert sc_assert_roundtrip(one)
+}
+
+test "StringCodecTest length boundaries" {
+    let lens: Vec<u64> = Vec.new()
+    lens.push(0u64); lens.push(1u64); lens.push(2u64); lens.push(3u64)
+    lens.push(255u64); lens.push(256u64); lens.push(1023u64); lens.push(1024u64)
+    lens.push(65535u64); lens.push(65536u64)
+    let zhong = lealone.net.java_string_units("中")
+    let zunit = if zhong.len() > 0u64 { zhong[0] } else { 0u16 }
+    for i in 0..lens.len() {
+        let len = lens[i]
+        let strings: Vec<Option<Vec<u16>>> = Vec.new()
+        strings.push(Option.Some(sc_repeat_units(97u16, len)))
+        strings.push(Option.Some(sc_repeat_units(zunit, len)))
+        assert sc_assert_roundtrip(strings)
+    }
+}
+
+test "StringCodecTest read rejects illegal length and reports EOF semantics" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_be(((2147483647i32 >> 1) + 1i32).to_u32())
+    let r = lealone.net.TransferInputStream.new(std.bytes.Bytes.into_vec(move bad))
+    let msg = try {
+        let _ = r.read_java_string()?
+        "no-error".clone()
+    } catch {
+        err => lealone.common.DbError.message(err),
+    }
+    assert msg.contains("非法的字符串长度")
+
+    let one = std.bytes.Bytes.new()
+    one.push_byte(0x5au8)
+    let e = lealone.net.TransferInputStream.new(std.bytes.Bytes.into_vec(move one))
+    match e.read_byte_or_eof() {
+        Option.Some(v) => assert v == 0x5au8,
+        Option.None => assert false,
+    }
+    assert e.read_byte_or_eof() is .None
+    assert e.read_some_or_eof(1u64) == -1i64
+    assert e.read_some_or_eof(1u64) == -1i64
+    let eof_byte = try { let _ = e.read_byte()?; false } catch { _ => true }
+    assert eof_byte
+}
+
+test "StringCodecTest bulk roundtrip performance" {
+    provide { std.sys.Clock.Live } {
+        let count = 100000u64
+        let value = sc_repeat_vec(lealone.net.java_string_units("abcdefghij"), 10u64)
+        let strings: Vec<Option<Vec<u16>>> = Vec.with_capacity(count)
+        for _ in 0..count { strings.push(Option.Some(value.clone())) }
+        let start = std.sys.Clock.now()
+        let packet = lealone.net.encode_java_string_packet(strings.clone())
+        let payload = lealone.net.java_packet_payload(packet)
+        let r = lealone.net.TransferInputStream.new(move payload)
+        let ok = true
+        for _ in 0..count {
+            match (try r.read_java_string()) {
+                .Ok(v) => match v {
+                    Option.Some(us) => if !lealone.net.java_units_equal(us, value) { ok = false },
+                    Option.None => ok = false,
+                },
+                .Err(_) => ok = false,
+            }
+            if !ok { break }
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1000000u64
+        assert ok
+        assert r.remaining() == 0u64
+        assert elapsed_ms < 3000u64
+    }
+}

@@ -1,0 +1,136 @@
+/// MERGE INTO ... [KEY(cols)] VALUES ... upsert implementation.
+namespace lealone.sql;
+
+fn merge_value_eq(a: lealone.common.Value, b: lealone.common.Value) -> bool {
+    if a.is_null() || b.is_null() { return false }
+    compare_nonnull(a, b) == 0i64
+}
+
+fn merge_rows(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    table: str,
+    columns: Option<Vec<str>>,
+    key_columns: Vec<str>,
+    rows: Vec<Vec<lealone.common.Value>>,
+    require_non_null_keys: bool,
+) -> QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let tid = table_id_or_fail(db, table)?
+    let rt = match db.table_row_type(tid)? {
+        .Some(rt) => rt,
+        .None => fail lealone.common.not_found("table"),
+    }
+    let target: Vec<u64> = Vec.new()
+    let has_cols = columns is .Some(_)
+    if has_cols {
+        let names = match columns.clone() {
+            .Some(ns) => ns,
+            .None => Vec.new(),
+        }
+        for nm in names.clone() {
+            target.push(column_index_or_fail(rt.clone(), nm)?)
+        }
+    }
+    let key_idx: Vec<u64> = Vec.new()
+    if key_columns.len() > 0u64 {
+        for k in key_columns.clone() {
+            key_idx.push(column_index_or_fail(rt.clone(), k)?)
+        }
+    } else {
+        let pkis = rt.primary_key_indices()
+        if pkis.len() == 0u64 { fail lealone.common.constraint("no primary key") }
+        for k in 0..pkis.len() { key_idx.push(pkis[k]) }
+    }
+    let tchecks = db.table_checks(tid)?
+    let changes = 0u64
+    for i in 0..rows.len() {
+        let provided = rows[i].clone()
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        if has_cols {
+            if provided.len() != target.len() {
+                fail lealone.common.constraint("value count does not match column list")
+            }
+            let base = defaults_row(rt.clone())
+            for v in base { vals.push(v.clone()) }
+            for j in 0..provided.len() {
+                vals[target[j]] = provided[j].clone()
+            }
+        } else {
+            if provided.len() != rt.column_count() {
+                fail lealone.common.constraint("row column count mismatch")
+            }
+            for v in provided.clone() { vals.push(v.clone()) }
+        }
+        if require_non_null_keys {
+            for ki in 0..key_idx.len() {
+                let idx = key_idx[ki]
+                if idx >= vals.len() || vals[idx].is_null() {
+                    fail lealone.common.constraint("key column contains null values")
+                }
+            }
+        }
+        let existing_rows = db.scan(s.tx, tid)?
+        let found = false
+        let found_row = lealone.db.Row.new(Vec.new())
+        for ri in 0..existing_rows.len() {
+            let er = existing_rows[ri].clone()
+            let mut_same = true
+            for ki in 0..key_idx.len() {
+                let idx = key_idx[ki]
+                if idx >= er.values.len() || idx >= vals.len() {
+                    mut_same = false
+                } else if !merge_value_eq(er.values[idx].clone(), vals[idx].clone()) {
+                    mut_same = false
+                }
+            }
+            if mut_same && !found {
+                found = true
+                found_row = er
+            }
+        }
+        let new_vals: Vec<lealone.common.Value> = Vec.new()
+        if found {
+            if has_cols {
+                for j in 0..rt.column_count() {
+                    if j < found_row.values.len() { new_vals.push(found_row.values[j].clone()) }
+                    else { new_vals.push(lealone.common.Value.Null) }
+                }
+                for j in 0..target.len() {
+                    new_vals[target[j]] = vals[target[j]].clone()
+                }
+            } else {
+                for j in 0..vals.len() { new_vals.push(vals[j].clone()) }
+            }
+        } else {
+            for j in 0..vals.len() { new_vals.push(vals[j].clone()) }
+        }
+        for c in 0..rt.column_count() {
+            let col = rt.columns[c].clone()
+            if new_vals[c].is_null() && !col.nullable && !col.auto_increment {
+                fail lealone.common.constraint("NOT NULL constraint failed: ${col.name}")
+            }
+        }
+        let new_row = lealone.db.Row.new(new_vals)
+        let _ = try {
+            check_row_constraints(rt.clone(), new_row.clone(), tchecks.clone())?
+            check_fk_row(db, s.tx, rt.clone(), new_row.clone())?
+            if found {
+                let old_pk = lealone.db.primary_key_value(rt.clone(), found_row.clone())?
+                let _ = db.delete(mut s.tx, tid, old_pk)?
+                db.insert(mut s.tx, tid, new_row.clone())?
+                fire_triggers(mut db, mut s, table.clone(), "UPDATE".clone(), Option.Some(found_row.clone()), Option.Some(new_row.clone()))?
+            } else {
+                db.insert(mut s.tx, tid, new_row.clone())?
+                fire_triggers(mut db, mut s, table.clone(), "INSERT".clone(), Option.None, Option.Some(new_row.clone()))?
+            }
+        } catch {
+            err => {
+                if s.auto_commit { db.rollback_session(mut s) }
+                fail err
+            },
+        }
+        changes += 1u64
+    }
+    if s.auto_commit { db.commit_session(mut s)? }
+    QueryResult { columns: Vec.new(), rows: Vec.new(), column_types: Vec.new(), changes }
+}

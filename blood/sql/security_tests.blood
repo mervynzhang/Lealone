@@ -1,0 +1,310 @@
+namespace lealone.sql.tests;
+
+priv fn sec_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "CREATE USER GRANT REVOKE EXECUTE SERVICE rights" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sec1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE SERVICE IF NOT EXISTS test_service (test(name VARCHAR) VARCHAR)")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS zhh PASSWORD 'zhh'")?
+        assert db.user_count() == 1u64
+        let bad_login = try {
+            let _ = db.login_session("zhh".clone(), "wrong".clone())?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_login
+        let su = db.login_session("zhh".clone(), "zhh".clone())?
+        let denied = try {
+            lealone.sql.execute(mut db, mut su, "EXECUTE SERVICE test_service test('zhh')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied
+        lealone.sql.execute(mut db, mut s, "GRANT EXECUTE ON SERVICE test_service TO zhh")?
+        let r = lealone.sql.execute(mut db, mut su, "EXECUTE SERVICE test_service test('zhh')")?
+        assert sec_text(r, 0u64, 0u64) == "zhh"
+        lealone.sql.execute(mut db, mut s, "REVOKE EXECUTE ON SERVICE test_service FROM zhh")?
+        let denied2 = try {
+            lealone.sql.execute(mut db, mut su, "EXECUTE SERVICE test_service test('zhh')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied2
+        db.close_session(mut su)
+        lealone.sql.execute(mut db, mut s, "CREATE USER admin2 PASSWORD 'pw' ADMIN")?
+        let sa = db.login_session("admin2".clone(), "pw".clone())?
+        let ra = lealone.sql.execute(mut db, mut sa, "EXECUTE SERVICE test_service test('ok')")?
+        assert sec_text(ra, 0u64, 0u64) == "ok"
+        db.close_session(mut sa)
+        lealone.sql.execute(mut db, mut s, "DROP USER zhh")?
+        lealone.sql.execute(mut db, mut s, "DROP USER IF EXISTS zhh")?
+        assert db.user_count() == 1u64
+        db.close()
+    }
+}
+
+test "user grant service survive persistent reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-sec-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("secdb", cfg.clone())?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE SERVICE ps (echo(v VARCHAR) VARCHAR)")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER u1 PASSWORD 'p1'")?
+        lealone.sql.execute(mut db, mut s, "GRANT EXECUTE ON SERVICE ps TO u1")?
+        db.close()
+        let db2 = lealone.db.Database.open_persistent("secdb", cfg)?
+        assert db2.user_count() == 1u64 && db2.grant_count() == 1u64
+        let su = db2.login_session("u1".clone(), "p1".clone())?
+        let r = lealone.sql.execute(mut db2, mut su, "EXECUTE SERVICE ps echo('persist')")?
+        assert sec_text(r, 0u64, 0u64) == "persist"
+        db2.close_session(mut su)
+        db2.close()
+    }
+}
+
+test "table-level GRANT REVOKE and ALL privilege enforcement" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sec2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE docs (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO docs VALUES (1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER reader PASSWORD 'pw'")?
+        let su = db.login_session("reader".clone(), "pw".clone())?
+        let denied_sel = try {
+            lealone.sql.execute(mut db, mut su, "SELECT * FROM docs")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_sel
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON TABLE docs TO reader")?
+        let r = lealone.sql.execute(mut db, mut su, "SELECT v FROM docs WHERE id = 1")?
+        assert sec_text(r, 0u64, 0u64) == "a"
+        let denied_ins = try {
+            lealone.sql.execute(mut db, mut su, "INSERT INTO docs VALUES (2, 'b')")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_ins
+        lealone.sql.execute(mut db, mut s, "GRANT ALL ON TABLE docs TO reader")?
+        lealone.sql.execute(mut db, mut su, "INSERT INTO docs VALUES (2, 'b')")?
+        lealone.sql.execute(mut db, mut su, "UPDATE docs SET v = 'c' WHERE id = 2")?
+        let r2 = lealone.sql.execute(mut db, mut su, "SELECT v FROM docs WHERE id = 2")?
+        assert sec_text(r2, 0u64, 0u64) == "c"
+        lealone.sql.execute(mut db, mut su, "DELETE FROM docs WHERE id = 2")?
+        lealone.sql.execute(mut db, mut s, "REVOKE ALL ON TABLE docs FROM reader")?
+        let denied_after = try {
+            lealone.sql.execute(mut db, mut su, "SELECT * FROM docs")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_after
+        db.close_session(mut su)
+        db.close()
+    }
+}
+
+test "column-level SELECT grants and view privileges" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sec3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE docs (id INT PRIMARY KEY, v TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO docs VALUES (1, 'a')")?
+        lealone.sql.execute(mut db, mut s, "CREATE VIEW dv AS SELECT id, v FROM docs")?
+        lealone.sql.execute(mut db, mut s, "CREATE USER colu PASSWORD 'pw'")?
+        let su = db.login_session("colu".clone(), "pw".clone())?
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT(v) ON TABLE docs TO colu")?
+        let ok = lealone.sql.execute(mut db, mut su, "SELECT v FROM docs WHERE id = 1")?
+        assert sec_text(ok, 0u64, 0u64) == "a"
+        let denied_id = try {
+            lealone.sql.execute(mut db, mut su, "SELECT id FROM docs")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_id
+        let denied_star = try {
+            lealone.sql.execute(mut db, mut su, "SELECT * FROM docs")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_star
+        let denied_view = try {
+            lealone.sql.execute(mut db, mut su, "SELECT v FROM dv")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_view
+        lealone.sql.execute(mut db, mut s, "GRANT SELECT ON VIEW dv TO colu")?
+        let view_ok = lealone.sql.execute(mut db, mut su, "SELECT v FROM dv")?
+        assert sec_text(view_ok, 0u64, 0u64) == "a"
+        lealone.sql.execute(mut db, mut s, "REVOKE SELECT ON VIEW dv FROM colu")?
+        let denied_view2 = try {
+            lealone.sql.execute(mut db, mut su, "SELECT v FROM dv")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_view2
+        lealone.sql.execute(mut db, mut s, "REVOKE SELECT ON TABLE docs FROM colu")?
+        let denied_col = try {
+            lealone.sql.execute(mut db, mut su, "SELECT v FROM docs")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert denied_col
+        db.close_session(mut su)
+        db.close()
+    }
+}
+
+test "UserTest create alter admin schema ownership and drop users" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("user_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS sa1 COMMENT IS 'a amdin user' PASSWORD 'abc' ADMIN")?
+        assert db.find_user("sa1".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS sa2 COMMENT 'a amdin user with salt' SALT X'123456' HASH X'78' ADMIN")?
+        assert db.find_user("sa2".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS sa3 IDENTIFIED BY abc")?
+        assert db.find_user("sa3".clone()) is .Some(_)
+        let syntax_err = try {
+            lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS sa3 PASWORD 'abc'")?
+            false
+        } catch {
+            lealone.common.DbError.Syntax { .. } => true,
+            _ => ?,
+        }
+        assert syntax_err
+        lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS sa1 PASSWORD 'abc'")?
+        let dup_user = try {
+            lealone.sql.execute(mut db, mut s, "CREATE USER sa1 PASSWORD 'abc'")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_user
+        lealone.sql.execute(mut db, mut s, "CREATE ROLE IF NOT EXISTS role1")?
+        let role_conflict = try {
+            lealone.sql.execute(mut db, mut s, "CREATE USER IF NOT EXISTS role1 PASSWORD 'abc'")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert role_conflict
+        lealone.sql.execute(mut db, mut s, "DROP ROLE IF EXISTS role1")?
+
+        lealone.sql.execute(mut db, mut s, "ALTER USER sa1 SET PASSWORD 'abc123'")?
+        lealone.sql.execute(mut db, mut s, "ALTER USER sa2 SET SALT X'12345678' HASH X'7890'")?
+        lealone.sql.execute(mut db, mut s, "ALTER USER sa3 RENAME TO sa33")?
+        assert db.find_user("sa33".clone()) is .Some(_)
+        let dup_rename = try {
+            lealone.sql.execute(mut db, mut s, "ALTER USER sa33 RENAME TO sa2")?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup_rename
+        lealone.sql.execute(mut db, mut s, "ALTER USER sa33 ADMIN true")?
+        match db.find_user("sa33".clone()) {
+            .Some(u) => assert u.admin,
+            .None => assert false,
+        }
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS UserTest_schema1 AUTHORIZATION sa33")?
+        let cannot_demote = try {
+            lealone.sql.execute(mut db, mut s, "ALTER USER sa33 ADMIN false")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert cannot_demote
+        lealone.sql.execute(mut db, mut s, "DROP SCHEMA IF EXISTS UserTest_schema1")?
+        lealone.sql.execute(mut db, mut s, "ALTER USER sa33 ADMIN false")?
+        match db.find_user("sa33".clone()) {
+            .Some(u) => assert !u.admin,
+            .None => assert false,
+        }
+        lealone.sql.execute(mut db, mut s, "ALTER USER ROOT RENAME TO new_root")?
+        assert db.find_user("ROOT".clone()) is .None
+        assert db.find_user("new_root".clone()) is .Some(_)
+        lealone.sql.execute(mut db, mut s, "ALTER USER new_root RENAME TO ROOT")?
+
+        lealone.sql.execute(mut db, mut s, "DROP USER sa33")?
+        assert db.find_user("sa33".clone()) is .None
+        let missing_user = try {
+            lealone.sql.execute(mut db, mut s, "DROP USER UserTest_Not_Exists_User")?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing_user
+        lealone.sql.execute(mut db, mut s, "CREATE SCHEMA IF NOT EXISTS UserTest_schema2 AUTHORIZATION sa2")?
+        let cannot_drop = try {
+            lealone.sql.execute(mut db, mut s, "DROP USER sa2")?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert cannot_drop
+        lealone.sql.execute(mut db, mut s, "DROP SCHEMA IF EXISTS UserTest_schema2")?
+        lealone.sql.execute(mut db, mut s, "DROP USER sa2")?
+        assert db.find_user("sa2".clone()) is .None
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "WrongPasswordTest wrong user and password retries default root" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("lealone", lealone.common.default_config())
+        let bad_user = try {
+            let _ = db.login_session("xxx".clone(), "".clone())?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_user
+        let bad_pw = try {
+            let _ = db.login_session("root".clone(), "yyy".clone())?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad_pw
+        let ok = db.login_session("root".clone(), "".clone())?
+        db.close_session(mut ok)
+        db.close()
+    }
+}

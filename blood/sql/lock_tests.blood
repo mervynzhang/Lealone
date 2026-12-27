@@ -1,0 +1,155 @@
+namespace lealone.sql.tests;
+
+priv fn lk_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+test "concurrent TRUNCATE and inserts across scheduler sessions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("tbl_lock1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let in2 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let s2 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(2u64, h, in2)
+            }
+            let _ = lk_ok(mt_try_submit(in0, "SET DEFAULT_LOCK_TIMEOUT 2000"))
+            let _ = lk_ok(mt_try_submit(in0, "DROP TABLE IF EXISTS TableLockTest"))
+            let _ = lk_ok(mt_try_submit(in0, "CREATE TABLE IF NOT EXISTS TableLockTest(id int, f1 int)"))
+            let _ = lk_ok(mt_try_submit(in0, "INSERT INTO TableLockTest(id, f1) VALUES(1, 2)"))
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sid2 = try { lealone.server.open_session(in2)? } catch { err => { let _ = err; 0u64 } }
+            let _ = mt_try_exec(in0, sid0, "SET AUTOCOMMIT false")
+            let _ = mt_try_exec(in1, sid1, "SET AUTOCOMMIT false")
+            let _ = mt_try_exec(in2, sid2, "SET AUTOCOMMIT false")
+            let w0 = fork {
+                let r1 = mt_try_exec(in0, sid0, "TRUNCATE TABLE TableLockTest")
+                match r1 {
+                    .Ok { .. } => match mt_try_exec(in0, sid0, "COMMIT") { .Ok { .. } => "".clone(), .Error { msg } => "c0:${msg}".clone() },
+                    .Error { msg } => "t0:${msg}".clone(),
+                }
+            }
+            let w1 = fork {
+                let r1 = mt_try_exec(in1, sid1, "INSERT INTO TableLockTest(id, f1) VALUES(2, 3)")
+                match r1 {
+                    .Ok { .. } => match mt_try_exec(in1, sid1, "COMMIT") { .Ok { .. } => "".clone(), .Error { msg } => "c1:${msg}".clone() },
+                    .Error { msg } => "i1:${msg}".clone(),
+                }
+            }
+            let w2 = fork {
+                let r1 = mt_try_exec(in2, sid2, "INSERT INTO TableLockTest(id, f1) VALUES(3, 4)")
+                match r1 {
+                    .Ok { .. } => match mt_try_exec(in2, sid2, "COMMIT") { .Ok { .. } => "".clone(), .Error { msg } => "c2:${msg}".clone() },
+                    .Error { msg } => "i2:${msg}".clone(),
+                }
+            }
+            let b0m = w0.join_ok()
+            let b1m = w1.join_ok()
+            let b2m = w2.join_ok()
+            let b0 = b0m.len() == 0u64
+            let b1 = b1m.len() == 0u64
+            let b2 = b2m.len() == 0u64
+            assert b0m == ""
+            assert b1m == ""
+            assert b2m == ""
+            let sel_ok = match mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM TableLockTest") {
+                .Ok { .. } => true,
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            mt_shutdown(in2)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            let h2 = s2.join_ok()
+            b0 && b1 && b2 && sel_ok && h0 >= 1u64 && h1 >= 1u64 && h2 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in2, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "concurrent CREATE TABLE IF NOT EXISTS with auto and manual commit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("dbobj_lock1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let _ = mt_try_exec(in0, sid0, "SET LOCK_TIMEOUT 200000")
+            let _ = mt_try_exec(in1, sid1, "SET LOCK_TIMEOUT 200000")
+            // auto-commit true phase
+            let a0 = fork {
+                let a = lk_ok(mt_try_exec(in0, sid0, "CREATE TABLE IF NOT EXISTS DbObjectLockTest(id int, name varchar(500))"))
+                a
+            }
+            let a1 = fork {
+                let a = lk_ok(mt_try_exec(in1, sid1, "CREATE TABLE IF NOT EXISTS DbObjectLockTest(id int, name varchar(500))"))
+                a
+            }
+            let ba0 = a0.join_ok()
+            let ba1 = a1.join_ok()
+            // auto-commit false phase
+            let _ = mt_try_exec(in0, sid0, "SET AUTOCOMMIT false")
+            let _ = mt_try_exec(in1, sid1, "SET AUTOCOMMIT false")
+            let b0 = fork {
+                let a = lk_ok(mt_try_exec(in0, sid0, "CREATE TABLE IF NOT EXISTS DbObjectLockTest(id int, name varchar(500))"))
+                let b = lk_ok(mt_try_exec(in0, sid0, "COMMIT"))
+                a && b
+            }
+            let b1 = fork {
+                let a = lk_ok(mt_try_exec(in1, sid1, "CREATE TABLE IF NOT EXISTS DbObjectLockTest(id int, name varchar(500))"))
+                let b = lk_ok(mt_try_exec(in1, sid1, "COMMIT"))
+                a && b
+            }
+            let bb0 = b0.join_ok()
+            let bb1 = b1.join_ok()
+            let table_ok = match mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM DbObjectLockTest") {
+                .Ok { .. } => true,
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            ba0 && ba1 && bb0 && bb1 && table_ok && h0 >= 1u64 && h1 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

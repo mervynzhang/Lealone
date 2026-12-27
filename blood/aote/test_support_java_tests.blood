@@ -1,0 +1,22 @@
+namespace lealone.aote.tests;
+
+test "AoteTestBase default config transaction engine and storage helpers" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let cfg = lealone.aote.AoteTestBase.default_config("/tmp/opencode/blood-aote-base".clone())
+        assert cfg.base_dir == "/tmp/opencode/blood-aote-base"
+        assert cfg.log_sync_type == lealone.aote.AoteTestBase.default_log_sync_type()
+        assert cfg.log_sync_type == "periodic"
+        let te = lealone.aote.AoteTestBase.get_transaction_engine(cfg.clone())
+        assert te.scheduler_count == 1u64
+        let map = te.open_map("AoteBaseMap".clone())
+        let tx = te.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        tx.put(map, lealone.common.int(1i64), lealone.common.text("v"))?
+        te.commit(mut tx)?
+        assert te.storage_len(map)? == 1u64
+        let st = lealone.aote.AoteTestBase.get_storage(cfg)
+        assert !st.closed
+        let mid = lealone.aose.AOStorage.open_map(mut st, "AoteBaseStorageMap".clone())
+        assert lealone.aose.AOStorage.has_map(st, "AoteBaseStorageMap".clone())
+        let _ = mid
+    }
+}

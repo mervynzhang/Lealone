@@ -1,0 +1,18 @@
+/// Blood equivalents of AoteTestBase config/engine/storage helpers.
+namespace lealone.aote;
+
+pub fn AoteTestBase.default_config(base_dir: str) -> lealone.common.Config {
+    lealone.common.default_config().with_base_dir(base_dir).with_log_sync_type("periodic")
+}
+
+pub fn AoteTestBase.default_log_sync_type() -> str {
+    "periodic".clone()
+}
+
+pub fn AoteTestBase.get_transaction_engine(config: lealone.common.Config) -> AOTransactionEngine {
+    AOTransactionEngine.new(config)
+}
+
+pub fn AoteTestBase.get_storage(config: lealone.common.Config) -> lealone.aose.AOStorage {
+    lealone.aose.AOStorage.new(config)
+}

@@ -1,0 +1,327 @@
+/// JDBC-style connection URL parsing, JdbcDriver async results and shared-connection slots.
+namespace lealone.client;
+
+fn cd_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn cd_ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn cd_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn cd_parse_u64(s: str) -> u64 {
+    let v = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            v = v * 10u64 + (b.to_i64() - 48i64).to_u64()
+        }
+    }
+    v
+}
+
+fn cd_last_segment(path: str) -> str {
+    let last_slash = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = i + 1u64 }
+    }
+    if last_slash >= path.len() { return "".clone() }
+    cd_slice(path.clone(), last_slash, path.len())
+}
+
+pub fn ConnectionSetting.IS_SHARED() -> str { "IS_SHARED".clone() }
+pub fn ConnectionSetting.MAX_SHARED_SIZE() -> str { "MAX_SHARED_SIZE".clone() }
+
+@derive(std.Eq, std.Show)
+pub struct JdbcConnection {
+    pub url: str,
+    pub db_name: str,
+    pub user: str,
+    pub password: str,
+    pub shared: bool,
+    pub max_shared_size: u64,
+    pub trace_level: u64,
+    pub persistent: bool,
+    pub slot: u64,
+    pub closed: bool,
+    pub transaction_isolation: i64,
+    pub network_timeout: i64,
+    pub schema_name: str,
+    pub auto_commit: bool,
+}
+
+pub fn JdbcConnection.is_shared(c: JdbcConnection) -> bool {
+    c.shared
+}
+
+pub fn JdbcConnection.slot(c: JdbcConnection) -> u64 {
+    c.slot
+}
+
+pub fn JdbcConnection.is_closed(c: JdbcConnection) -> bool {
+    c.closed
+}
+
+pub fn JdbcConnection.close(mut c: JdbcConnection) -> () {
+    c.closed = true
+}
+
+pub fn JdbcConnection.get_transaction_isolation(c: JdbcConnection) -> i64 {
+    c.transaction_isolation
+}
+
+pub fn JdbcConnection.set_transaction_isolation(mut c: JdbcConnection, level: i64) -> bool {
+    if !(level == 1i64 || level == 2i64 || level == 4i64 || level == 8i64) { return false }
+    c.transaction_isolation = level
+    true
+}
+
+pub fn JdbcConnection.get_network_timeout(c: JdbcConnection) -> i64 {
+    c.network_timeout
+}
+
+pub fn JdbcConnection.set_network_timeout(mut c: JdbcConnection, ms: i64) -> bool {
+    if ms < 0i64 { return false }
+    c.network_timeout = ms
+    true
+}
+
+pub fn JdbcConnection.get_schema(c: JdbcConnection) -> str {
+    c.schema_name.clone()
+}
+
+pub fn JdbcConnection.set_schema(mut c: JdbcConnection, schema: str) -> () {
+    c.schema_name = schema.clone()
+}
+
+pub fn JdbcConnection.get_auto_commit(c: JdbcConnection) -> bool {
+    c.auto_commit
+}
+
+pub fn JdbcConnection.set_auto_commit(mut c: JdbcConnection, enabled: bool) -> () {
+    c.auto_commit = enabled
+}
+
+pub fn JdbcConnection.commit_async(c: JdbcConnection) -> lealone.common.AsyncResult<u64, lealone.common.DbError> {
+    if c.closed {
+        lealone.common.AsyncResult.fail<u64, lealone.common.DbError>(lealone.common.DbError.Closed)
+    } else {
+        lealone.common.AsyncResult.ok<u64, lealone.common.DbError>(1u64)
+    }
+}
+
+pub fn JdbcConnection.rollback_async(c: JdbcConnection) -> lealone.common.AsyncResult<u64, lealone.common.DbError> {
+    if c.closed {
+        lealone.common.AsyncResult.fail<u64, lealone.common.DbError>(lealone.common.DbError.Closed)
+    } else {
+        lealone.common.AsyncResult.ok<u64, lealone.common.DbError>(0u64)
+    }
+}
+
+pub struct JdbcDriver {
+    pub registered: bool,
+}
+
+pub fn JdbcDriver.register() -> () {
+    ()
+}
+
+pub fn JdbcDriver.parse_url(url: str) -> JdbcConnection fails { lealone.common.DbError } {
+    let prefix = "jdbc:lealone:"
+    if !cd_starts_with(url.clone(), prefix.clone()) {
+        fail lealone.common.general("invalid connection url: ${url}")
+    }
+    let rest = cd_slice(url.clone(), prefix.len(), url.len())
+    let qpos = 0u64
+    let has_q = false
+    for i in 0..rest.len() {
+        if !has_q && rest.byte(i) == '?' { qpos = i; has_q = true }
+    }
+    let base_rest = if has_q { cd_slice(rest.clone(), 0u64, qpos) } else { rest.clone() }
+    let query_rest = if has_q { cd_slice(rest.clone(), qpos + 1u64, rest.len()) } else { "".clone() }
+    let parts: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=base_rest.len() {
+        if i == base_rest.len() || base_rest.byte(i) == ';' {
+            parts.push(cd_slice(base_rest.clone(), start, i))
+            start = i + 1u64
+        }
+    }
+    if query_rest.len() > 0u64 {
+        let qstart = 0u64
+        for i in 0..=query_rest.len() {
+            if i == query_rest.len() || query_rest.byte(i) == '&' || query_rest.byte(i) == ';' {
+                parts.push(cd_slice(query_rest.clone(), qstart, i))
+                qstart = i + 1u64
+            }
+        }
+    }
+    if parts.len() == 0u64 || parts[0].len() == 0u64 {
+        fail lealone.common.general("missing database in connection url: ${url}")
+    }
+    let base = parts[0].clone()
+    let storage = if cd_starts_with(base.clone(), "embed:".clone()) {
+        cd_slice(base.clone(), 6u64, base.len())
+    } else if cd_starts_with(base.clone(), "tcp://".clone()) || cd_starts_with(base.clone(), "ssl://".clone()) {
+        base.clone()
+    } else {
+        base.clone()
+    }
+    if storage.len() == 0u64 {
+        fail lealone.common.general("missing database in connection url: ${url}")
+    }
+    let mut_conn = JdbcConnection {
+        url: url.clone(),
+        db_name: cd_last_segment(storage.clone()),
+        user: "root".clone(),
+        password: "".clone(),
+        shared: true,
+        max_shared_size: 10u64,
+        trace_level: 0u64,
+        persistent: true,
+        slot: 0u64,
+        closed: false,
+        transaction_isolation: 2i64,
+        network_timeout: 2147483647i64,
+        schema_name: "PUBLIC".clone(),
+        auto_commit: true,
+    }
+    for pi in 1..parts.len() {
+        let part = parts[pi].clone()
+        let eq = 0u64
+        let has_eq = false
+        for j in 0..part.len() {
+            if !has_eq && part.byte(j) == '=' { eq = j; has_eq = true }
+        }
+        if has_eq {
+            let key = cd_slice(part.clone(), 0u64, eq)
+            let val = cd_slice(part.clone(), eq + 1u64, part.len())
+            if cd_ci_eq(key.clone(), "user".clone()) {
+                mut_conn.user = val.clone()
+            } else if cd_ci_eq(key.clone(), "password".clone()) {
+                mut_conn.password = val.clone()
+            } else if cd_ci_eq(key.clone(), "IS_SHARED".clone()) {
+                if cd_ci_eq(val.clone(), "false".clone()) || val == "0" {
+                    mut_conn.shared = false
+                } else {
+                    mut_conn.shared = true
+                }
+            } else if cd_ci_eq(key.clone(), "MAX_SHARED_SIZE".clone()) {
+                mut_conn.max_shared_size = cd_parse_u64(val.clone())
+            } else if cd_ci_eq(key.clone(), "TRACE_LEVEL_FILE".clone()) || cd_ci_eq(key.clone(), "TRACE_LEVEL_SYSTEM_OUT".clone()) {
+                mut_conn.trace_level = cd_parse_u64(val.clone())
+            } else if cd_ci_eq(key.clone(), "PERSISTENT".clone()) {
+                mut_conn.persistent = !(cd_ci_eq(val.clone(), "false".clone()) || val == "0")
+            } else if cd_ci_eq(key.clone(), "NETWORK_TIMEOUT".clone()) {
+                let n = cd_parse_u64(val.clone()).to_i64()
+                if n >= 0i64 { mut_conn.network_timeout = n }
+            }
+        }
+    }
+    mut_conn
+}
+
+pub fn JdbcDriver.open(url: str) -> JdbcConnection fails { lealone.common.DbError } {
+    JdbcDriver.parse_url(url)?
+}
+
+pub fn JdbcDriver.try_open(url: str) -> Option<JdbcConnection> {
+    let res: Option<JdbcConnection> = try {
+        Option.Some(JdbcDriver.parse_url(url)?)
+    } catch {
+        _ => Option.None,
+    }
+    res
+}
+
+pub fn JdbcDriver.get_connection(url: str) -> lealone.common.AsyncResult<JdbcConnection, lealone.common.DbError> {
+    let res = try {
+        let c = JdbcDriver.parse_url(url.clone())?
+        lealone.common.AsyncResult.ok<JdbcConnection, lealone.common.DbError>(move c)
+    } catch {
+        err => lealone.common.AsyncResult.fail<JdbcConnection, lealone.common.DbError>(err),
+    }
+    res
+}
+
+pub struct LealoneClient {
+    pub next_slot: u64,
+    pub opened: u64,
+}
+
+pub fn LealoneClient.new() -> LealoneClient {
+    LealoneClient { next_slot: 0u64, opened: 0u64 }
+}
+
+pub fn LealoneClient.open(
+    mut client: LealoneClient,
+    url: str,
+) -> JdbcConnection fails { lealone.common.DbError } {
+    let mut_conn = JdbcDriver.parse_url(url.clone())?
+    if mut_conn.shared {
+        let cap = if mut_conn.max_shared_size > 0u64 { mut_conn.max_shared_size } else { 1u64 }
+        mut_conn.slot = client.next_slot % cap
+        client.next_slot += 1u64
+    } else {
+        mut_conn.slot = 0u64
+    }
+    client.opened += 1u64
+    mut_conn
+}
+
+pub fn LealoneClient.get_connection(
+    mut client: LealoneClient,
+    url: str,
+) -> lealone.common.AsyncResult<JdbcConnection, lealone.common.DbError> {
+    let res = try {
+        let c = LealoneClient.open(mut client, url.clone())?
+        lealone.common.AsyncResult.ok<JdbcConnection, lealone.common.DbError>(move c)
+    } catch {
+        err => lealone.common.AsyncResult.fail<JdbcConnection, lealone.common.DbError>(err),
+    }
+    res
+}
+
+pub fn JdbcConnection.database_major_version(c: JdbcConnection) -> i64 {
+    let _ = c
+    1i64
+}
+
+pub fn JdbcConnection.database_product_version(c: JdbcConnection) -> str {
+    let _ = c
+    "Lealone-Blood 0.1".clone()
+}
+
+pub fn JdbcConnection.create_clob(c: JdbcConnection) -> JdbcClob {
+    let _ = c
+    JdbcClob.new()
+}
+
+pub fn JdbcConnection.create_blob(c: JdbcConnection) -> JdbcBlob {
+    let _ = c
+    JdbcBlob.new()
+}
+
+pub fn JdbcConnection.get_catalogs(c: JdbcConnection) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if c.db_name.len() > 0u64 { out.push(c.db_name.clone()) } else { out.push("lealone".clone()) }
+    out
+}

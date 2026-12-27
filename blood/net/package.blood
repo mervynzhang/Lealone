@@ -1,0 +1,12 @@
+/// Lealone network layer, Blood core form: transfer streams, length-prefixed packets,
+/// blocking NetClient/NetServer and a Poll-based NetEventLoop.
+Package {
+    name: "net"
+    caps: [.Net, .Clock, .Scheduler]
+    test_caps: [.Net, .Clock, .Scheduler, .Stdio]
+    deps: [Dep { name: "common", caps: [], allow_ffi: true }]
+    batches: [
+        Batch { name: "net", include: ["net/*.blood"], exclude: ["net/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["net/*_tests.blood"] }
+    ]
+}

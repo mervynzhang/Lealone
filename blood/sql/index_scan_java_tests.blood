@@ -1,0 +1,118 @@
+namespace lealone.sql.tests;
+
+priv fn isj_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "IndexBuildingScanTest count during/after index build matches table scan" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("ibs_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "SET QUERY_CACHE_SIZE 0")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ibs_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ibs_t(id int primary key, v int)")?
+        // Equivalent bulk load of 60,000 rows with v = id % 1000.
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ibs_t SELECT X, X % 1000 FROM SYSTEM_RANGE(1, 60000)")?
+        // Model the Java scheduler-managed IndexRebuilder window explicitly:
+        // CREATE INDEX registers the index as building and a scheduler-like
+        // periodic task (here manual advance_index_builds calls) backfills it.
+        db.scheduler_index_task = true
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX ibs_t_v_idx ON ibs_t(v)")?
+        let building_after_create = match db.find_index("ibs_t_v_idx".clone()) {
+            Option.Some(idx) => idx.building && idx.build_last_key is .None,
+            Option.None => false,
+        }
+        assert building_after_create
+        let saw_building_query = false
+        for _ in 0..1500u64 {
+            match db.find_index("ibs_t_v_idx".clone()) {
+                Option.Some(idx) => if idx.building { saw_building_query = true },
+                Option.None => {},
+            }
+            let r = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ibs_t WHERE v = 7")?
+            assert r.rows.len() == 1u64 && isj_text(r, 0u64, 0u64) == "60"
+            // Periodic IndexRebuilder tick (8192 rows per tick).
+            lealone.db.Database.advance_index_builds(mut db, 8192u64)?
+        }
+        assert saw_building_query
+        let built_at_end = match db.find_index("ibs_t_v_idx".clone()) {
+            Option.Some(idx) => !idx.building && idx.build_last_key is .None,
+            Option.None => false,
+        }
+        assert built_at_end
+        let scan = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ibs_t WHERE v + 0 = 7")?
+        assert scan.rows.len() == 1u64 && isj_text(scan, 0u64, 0u64) == "60"
+        // Direct non-scheduler mode has no cooperative fallback: CREATE INDEX
+        // completes the build synchronously before returning.
+        db.scheduler_index_task = false
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ibs_sync(id int primary key, v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO ibs_sync SELECT X, X % 10 FROM SYSTEM_RANGE(1, 100)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX ibs_sync_v_idx ON ibs_sync(v)")?
+        let sync_built = match db.find_index("ibs_sync_v_idx".clone()) {
+            Option.Some(idx) => !idx.building && idx.build_last_key is .None,
+            Option.None => false,
+        }
+        assert sync_built
+        let sync_cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM ibs_sync WHERE v = 7")?
+        assert sync_cnt.rows.len() == 1u64 && isj_text(sync_cnt, 0u64, 0u64) == "10"
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "SecondaryIndexLargeScanTest scan beyond row snapshot limit no missing or duplicate rows" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("sils_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "SET QUERY_CACHE_SIZE 0")?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS sils_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE sils_t(id int primary key, k int, pad varchar(100))")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO sils_t SELECT X, X % 1000, 'p'||X FROM SYSTEM_RANGE(1, 120000)")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX sils_t_k_idx ON sils_t(k)")?
+        let idx_ok = false
+        for _ in 0..300u64 {
+            let r = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM sils_t WHERE k = 7")?
+            if isj_text(r, 0u64, 0u64) == "120" { idx_ok = true; break }
+        }
+        assert idx_ok
+        let rows = lealone.sql.execute(mut db, mut s, "SELECT id FROM sils_t ORDER BY k, id")?
+        assert rows.rows.len() == 120000u64
+        let seen: Vec<bool> = Vec.with_capacity(120001u64)
+        for _ in 0..120001u64 { seen.push(false) }
+        let duplicated = false
+        for i in 0..rows.rows.len() {
+            let id = rows.rows[i].values[0u64].clone()
+            match id.as_i64() {
+                Option.Some(v) => {
+                    if v < 1i64 || v > 120000i64 { duplicated = true }
+                    else if seen[v.to_u64()] { duplicated = true }
+                    else { seen[v.to_u64()] = true }
+                },
+                Option.None => duplicated = true,
+            }
+        }
+        assert !duplicated
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "SecondaryIndexLargeScan enforces row snapshot dedupe ceiling" {
+    assert lealone.db.INDEX_ROW_SNAPSHOT_LIMIT == 100000u64
+    let snap = lealone.db.IndexRowSnapshot.new()
+    for i in 0..99999u64 {
+        assert !snap.seen(lealone.common.int(i.to_i64()))
+    }
+    assert snap.len() == 99999u64 && !snap.limit_reached
+    // Duplicate within the ceiling is detected without growing the cache.
+    assert snap.seen(lealone.common.int(7i64))
+    assert snap.len() == 99999u64 && !snap.limit_reached
+    assert !snap.seen(lealone.common.int(99999i64))
+    assert snap.len() == 100000u64 && !snap.limit_reached
+    // At/past the ceiling, new keys are not cached and dedupe is disabled so
+    // memory stays bounded while rows are still returned by scan callers.
+    assert !snap.seen(lealone.common.int(100000i64))
+    assert snap.limit_reached && snap.len() == 100000u64
+    assert !snap.seen(lealone.common.int(7i64))
+    assert snap.len() == 100000u64
+}

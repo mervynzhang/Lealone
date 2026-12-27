@@ -1,0 +1,206 @@
+/// AgentExecutor protocol: prompt building, response parsing (free text / SQL batch / tool calls)
+/// and SQL batch execution against a Blood database session.
+namespace lealone.agent;
+
+@derive(std.Eq, std.Show)
+pub enum AgentResponse {
+    FreeText { text: str },
+    SqlBatch { app_name: str, statements: Vec<str> },
+    ToolCalls { names: Vec<str>, class_name: str, code: str },
+}
+
+fn agent_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn agent_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn split_sql_statements(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == ';' {
+            let part = agent_trim(agent_slice(text.clone(), start, i))
+            if part.len() > 0u64 { out.push(part) }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn agent_split_names(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    for i in 0..=s.len() {
+        if i == s.len() || s.byte(i) == ',' {
+            let p = agent_trim(agent_slice(s.clone(), start, i))
+            if p.len() > 0u64 { out.push(p) }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn parse_agent_response(content: str) -> AgentResponse {
+    let c = agent_trim(content.clone())
+    if c.len() >= 2u64 && c.byte(0u64) == '0' && c.byte(1u64) == ':' {
+        return AgentResponse.FreeText { text: agent_trim(agent_slice(c.clone(), 2u64, c.len())) }
+    }
+    if c.len() >= 2u64 && c.byte(0u64) == '1' && c.byte(1u64) == ':' {
+        let rest = agent_trim(agent_slice(c.clone(), 2u64, c.len()))
+        for i in 0..rest.len() {
+            if rest.byte(i) == ':' {
+                let app_name = agent_trim(agent_slice(rest.clone(), 0u64, i))
+                let sql = agent_trim(agent_slice(rest.clone(), i + 1u64, rest.len()))
+                return AgentResponse.SqlBatch { app_name, statements: split_sql_statements(sql) }
+            }
+        }
+        return AgentResponse.FreeText { text: rest }
+    }
+    let c1 = 0u64
+    let found1 = false
+    for i in 0..c.len() {
+        if !found1 && c.byte(i) == ':' {
+            c1 = i
+            found1 = true
+        }
+    }
+    if found1 {
+        let mut_c2 = 0u64
+        let found2 = false
+        for i in (c1 + 1u64)..c.len() {
+            if !found2 && c.byte(i) == ':' {
+                mut_c2 = i
+                found2 = true
+            }
+        }
+        if found2 {
+            let names = agent_split_names(agent_slice(c.clone(), 0u64, c1))
+            let class_name = agent_trim(agent_slice(c.clone(), c1 + 1u64, mut_c2))
+            let code = agent_trim(agent_slice(c.clone(), mut_c2 + 1u64, c.len()))
+            return AgentResponse.ToolCalls { names, class_name, code }
+        }
+    }
+    AgentResponse.FreeText { text: c }
+}
+
+pub fn build_alter_prompt(user_prompt: str, tables: Vec<(str, str)>, services: Vec<(str, str)>) -> str {
+    let out = user_prompt.clone()
+    std.text.push(mut out, "\n\n以上是用户的需求，请根据需求修改下面的table和service，并生成新的 create table 和 create service 语句，每条 sql 语句以分号结束。\n")
+    if tables.len() > 0u64 {
+        std.text.push(mut out, "\n以下是已经存在的table：\n")
+        for i in 0..tables.len() {
+            std.text.push(mut out, "${tables[i].1};\n")
+        }
+    }
+    if services.len() > 0u64 {
+        std.text.push(mut out, "\n以下是已经存在的service：\n")
+        for i in 0..services.len() {
+            std.text.push(mut out, "${services[i].1};\n")
+        }
+    }
+    out
+}
+
+pub fn build_create_prompt(user_prompt: str, ext_services: Vec<(str, str)>) -> str {
+    let out = user_prompt.clone()
+    std.text.push(mut out, "\n\n以上是用户的需求，请从后面的服务列表中找出可能用到的服务，按以下格式回答:\n")
+    std.text.push(mut out, "1:<应用英文名>:<create table和create service语句>\n")
+    std.text.push(mut out, "以下是可用的服务(按name:comment):\n")
+    for i in 0..ext_services.len() {
+        std.text.push(mut out, "${ext_services[i].0}:${ext_services[i].1}\n")
+    }
+    let has_lealone = false
+    for i in 0..ext_services.len() {
+        if ext_services[i].0 == "lealone" { has_lealone = true }
+    }
+    if !has_lealone {
+        std.text.push(mut out, "lealone:氛围编程或开发企业应用\n")
+    }
+    out
+}
+
+pub struct AgentExecutor {
+    pub user_prompt: str,
+    pub prompt_mode: bool,
+    pub tables: Vec<(str, str)>,
+    pub services: Vec<(str, str)>,
+    pub ext_services: Vec<(str, str)>,
+    pub mock_response: str,
+}
+
+pub fn AgentExecutor.new(user_prompt: str) -> AgentExecutor {
+    AgentExecutor {
+        user_prompt: user_prompt.clone(),
+        prompt_mode: false,
+        tables: Vec.new(),
+        services: Vec.new(),
+        ext_services: Vec.new(),
+        mock_response: "".clone(),
+    }
+}
+
+pub fn AgentExecutor.add_table(e: AgentExecutor, name: str, create_sql: str) -> AgentExecutor {
+    let ts = e.tables.clone()
+    ts.push((name.clone(), create_sql.clone()))
+    AgentExecutor { user_prompt: e.user_prompt.clone(), prompt_mode: e.prompt_mode, tables: ts, services: e.services.clone(), ext_services: e.ext_services.clone(), mock_response: e.mock_response.clone() }
+}
+
+pub fn AgentExecutor.add_service(e: AgentExecutor, name: str, create_sql: str) -> AgentExecutor {
+    let ss = e.services.clone()
+    ss.push((name.clone(), create_sql.clone()))
+    AgentExecutor { user_prompt: e.user_prompt.clone(), prompt_mode: e.prompt_mode, tables: e.tables.clone(), services: ss, ext_services: e.ext_services.clone(), mock_response: e.mock_response.clone() }
+}
+
+pub fn AgentExecutor.add_external_service(e: AgentExecutor, name: str, comment: str) -> AgentExecutor {
+    let es = e.ext_services.clone()
+    es.push((name.clone(), comment.clone()))
+    AgentExecutor { user_prompt: e.user_prompt.clone(), prompt_mode: e.prompt_mode, tables: e.tables.clone(), services: e.services.clone(), ext_services: es, mock_response: e.mock_response.clone() }
+}
+
+pub fn AgentExecutor.set_prompt_mode(e: AgentExecutor, prompt_mode: bool) -> AgentExecutor {
+    AgentExecutor { user_prompt: e.user_prompt.clone(), prompt_mode, tables: e.tables.clone(), services: e.services.clone(), ext_services: e.ext_services.clone(), mock_response: e.mock_response.clone() }
+}
+
+pub fn AgentExecutor.set_mock_response(e: AgentExecutor, response: str) -> AgentExecutor {
+    AgentExecutor { user_prompt: e.user_prompt.clone(), prompt_mode: e.prompt_mode, tables: e.tables.clone(), services: e.services.clone(), ext_services: e.ext_services.clone(), mock_response: response.clone() }
+}
+
+pub fn AgentExecutor.build_prompt(e: AgentExecutor) -> str {
+    if e.tables.len() > 0u64 || e.services.len() > 0u64 {
+        build_alter_prompt(e.user_prompt.clone(), e.tables.clone(), e.services.clone())
+    } else {
+        build_create_prompt(e.user_prompt.clone(), e.ext_services.clone())
+    }
+}
+
+pub fn AgentExecutor.execute(
+    e: AgentExecutor,
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    if e.prompt_mode {
+        return AgentExecutor.build_prompt(e)
+    }
+    let content = e.mock_response.clone()
+    match parse_agent_response(content.clone()) {
+        AgentResponse.SqlBatch { app_name: _, statements } => {
+            for i in 0..statements.len() {
+                let _ = lealone.sql.execute(mut db, mut s, statements[i].clone())?
+            }
+        },
+        AgentResponse.FreeText { text } => return text,
+        AgentResponse.ToolCalls { names: _, class_name: _, code } => return code,
+    }
+    content
+}

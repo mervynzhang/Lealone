@@ -1,0 +1,41 @@
+namespace lealone.orm.tests;
+
+fn cg_has_cr(raw: Vec<u8>) -> bool {
+    for i in 0..raw.len() {
+        if raw[i] == 13u8 { return true }
+    }
+    false
+}
+
+test "ORM generated model file is deterministic LF-only and not rewritten when unchanged" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-orm-codegen-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let path = std.path.join(dir.clone(), "User.java".clone())
+        let props: Vec<lealone.orm.Property> = Vec.new()
+        props.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props.push(lealone.orm.Property.new("name".clone(), lealone.orm.ColumnKind.Text, false, true))
+        props.push(lealone.orm.Property.new("active".clone(), lealone.orm.ColumnKind.Bool, false, true))
+        let table = lealone.orm.ModelTable.new("User".clone(), props)
+        assert lealone.orm.OrmCodegen.write_model_file(path.clone(), table.clone())?
+        assert std.sys.Fs.exists(path.clone())?
+        let first_raw = std.sys.Fs.read(path.clone())?
+        assert !cg_has_cr(first_raw.clone())
+        let first = std.bytes.to_str(first_raw.view_of()) ?? ""
+        assert first.contains("public class User") && first.contains("public int id;")
+        assert first.contains("public String name;") && first.contains("public boolean active;")
+        // second call with unchanged model must not rewrite file
+        assert !lealone.orm.OrmCodegen.write_model_file(path.clone(), table.clone())?
+        let second_raw = std.sys.Fs.read(path.clone())?
+        assert std.bytes.eq(first_raw.view_of(), second_raw.view_of())
+        // changed model updates the file
+        let props2: Vec<lealone.orm.Property> = Vec.new()
+        props2.push(lealone.orm.Property.new("id".clone(), lealone.orm.ColumnKind.Int, true, false))
+        props2.push(lealone.orm.Property.new("email".clone(), lealone.orm.ColumnKind.Text, false, true))
+        let table2 = lealone.orm.ModelTable.new("User".clone(), props2)
+        assert lealone.orm.OrmCodegen.write_model_file(path.clone(), table2)?
+        let third = std.sys.Fs.read(path.clone())?
+        let third_txt = std.bytes.to_str(third.view_of()) ?? ""
+        assert third_txt.contains("public String email;") && !third_txt.contains("name;")
+    }
+}

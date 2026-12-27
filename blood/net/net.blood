@@ -1,0 +1,156 @@
+/// NetClient, NetServer and the poll-based NetEventLoop.
+namespace lealone.net;
+
+/// Reads exactly `need` bytes from `fd`, or `None` on clean EOF before any byte.
+fn recv_exact(fd: std.os.Fd, need: u64) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(need)
+    while buf.len() < need {
+        let got = std.sys.Net.recv_upto(fd, mut buf, need - buf.len())?
+        if got == 0u64 {
+            if buf.len() == 0u64 { return .None }
+            fail std.sys.io(std.sys.IoKind.Invalid, "unexpected EOF")
+        }
+    }
+    Option.Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub const MAX_FRAME_BYTES: u64 = 64u64 * 1024u64 * 1024u64;
+
+pub fn send_frame(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 4u64)
+    out.push_u32_le(payload.len.to_u32())
+    out.push_bytes(payload)
+    std.sys.Net.send(fd, out.view_of())?
+}
+
+pub fn recv_frame_limited(
+    fd: std.os.Fd,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    let head = match recv_exact(fd, 4u64)? {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let len = std.bytes.load_u32_le(head.view_of(), 0u64).to_u64()
+    if len > max_bytes { fail lealone.common.corrupt("frame exceeds maximum size") }
+    match recv_exact(fd, len)? {
+        .Some(payload) => .Some(payload),
+        .None => .None,
+    }
+}
+
+pub fn recv_frame(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    let maybe = recv_frame_limited(fd, MAX_FRAME_BYTES)?
+    maybe
+}
+
+pub linear struct NetClient {
+    pub fd: std.os.Fd,
+}
+
+pub fn NetClient.connect(port: u16) -> NetClient needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, Option.None)?
+    NetClient { fd }
+}
+
+pub fn NetClient.send(n: NetClient, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    send_frame(n.fd, payload)?
+}
+
+pub fn NetClient.recv(n: NetClient) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    recv_frame(n.fd)?
+}
+
+pub fn NetClient.send_request(n: NetClient, req: Request) needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = encode_request(req)
+    n.send(raw)?
+}
+
+pub fn NetClient.recv_request(n: NetClient) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    match n.recv()? {
+        .Some(payload) => .Some(decode_request(payload)?),
+        .None => .None,
+    }
+}
+
+pub fn NetClient.send_response(n: NetClient, resp: Response) needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = encode_response(resp)
+    n.send(raw)?
+}
+
+pub fn NetClient.recv_response(n: NetClient) -> Option<Response> needs { std.sys.Net } fails { std.sys.IoError, lealone.common.DbError } {
+    match n.recv()? {
+        .Some(payload) => .Some(decode_response(payload)?),
+        .None => .None,
+    }
+}
+
+pub fn NetClient.close(move c: NetClient) needs { std.sys.Net } {
+    let NetClient { fd } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub linear struct NetServer {
+    priv listener: std.os.Fd,
+    pub port: u16,
+}
+
+pub fn NetServer.listen(port: u16) -> NetServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let bound = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    NetServer { listener: fd, port: bound }
+}
+
+pub fn NetServer.accept(s: NetServer) -> NetClient needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(s.listener)?
+    NetClient { fd }
+}
+
+pub fn NetServer.close(move s: NetServer) needs { std.sys.Net } {
+    let NetServer { listener, port: _ } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Poller-backed event-loop shape. The blocking NetServer/NetClient above are enough for the
+/// first core; this keeps Lealone's NetEventLoop registration/wait vocabulary.
+pub struct NetEventLoop {
+    priv poller: std.sys.Poller,
+    pub waits: u64,
+}
+
+pub fn NetEventLoop.new() -> NetEventLoop needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    NetEventLoop { poller: p, waits: 0u64 }
+}
+
+pub fn NetEventLoop.register(
+    mut e: NetEventLoop,
+    fd: std.os.BorrowedFd,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut e.poller, fd, token, interest)?
+}
+
+pub fn NetEventLoop.wait(
+    mut e: NetEventLoop,
+    timeout_ns: Option<u64>,
+) -> Vec<std.sys.PollEvent> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let out: Vec<std.sys.PollEvent> = Vec.new()
+    e.waits += 1u64
+    let _ = std.sys.Poll.wait(mut e.poller, mut out, timeout_ns)?
+    out
+}
+
+pub fn NetEventLoop.close(mut e: NetEventLoop) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.close(mut e.poller)?
+}

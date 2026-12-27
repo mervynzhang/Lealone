@@ -1,0 +1,1656 @@
+/// Ordered BTree map for AOSE. The Blood `std.BTreeMap` provides the ordered node store;
+/// this type keeps Lealone's map metadata, cursor, serialized page/buff accounting,
+/// separate node-page metadata and BTreeGC two-tier page/buff release semantics.
+namespace lealone.aose;
+
+pub trait BTreePageValue {
+    fn bt_native(x: Self) -> NativeValue;
+    fn bt_value_memory(x: Self) -> u64;
+}
+
+impl BTreePageValue for i64 {
+    fn bt_native(x: i64) -> NativeValue { NativeValue.Long(x) }
+    fn bt_value_memory(x: i64) -> u64 { let _ = x; 24u64 }
+}
+
+impl BTreePageValue for str {
+    fn bt_native(x: str) -> NativeValue { NativeValue.Text(x.clone()) }
+    fn bt_value_memory(x: str) -> u64 { 16u64 + 2u64 * x.len() }
+}
+
+impl BTreePageValue for lealone.common.Value {
+    fn bt_native(x: lealone.common.Value) -> NativeValue {
+        match x {
+            lealone.common.Value.Null => NativeValue.Null,
+            lealone.common.Value.Bool(b) => NativeValue.Bool(b),
+            lealone.common.Value.Int(v) => NativeValue.Long(v),
+            lealone.common.Value.Real(f) => NativeValue.Double(f),
+            lealone.common.Value.Decimal { digits, scale } => NativeValue.Decimal { digits: digits.clone(), scale },
+            lealone.common.Value.Text(t) => NativeValue.Text(t.clone()),
+            lealone.common.Value.Bytes(b) => NativeValue.Bytes(b.clone()),
+            lealone.common.Value.Enum { ordinal, .. } => NativeValue.Enum(ordinal),
+            lealone.common.Value.Array(items) => {
+                let arr: Vec<NativeValue> = Vec.with_capacity(items.len())
+                for i in 0..items.len() { arr.push(BTreePageValue.bt_native(items[i].clone())) }
+                NativeValue.Array(arr)
+            },
+        }
+    }
+    fn bt_value_memory(x: lealone.common.Value) -> u64 {
+        match x {
+            lealone.common.Value.Null => 0u64,
+            lealone.common.Value.Bool(_) => 16u64,
+            lealone.common.Value.Int(_) => 24u64,
+            lealone.common.Value.Real(_) => 24u64,
+            lealone.common.Value.Decimal { digits, .. } => 24u64 + 2u64 * digits.len(),
+            lealone.common.Value.Text(t) => 16u64 + 2u64 * t.len(),
+            lealone.common.Value.Bytes(b) => 20u64 + b.len(),
+            lealone.common.Value.Enum { .. } => 24u64,
+            lealone.common.Value.Array(items) => {
+                let mem = 24u64
+                for i in 0..items.len() {
+                    mem += BTreePageValue.bt_value_memory(items[i].clone()) + 8u64
+                }
+                mem
+            },
+        }
+    }
+}
+
+pub struct BTreePage<K> {
+    pub count: u64,
+    pub last_key: Option<K>,
+    /// Shared atomic PageInfo/PageReference/SchedulerLock state (page/buff/pos/
+    /// version/lock/hits/lastTime/memory), the same model as Java PageReference.
+    pub pref: BTreePageReference,
+    pub wait_queue: BTreeWaitQueue,
+}
+
+pub struct BTreeNode<K> {
+    pub level: u64,
+    pub first_child: u64,
+    pub child_count: u64,
+    pub child_is_leaf: bool,
+    pub keys: Vec<K>,
+    pub last_key: Option<K>,
+    pub pref: BTreePageReference,
+    pub wait_queue: BTreeWaitQueue,
+}
+
+fn bt_new_leaf_page<K>(count: u64, move last_key: Option<K>, page_mem: u64, buff_mem: u64) -> BTreePage<K> {
+    BTreePage<K> {
+        count,
+        last_key,
+        pref: BTreePageReference.new_with_state(page_mem, buff_mem, true, false, 0u64),
+        wait_queue: BTreeWaitQueue.new(),
+    }
+}
+
+fn bt_new_node_page<K>(
+    level: u64,
+    first_child: u64,
+    child_count: u64,
+    child_is_leaf: bool,
+    move keys: Vec<K>,
+    move last_key: Option<K>,
+    page_mem: u64,
+    buff_mem: u64,
+) -> BTreeNode<K> {
+    BTreeNode<K> {
+        level,
+        first_child,
+        child_count,
+        child_is_leaf,
+        keys,
+        last_key,
+        pref: BTreePageReference.new_with_state(page_mem, buff_mem, true, false, 0u64),
+        wait_queue: BTreeWaitQueue.new(),
+    }
+}
+
+pub struct BTreeMap<K, V> {
+    pub name: str,
+    pub generation: u64,
+    pub max_key: Option<K>,
+    pub closed: bool,
+    /// Per-map MemoryManager (Java BTreeGC.memoryManager): atomic max/
+    /// gcThreshold/used memory updated directly as page references change.
+    pub memory_manager: BTreeGlobalMemoryManager,
+    /// Real serialized page byte budget (analogous to Java BTreeStorage pageSize).
+    pub page_size: u64,
+    /// Wall-clock millisecond timestamp of the last GC collection.
+    pub last_gc_time: u64,
+    pub resident_pages: u64,
+    pub dirty_pages: u64,
+    pub page_loads: u64,
+    pub page_hits: u64,
+    pub page_writes: u64,
+    pub resident_nodes: u64,
+    pub dirty_nodes: u64,
+    pub node_loads: u64,
+    pub node_hits: u64,
+    pub node_writes: u64,
+    pub gc_calls: u64,
+    pub gc_count: u64,
+    pub full_gc_count: u64,
+    pub reclaimed_bytes: u64,
+    priv inner: std.BTreeMap<K, V>,
+    priv pages: Vec<BTreePage<K>>,
+    priv nodes: Vec<BTreeNode<K>>,
+    priv pages_built: bool,
+}
+
+pub fn BTreeMap.new<K, V>(name: str) -> BTreeMap<K, V> {
+    BTreeMap.new_with_page_size<K, V>(name, 16_384u64)
+}
+
+pub fn BTreeMap.new_with_page_size<K, V>(name: str, page_size: u64) -> BTreeMap<K, V> {
+    BTreeMap<K, V> {
+        name: name.clone(),
+        generation: 0u64,
+        max_key: Option<K>.None,
+        closed: false,
+        memory_manager: BTreeGlobalMemoryManager.new(64u64 * 1024u64 * 1024u64),
+        page_size: if page_size == 0u64 { 16_384u64 } else { page_size },
+        last_gc_time: 0u64,
+        resident_pages: 0u64,
+        dirty_pages: 0u64,
+        page_loads: 0u64,
+        page_hits: 0u64,
+        page_writes: 0u64,
+        resident_nodes: 0u64,
+        dirty_nodes: 0u64,
+        node_loads: 0u64,
+        node_hits: 0u64,
+        node_writes: 0u64,
+        gc_calls: 0u64,
+        gc_count: 0u64,
+        full_gc_count: 0u64,
+        reclaimed_bytes: 0u64,
+        inner: std.BTreeMap.new<K, V>(),
+        pages: Vec.new(),
+        nodes: Vec.new(),
+        pages_built: false,
+    }
+}
+
+fn bt_key_bytes<K: BTreePageValue>(k: K) -> u64 {
+    native_value_encoded_len(BTreePageValue.bt_native(k))
+}
+
+fn bt_val_bytes<V: std.Clone + BTreePageValue>(v: V) -> u64 {
+    native_value_encoded_len(BTreePageValue.bt_native(v))
+}
+
+fn bt_key_mem<K: BTreePageValue>(k: K) -> u64 {
+    BTreePageValue.bt_value_memory(k)
+}
+
+fn bt_val_mem<V: std.Clone + BTreePageValue>(v: V) -> u64 {
+    BTreePageValue.bt_value_memory(v)
+}
+
+fn bt_leaf_metrics_from_parts(
+    key_bytes: u64,
+    val_bytes: u64,
+    entry_memory: u64,
+    count: u64,
+) -> (u64, u64) {
+    let page_memory = 144u64 + entry_memory
+    let buff_memory = 7u64 + native_varint_i32_len(count.to_i32()) + 1u64
+        + key_bytes + val_bytes + 4u64 + native_varint_i32_len(0i32)
+    (page_memory, buff_memory)
+}
+
+fn bt_node_metrics<K: std.Clone + BTreePageValue>(
+    keys: Vec<K>,
+    child_count: u64,
+    child_is_leaf: bool,
+) -> (u64, u64) {
+    let page_memory = 144u64 + child_count * 16u64
+    let key_bytes = 0u64
+    for i in 0..keys.len() {
+        page_memory += BTreePageValue.bt_value_memory(keys[i].clone())
+        key_bytes += bt_key_bytes(keys[i].clone())
+    }
+    let child_type_bytes = if child_is_leaf { child_count * 5u64 } else { child_count }
+    let buff_memory = 6u64 + native_varint_i32_len(keys.len().to_i32()) + 1u64
+        + child_count * 8u64 + child_type_bytes + key_bytes
+    (page_memory, buff_memory)
+}
+
+fn bt_leaf_entries<K: std.Ord + std.Clone, V: std.Clone>(
+    m: BTreeMap<K, V>,
+    idx: u64,
+) -> Vec<(K, V)> {
+    let out: Vec<(K, V)> = Vec.new()
+    if idx >= m.pages.len() { return out }
+    let lo: std.Bound<K> = if idx == 0u64 {
+        std.Bound.Unbounded
+    } else {
+        match m.pages[idx - 1u64].last_key.clone() {
+            Option.Some(k) => std.Bound.Excluded { value: k },
+            Option.None => std.Bound.Unbounded,
+        }
+    }
+    let hi: std.Bound<K> = if idx == m.pages.len() - 1u64 {
+        std.Bound.Unbounded
+    } else {
+        match m.pages[idx].last_key.clone() {
+            Option.Some(k) => std.Bound.Included { value: k },
+            Option.None => std.Bound.Unbounded,
+        }
+    }
+    std.BTreeMap.for_each_range(m.inner, lo, hi) { k, v =>
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+fn bt_recompute_leaf<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    idx: u64,
+) -> () {
+    if idx >= m.pages.len() { return }
+    let entries = bt_leaf_entries(m, idx)
+    if entries.len() == 0u64 { return }
+    let key_bytes = 0u64
+    let val_bytes = 0u64
+    let entry_memory = 0u64
+    for i in 0..entries.len() {
+        key_bytes += bt_key_bytes(entries[i].0.clone())
+        val_bytes += bt_val_bytes(entries[i].1.clone())
+        entry_memory += bt_key_mem(entries[i].0.clone()) + bt_val_mem(entries[i].1.clone())
+    }
+    let (pm, bm) = bt_leaf_metrics_from_parts(key_bytes, val_bytes, entry_memory, entries.len())
+    m.pages[idx].count = entries.len()
+    m.pages[idx].last_key = Option.Some(entries[entries.len() - 1u64].0.clone())
+    let before = BTreePageReference.used_memory(m.pages[idx].pref)
+    BTreePageReference.set_memories(m.pages[idx].pref, pm, bm)
+    let after = BTreePageReference.used_memory(m.pages[idx].pref)
+    bt_add_used_delta(mut m, before, after)
+}
+
+fn bt_rebuild_nodes<K: std.Clone + BTreePageValue, V>(mut m: BTreeMap<K, V>) -> () {
+    let before_nodes = bt_nodes_used_memory(m)
+    m.nodes.clear()
+    m.resident_nodes = 0u64
+    m.dirty_nodes = 0u64
+    m.node_loads = 0u64
+    m.node_hits = 0u64
+    if m.pages.len() <= 1u64 {
+        bt_add_used_delta(mut m, before_nodes, 0u64)
+        return ()
+    }
+    let prev_count = m.pages.len()
+    let prev_start = 0u64
+    let child_is_leaf = true
+    let level = 1u64
+    while prev_count > 1u64 {
+        let level_start = m.nodes.len()
+        let gstart = 0u64
+        while gstart < prev_count {
+            let group_keys: Vec<K> = Vec.new()
+            let gcount = 0u64
+            while gstart + gcount < prev_count {
+                let next_child = gstart + gcount
+                let cand: Vec<K> = group_keys.clone()
+                if gcount > 0u64 {
+                    let prev_child = next_child - 1u64
+                    let pkey: Option<K> = if child_is_leaf {
+                        m.pages[prev_child].last_key.clone()
+                    } else {
+                        m.nodes[prev_start + prev_child].last_key.clone()
+                    }
+                    match pkey {
+                        Option.Some(k) => cand.push(k),
+                        Option.None => {},
+                    }
+                }
+                let (_, cand_buff) = bt_node_metrics(cand, gcount + 1u64, child_is_leaf)
+                if gcount >= 2u64 && cand_buff > m.page_size { break }
+                if gcount > 0u64 {
+                    let prev_child = next_child - 1u64
+                    let pkey: Option<K> = if child_is_leaf {
+                        m.pages[prev_child].last_key.clone()
+                    } else {
+                        m.nodes[prev_start + prev_child].last_key.clone()
+                    }
+                    match pkey {
+                        Option.Some(k) => group_keys.push(k),
+                        Option.None => {},
+                    }
+                }
+                gcount += 1u64
+            }
+            let last_child_idx = gstart + gcount - 1u64
+            let node_last: Option<K> = if child_is_leaf {
+                m.pages[last_child_idx].last_key.clone()
+            } else {
+                m.nodes[prev_start + last_child_idx].last_key.clone()
+            }
+            let first_child = if child_is_leaf { gstart } else { prev_start + gstart }
+            let (pm, bm) = bt_node_metrics(group_keys.clone(), gcount, child_is_leaf)
+            m.nodes.push(bt_new_node_page<K>(
+                level, first_child, gcount, child_is_leaf, move group_keys, move node_last, pm, bm))
+            gstart += gcount
+        }
+        let produced = m.nodes.len() - level_start
+        if produced <= 1u64 { break }
+        prev_count = produced
+        prev_start = level_start
+        child_is_leaf = false
+        level += 1u64
+    }
+    m.resident_nodes = m.nodes.len()
+    m.dirty_nodes = m.nodes.len()
+    bt_add_used_delta(mut m, before_nodes, bt_nodes_used_memory(m))
+}
+
+fn bt_ensure_pages<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> () {
+    if m.pages_built { return () }
+    m.pages.clear()
+    m.nodes.clear()
+    m.resident_pages = 0u64
+    m.dirty_pages = 0u64
+    m.page_loads = 0u64
+    m.page_hits = 0u64
+    m.resident_nodes = 0u64
+    m.dirty_nodes = 0u64
+    m.node_loads = 0u64
+    m.node_hits = 0u64
+    let entries = std.BTreeMap.entries_cloned(m.inner)
+    let n = entries.len()
+    if n == 0u64 {
+        m.pages_built = true
+        return ()
+    }
+    let start = 0u64
+    let i = 0u64
+    let key_bytes = 0u64
+    let val_bytes = 0u64
+    let entry_memory = 0u64
+    while i < n {
+        let kb = bt_key_bytes(entries[i].0.clone())
+        let vb = bt_val_bytes(entries[i].1.clone())
+        let km = bt_key_mem(entries[i].0.clone())
+        let vm = bt_val_mem(entries[i].1.clone())
+        let new_count = i - start + 1u64
+        let (_, est_buff) = bt_leaf_metrics_from_parts(key_bytes + kb, val_bytes + vb, entry_memory + km + vm, new_count)
+        if i > start && est_buff > m.page_size {
+            let count = i - start
+            let (pm, bm) = bt_leaf_metrics_from_parts(key_bytes, val_bytes, entry_memory, count)
+            m.pages.push(bt_new_leaf_page<K>(
+                count, Option.Some(entries[i - 1u64].0.clone()), pm, bm))
+            start = i
+            key_bytes = 0u64
+            val_bytes = 0u64
+            entry_memory = 0u64
+        } else {
+            key_bytes += kb
+            val_bytes += vb
+            entry_memory += km + vm
+            i += 1u64
+        }
+    }
+    if start < n {
+        let count = n - start
+        let (pm, bm) = bt_leaf_metrics_from_parts(key_bytes, val_bytes, entry_memory, count)
+        m.pages.push(bt_new_leaf_page<K>(
+            count, Option.Some(entries[n - 1u64].0.clone()), pm, bm))
+    }
+    m.resident_pages = m.pages.len()
+    m.dirty_pages = m.pages.len()
+    m.page_loads = m.pages.len()
+    m.pages_built = true
+    bt_sync_used(mut m)
+    bt_rebuild_nodes(mut m)
+}
+
+fn bt_max_memory_bytes<K, V>(m: BTreeMap<K, V>) -> u64 {
+    BTreeGlobalMemoryManager.max_bytes(m.memory_manager)
+}
+
+fn bt_gc_threshold_bytes<K, V>(m: BTreeMap<K, V>) -> u64 {
+    BTreeGlobalMemoryManager.threshold(m.memory_manager)
+}
+
+fn bt_need_gc<K: std.Clone, V>(m: BTreeMap<K, V>) -> bool {
+    BTreeGlobalMemoryManager.need_gc(m.memory_manager)
+}
+
+fn bt_add_used_delta<K, V>(mut m: BTreeMap<K, V>, before: u64, after: u64) -> () {
+    if after > before {
+        let _ = BTreeGlobalMemoryManager.add(m.memory_manager, (after - before).to_i64())
+    } else if before > after {
+        let _ = BTreeGlobalMemoryManager.add(m.memory_manager, -(before - after).to_i64())
+    }
+}
+
+fn bt_find_page<K: std.Ord + std.Clone, V>(m: BTreeMap<K, V>, key: K) -> u64 {
+    if m.pages.len() == 0u64 { return 0u64 }
+    let last_idx = m.pages.len() - 1u64
+    let last_less = match m.pages[last_idx].last_key {
+        Option.Some(lk) => std.Ord.cmp(lk, key) is std.Ordering.Less,
+        Option.None => false,
+    }
+    if last_less { return last_idx }
+    let lo = 0u64
+    let hi = m.pages.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let is_less = match m.pages[mid].last_key {
+            Option.Some(lk) => std.Ord.cmp(lk, key) is std.Ordering.Less,
+            Option.None => false,
+        }
+        if is_less { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo >= m.pages.len() { m.pages.len() - 1u64 } else { lo }
+}
+
+fn bt_split_page<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    idx: u64,
+) -> bool {
+    if idx >= m.pages.len() || m.pages[idx].count <= 1u64 { return false }
+    if BTreePageReference.buff_memory_bytes(m.pages[idx].pref) <= m.page_size { return false }
+    let entries = bt_leaf_entries(m, idx)
+    if entries.len() <= 1u64 { return false }
+    let mid = entries.len() / 2u64
+    let lkb = 0u64
+    let lvb = 0u64
+    let lmem = 0u64
+    for i in 0..mid {
+        lkb += bt_key_bytes(entries[i].0.clone())
+        lvb += bt_val_bytes(entries[i].1.clone())
+        lmem += bt_key_mem(entries[i].0.clone()) + bt_val_mem(entries[i].1.clone())
+    }
+    let rkb = 0u64
+    let rvb = 0u64
+    let rmem = 0u64
+    for i in mid..entries.len() {
+        rkb += bt_key_bytes(entries[i].0.clone())
+        rvb += bt_val_bytes(entries[i].1.clone())
+        rmem += bt_key_mem(entries[i].0.clone()) + bt_val_mem(entries[i].1.clone())
+    }
+    let (lpm, lbm) = bt_leaf_metrics_from_parts(lkb, lvb, lmem, mid)
+    m.pages[idx].count = mid
+    m.pages[idx].last_key = Option.Some(entries[mid - 1u64].0.clone())
+    let left_before = BTreePageReference.used_memory(m.pages[idx].pref)
+    BTreePageReference.set_memories(m.pages[idx].pref, lpm, lbm)
+    let left_after = BTreePageReference.used_memory(m.pages[idx].pref)
+    bt_add_used_delta(mut m, left_before, left_after)
+    let rcount = entries.len() - mid
+    let (rpm, rbm) = bt_leaf_metrics_from_parts(rkb, rvb, rmem, rcount)
+    let np = bt_new_leaf_page<K>(
+        rcount, Option.Some(entries[entries.len() - 1u64].0.clone()), rpm, rbm)
+    let inserted = try {
+        m.pages.insert(idx + 1u64, move np)?
+        true
+    } catch { _ => false }
+    if inserted {
+        bt_add_used_delta(mut m, 0u64, BTreePageReference.used_memory(m.pages[idx + 1u64].pref))
+    }
+    m.resident_pages += 1u64
+    m.dirty_pages += 1u64
+    m.page_loads += 1u64
+    true
+}
+
+fn bt_now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+fn bt_bump_hits(h: u64) -> u64 {
+    if h >= 0x7fffffffu64 { 1u64 } else { h + 1u64 }
+}
+
+fn bt_page_access<K, V>(mut m: BTreeMap<K, V>, idx: u64) -> () {
+    if idx >= m.pages.len() { return }
+    let was_resident = BTreePageReference.page_resident(m.pages[idx].pref)
+    let before = BTreePageReference.used_memory(m.pages[idx].pref)
+    let _ = BTreePageReference.load_page(m.pages[idx].pref)
+    let after = BTreePageReference.used_memory(m.pages[idx].pref)
+    bt_add_used_delta(mut m, before, after)
+    if !was_resident {
+        m.resident_pages += 1u64
+        m.page_loads += 1u64
+    }
+}
+
+fn bt_node_access<K, V>(mut m: BTreeMap<K, V>, idx: u64) -> () {
+    if idx >= m.nodes.len() { return }
+    let was_resident = BTreePageReference.page_resident(m.nodes[idx].pref)
+    let before = BTreePageReference.used_memory(m.nodes[idx].pref)
+    let _ = BTreePageReference.load_page(m.nodes[idx].pref)
+    let after = BTreePageReference.used_memory(m.nodes[idx].pref)
+    bt_add_used_delta(mut m, before, after)
+    if !was_resident {
+        m.resident_nodes += 1u64
+        m.node_loads += 1u64
+    }
+}
+
+fn bt_page_mark_write<K, V>(mut m: BTreeMap<K, V>, idx: u64) -> () {
+    if idx >= m.pages.len() { return }
+    bt_page_access(mut m, idx)
+    let was_dirty = BTreePageReference.is_dirty(m.pages[idx].pref)
+    let before = BTreePageReference.used_memory(m.pages[idx].pref)
+    let _ = BTreePageReference.mark_dirty(m.pages[idx].pref)
+    let after = BTreePageReference.used_memory(m.pages[idx].pref)
+    bt_add_used_delta(mut m, before, after)
+    if !was_dirty && BTreePageReference.is_dirty(m.pages[idx].pref) {
+        m.dirty_pages += 1u64
+    }
+}
+
+fn bt_touch_leaf_ancestors<K, V>(mut m: BTreeMap<K, V>, leaf_idx: u64, dirty: bool) -> () {
+    let child_idx = leaf_idx
+    let level = 1u64
+    let done = false
+    while !done {
+        let ni = u64.MAX
+        for i in 0..m.nodes.len() {
+            if m.nodes[i].level == level
+                && child_idx >= m.nodes[i].first_child
+                && child_idx < m.nodes[i].first_child + m.nodes[i].child_count {
+                ni = i
+            }
+        }
+        if ni == u64.MAX {
+            done = true
+        } else {
+            bt_node_access(mut m, ni)
+            if dirty {
+                let was_dirty = BTreePageReference.is_dirty(m.nodes[ni].pref)
+                let before = BTreePageReference.used_memory(m.nodes[ni].pref)
+                let _ = BTreePageReference.mark_dirty(m.nodes[ni].pref)
+                let after = BTreePageReference.used_memory(m.nodes[ni].pref)
+                bt_add_used_delta(mut m, before, after)
+                if !was_dirty && BTreePageReference.is_dirty(m.nodes[ni].pref) {
+                    m.dirty_nodes += 1u64
+                }
+            }
+            m.node_hits += 1u64
+            child_idx = ni
+            level += 1u64
+        }
+    }
+}
+
+fn bt_touch_all_pages<K, V>(mut m: BTreeMap<K, V>) -> () {
+    let np = m.pages.len()
+    for i in 0..np {
+        bt_page_access(mut m, i)
+        bt_touch_leaf_ancestors(mut m, i, false)
+        m.page_hits += 1u64
+    }
+}
+
+pub fn BTreeMap.page_count<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> u64 {
+    bt_ensure_pages(mut m)
+    m.pages.len()
+}
+
+pub fn BTreeMap.node_page_count<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> u64 {
+    bt_ensure_pages(mut m)
+    m.nodes.len()
+}
+
+pub fn BTreeMap.page_resident_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return false }
+    BTreePageReference.page_resident(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_buff_resident_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return false }
+    BTreePageReference.buff_resident(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_dirty_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return false }
+    BTreePageReference.is_dirty(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_hits_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.hits(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_last_time_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.last_time(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_last_access_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    BTreeMap.page_last_time_at(mut m, idx)
+}
+
+pub fn BTreeMap.node_last_time_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    BTreePageReference.last_time(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.page_key_count_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    m.pages[idx].count
+}
+
+pub fn BTreeMap.page_memory_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.page_memory_bytes(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_buff_memory_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.buff_memory_bytes(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.node_level_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    m.nodes[idx].level
+}
+
+pub fn BTreeMap.node_key_count_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    m.nodes[idx].keys.len()
+}
+
+pub fn BTreeMap.node_child_count_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    m.nodes[idx].child_count
+}
+
+pub fn BTreeMap.node_page_resident_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return false }
+    BTreePageReference.page_resident(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.node_buff_resident_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return false }
+    BTreePageReference.buff_resident(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.node_dirty_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return false }
+    BTreePageReference.is_dirty(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.node_memory_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    BTreePageReference.page_memory_bytes(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.node_buff_memory_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    BTreePageReference.buff_memory_bytes(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.touch_key<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    key: K,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if m.pages.len() == 0u64 { return false }
+    if !std.BTreeMap.contains(m.inner, key.clone()) { return false }
+    let idx = bt_find_page(m, key)
+    bt_page_access(mut m, idx)
+    bt_touch_leaf_ancestors(mut m, idx, false)
+    m.page_hits += 1u64
+    true
+}
+
+pub fn BTreeMap.get_cloned_tracked<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    key: K,
+) -> Option<V> {
+    let v = std.BTreeMap.get_cloned(m.inner, key.clone())
+    if v is Option.Some(_) { let _ = BTreeMap.touch_key(mut m, key) }
+    v
+}
+
+pub fn BTreeMap.len<K, V>(m: BTreeMap<K, V>) -> u64 {
+    std.BTreeMap.len(m.inner)
+}
+
+pub fn BTreeMap.is_empty<K, V>(m: BTreeMap<K, V>) -> bool {
+    std.BTreeMap.is_empty(m.inner)
+}
+
+pub fn BTreeMap.put<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    move key: K,
+    move value: V,
+) -> Option<V> {
+    let old = std.BTreeMap.replace(mut m.inner, key.clone(), move value)
+    let is_new = old is Option.None
+    if m.pages_built {
+        if m.pages.len() == 0u64 {
+            let p = bt_new_leaf_page<K>(0u64, Option.Some(key.clone()), 0u64, 0u64)
+            m.pages.push(p)
+            m.resident_pages = 1u64
+            m.dirty_pages = 1u64
+            m.page_loads += 1u64
+            bt_recompute_leaf(mut m, 0u64)
+            if bt_split_page(mut m, 0u64) {
+                bt_rebuild_nodes(mut m)
+            } else if is_new {
+                bt_rebuild_nodes(mut m)
+            }
+        } else {
+            let idx = bt_find_page(m, key.clone())
+            let mut_lower = match m.pages[idx].last_key.clone() {
+                Option.Some(lk) => std.Ord.cmp(key.clone(), lk) is std.Ordering.Greater,
+                Option.None => true,
+            }
+            if is_new && mut_lower { m.pages[idx].last_key = Option.Some(key.clone()) }
+            bt_page_mark_write(mut m, idx)
+            bt_recompute_leaf(mut m, idx)
+            let split = bt_split_page(mut m, idx)
+            if split {
+                bt_rebuild_nodes(mut m)
+            } else if is_new {
+                bt_rebuild_nodes(mut m)
+            } else {
+                bt_touch_leaf_ancestors(mut m, idx, true)
+            }
+        }
+    }
+    m.generation += 1u64
+    m.max_key = Option<K>.Some(move key)
+    old
+}
+
+pub fn BTreeMap.put_checked<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    move key: K,
+    move value: V,
+) -> Option<V> fails { lealone.common.DbError } {
+    if m.closed { fail lealone.common.DbError.Closed }
+    BTreeMap.put(mut m, move key, move value)
+}
+
+pub fn BTreeMap.remove_checked<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    key: K,
+) -> Option<V> fails { lealone.common.DbError } {
+    if m.closed { fail lealone.common.DbError.Closed }
+    BTreeMap.remove(mut m, key)
+}
+
+pub fn BTreeMap.get_cloned<K: std.Ord, V: std.Clone>(m: BTreeMap<K, V>, key: K) -> Option<V> {
+    std.BTreeMap.get_cloned(m.inner, key)
+}
+
+pub fn BTreeMap.contains<K: std.Ord, V>(m: BTreeMap<K, V>, key: K) -> bool {
+    std.BTreeMap.contains(m.inner, key)
+}
+
+pub fn BTreeMap.remove<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    key: K,
+) -> Option<V> {
+    let old = std.BTreeMap.remove(mut m.inner, key.clone())
+    if old is Option.Some(_) {
+        if m.pages_built && m.pages.len() > 0u64 {
+            let idx = bt_find_page(m, key.clone())
+            let entries = bt_leaf_entries(m, idx)
+            if entries.len() == 0u64 {
+                if BTreePageReference.page_resident(m.pages[idx].pref) { m.resident_pages -= 1u64 }
+                if BTreePageReference.is_dirty(m.pages[idx].pref) { m.dirty_pages -= 1u64 }
+                let removed_used = BTreePageReference.used_memory(m.pages[idx].pref)
+                let _ = m.pages.try_remove(idx)
+                bt_add_used_delta(mut m, removed_used, 0u64)
+                bt_rebuild_nodes(mut m)
+            } else {
+                bt_page_mark_write(mut m, idx)
+                bt_recompute_leaf(mut m, idx)
+                bt_rebuild_nodes(mut m)
+            }
+        }
+        m.generation += 1u64
+    }
+    old
+}
+
+pub fn BTreeMap.clear<K, V>(mut m: BTreeMap<K, V>) {
+    let used = bt_used_memory(m)
+    bt_add_used_delta(mut m, used, 0u64)
+    std.BTreeMap.clear(mut m.inner)
+    m.pages.clear()
+    m.nodes.clear()
+    m.pages_built = true
+    m.max_key = Option<K>.None
+    m.generation += 1u64
+    m.resident_pages = 0u64
+    m.dirty_pages = 0u64
+    m.resident_nodes = 0u64
+    m.dirty_nodes = 0u64
+    m.node_loads = 0u64
+    m.node_hits = 0u64
+}
+
+pub struct BTreeCursor<K, V> {
+    priv entries: Vec<(K, V)>,
+    priv pos: u64,
+}
+
+pub fn BTreeMap.cursor<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> BTreeCursor<K, V> {
+    bt_ensure_pages(mut m)
+    bt_touch_all_pages(mut m)
+    BTreeCursor<K, V> {
+        entries: std.BTreeMap.entries_cloned(m.inner),
+        pos: 0u64,
+    }
+}
+
+pub fn BTreeCursor.next<K: std.Clone, V: std.Clone>(mut c: BTreeCursor<K, V>) -> Option<(K, V)> {
+    if c.pos >= c.entries.len() { return .None }
+    let i = c.pos
+    c.pos += 1u64
+    let kv = c.entries[i]
+    Option.Some((kv.0.clone(), kv.1.clone()))
+}
+
+pub fn BTreeMap.entries<K: std.Clone, V: std.Clone>(m: BTreeMap<K, V>) -> Vec<(K, V)> {
+    std.BTreeMap.entries_cloned(m.inner)
+}
+
+pub fn BTreeMap.for_each<K, V>(m: BTreeMap<K, V>, f: |K, V| -> () fails E) fails E {
+    std.BTreeMap.for_each(m.inner, f)?
+}
+
+pub fn BTreeMap.for_each_range<K: std.Ord, V>(m: BTreeMap<K, V>, lo: std.Bound<K>, hi: std.Bound<K>, f: |K, V| -> () fails E) fails E {
+    std.BTreeMap.for_each_range(m.inner, lo, hi, f)?
+}
+
+pub fn BTreeMap.keys<K: std.Clone, V>(m: BTreeMap<K, V>) -> Vec<K> {
+    std.BTreeMap.keys_cloned(m.inner)
+}
+
+/// Inclusive `lo..=hi` scan over the ordered entries, with `None` as an open end.
+pub fn BTreeMap.range_cloned<K: std.Ord + std.Clone, V: std.Clone>(
+    m: BTreeMap<K, V>,
+    lo: Option<K>,
+    hi: Option<K>,
+) -> Vec<(K, V)> {
+    let all = std.BTreeMap.entries_cloned(m.inner)
+    let out: Vec<(K, V)> = Vec.new()
+    let n = all.len()
+    for i in 0..n {
+        let key = all[i].0.clone()
+        let past_lo = match lo {
+            .Some(bound) => !(std.Ord.cmp(key, bound) is std.Ordering.Less),
+            .None => true,
+        }
+        let before_hi = match hi {
+            .Some(bound) => !(std.Ord.cmp(key, bound) is std.Ordering.Greater),
+            .None => true,
+        }
+        if past_lo && before_hi {
+            out.push((all[i].0.clone(), all[i].1.clone()))
+        }
+    }
+    out
+}
+
+
+pub fn BTreeMap.scan_value_array_prefix<V: std.Clone>(
+    m: BTreeMap<lealone.common.Value, V>,
+    prefix: Vec<lealone.common.Value>,
+) -> Vec<(lealone.common.Value, V)> {
+    let out: Vec<(lealone.common.Value, V)> = Vec.new()
+    if prefix.len() == 0u64 { return out }
+    let lo = std.Bound.Included { value: lealone.common.Value.Array(prefix.clone()) }
+    let ok = try {
+        std.BTreeMap.for_each_range(m.inner, lo, std.Bound.Unbounded) { k, v =>
+            match k.clone() {
+                lealone.common.Value.Array(parts) => {
+                    if parts.len() < prefix.len() { fail lealone.common.general("__prefix_stop__") }
+                    for i in 0..prefix.len() {
+                        if parts[i] != prefix[i] { fail lealone.common.general("__prefix_stop__") }
+                    }
+                    out.push((k.clone(), v.clone()))
+                },
+                _ => fail lealone.common.general("__prefix_stop__"),
+            }
+        }
+        true
+    } catch { _ => false }
+    let _ = ok
+    out
+}
+
+pub fn BTreeMap.scan_value_array_bounds<V: std.Clone>(
+    m: BTreeMap<lealone.common.Value, V>,
+    lo: std.Bound<lealone.common.Value>,
+    hi: std.Bound<lealone.common.Value>,
+) -> Vec<(lealone.common.Value, V)> {
+    let out: Vec<(lealone.common.Value, V)> = Vec.with_capacity(16u64)
+    std.BTreeMap.for_each_range(m.inner, lo, hi) { k, v =>
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+pub fn BTreeMap.close<K, V>(mut m: BTreeMap<K, V>) -> () {
+    m.closed = true
+}
+
+pub fn BTreeMap.is_closed<K, V>(m: BTreeMap<K, V>) -> bool {
+    m.closed
+}
+
+pub fn BTreeMap.put_if_absent<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    key: K,
+    value: V,
+) -> Option<V> fails { lealone.common.DbError } {
+    if m.closed { fail lealone.common.DbError.Closed }
+    if m.contains(key.clone()) { return m.get_cloned(key) }
+    let _ = BTreeMap.put(mut m, key.clone(), value.clone())
+    Option.None
+}
+
+pub fn BTreeMap.first_key<K: std.Clone, V>(m: BTreeMap<K, V>) -> Option<K> {
+    let ks = m.keys()
+    if ks.len() == 0u64 { return Option.None }
+    Option.Some(ks[0u64].clone())
+}
+
+pub fn BTreeMap.last_key<K: std.Clone, V>(m: BTreeMap<K, V>) -> Option<K> {
+    let ks = m.keys()
+    if ks.len() == 0u64 { return Option.None }
+    Option.Some(ks[ks.len() - 1u64].clone())
+}
+
+pub fn BTreeMap.higher_key<K: std.Ord + std.Clone, V>(m: BTreeMap<K, V>, key: K) -> Option<K> {
+    let ks = m.keys()
+    for i in 0..ks.len() {
+        match std.Ord.cmp(ks[i].clone(), key.clone()) {
+            std.Ordering.Greater => return Option.Some(ks[i].clone()),
+            _ => {},
+        }
+    }
+    Option.None
+}
+
+pub fn BTreeMap.ceiling_key<K: std.Ord + std.Clone, V>(m: BTreeMap<K, V>, key: K) -> Option<K> {
+    let ks = m.keys()
+    for i in 0..ks.len() {
+        match std.Ord.cmp(ks[i].clone(), key.clone()) {
+            std.Ordering.Greater | std.Ordering.Equal => return Option.Some(ks[i].clone()),
+            _ => {},
+        }
+    }
+    Option.None
+}
+
+pub fn BTreeMap.lower_key<K: std.Ord + std.Clone, V>(m: BTreeMap<K, V>, key: K) -> Option<K> {
+    let ks = m.keys()
+    let best: Option<K> = Option.None
+    for i in 0..ks.len() {
+        match std.Ord.cmp(ks[i].clone(), key.clone()) {
+            std.Ordering.Less => best = Option.Some(ks[i].clone()),
+            _ => {},
+        }
+    }
+    best
+}
+
+pub fn BTreeMap.floor_key<K: std.Ord + std.Clone, V>(m: BTreeMap<K, V>, key: K) -> Option<K> {
+    let ks = m.keys()
+    let best: Option<K> = Option.None
+    for i in 0..ks.len() {
+        match std.Ord.cmp(ks[i].clone(), key.clone()) {
+            std.Ordering.Less | std.Ordering.Equal => best = Option.Some(ks[i].clone()),
+            _ => {},
+        }
+    }
+    best
+}
+
+pub fn BTreeMap.cursor_from<K: std.Ord + std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    from_key: K,
+) -> BTreeCursor<K, V> {
+    bt_ensure_pages(mut m)
+    bt_touch_all_pages(mut m)
+    BTreeCursor<K, V> {
+        entries: m.range_cloned(Option.Some(from_key.clone()), Option.None),
+        pos: 0u64,
+    }
+}
+
+pub fn BTreeMap.get_max_key_i64<V>(m: BTreeMap<i64, V>) -> i64 {
+    let ks = m.keys()
+    if ks.len() == 0u64 { return 0i64 }
+    ks[ks.len() - 1u64]
+}
+
+pub fn BTreeMap.append_i64<V: std.Clone + BTreePageValue>(mut m: BTreeMap<i64, V>, move value: V) -> i64 {
+    let ks = m.keys()
+    let max = if ks.len() == 0u64 { 0i64 } else { ks[ks.len() - 1u64] }
+    let next = max + 1i64
+    let _ = BTreeMap.put(mut m, next, move value)
+    next
+}
+
+pub fn BTreeMap.save<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> () {
+    bt_ensure_pages(mut m)
+    for i in 0..m.pages.len() {
+        if BTreePageReference.is_dirty(m.pages[i].pref) {
+            let before = BTreePageReference.used_memory(m.pages[i].pref)
+            let state = BTreePageReference.state_word(m.pages[i].pref)
+            let new_pos = BTreePageReference.page_pos(m.pages[i].pref) + 1u64
+            if BTreePageReference.update_page_cas(m.pages[i].pref, state, new_pos, false) {
+                let after = BTreePageReference.used_memory(m.pages[i].pref)
+                bt_add_used_delta(mut m, before, after)
+                m.page_writes += 1u64
+            }
+        }
+    }
+    for i in 0..m.nodes.len() {
+        if BTreePageReference.is_dirty(m.nodes[i].pref) {
+            let before = BTreePageReference.used_memory(m.nodes[i].pref)
+            let state = BTreePageReference.state_word(m.nodes[i].pref)
+            let new_pos = BTreePageReference.page_pos(m.nodes[i].pref) + 1u64
+            if BTreePageReference.update_page_cas(m.nodes[i].pref, state, new_pos, false) {
+                let after = BTreePageReference.used_memory(m.nodes[i].pref)
+                bt_add_used_delta(mut m, before, after)
+                m.node_writes += 1u64
+            }
+        }
+    }
+    m.dirty_pages = 0u64
+    m.dirty_nodes = 0u64
+}
+
+fn bt_pages_used_memory<K, V>(m: BTreeMap<K, V>) -> u64 {
+    let total = 0u64
+    for i in 0..m.pages.len() { total += BTreePageReference.used_memory(m.pages[i].pref) }
+    total
+}
+
+fn bt_nodes_used_memory<K, V>(m: BTreeMap<K, V>) -> u64 {
+    let total = 0u64
+    for i in 0..m.nodes.len() { total += BTreePageReference.used_memory(m.nodes[i].pref) }
+    total
+}
+
+fn bt_used_memory<K, V>(m: BTreeMap<K, V>) -> u64 {
+    bt_pages_used_memory(m) + bt_nodes_used_memory(m)
+}
+
+fn bt_sync_used<K, V>(mut m: BTreeMap<K, V>) -> () {
+    let now = bt_used_memory(m)
+    let before = BTreeGlobalMemoryManager.used(m.memory_manager)
+    bt_add_used_delta(mut m, before, now)
+}
+
+pub fn BTreeMap.collect_dirty_memory<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> u64 {
+    bt_ensure_pages(mut m)
+    let total = 0u64
+    for i in 0..m.pages.len() {
+        if BTreePageReference.is_dirty(m.pages[i].pref) {
+            total += BTreePageReference.page_memory_bytes(m.pages[i].pref)
+        }
+    }
+    for i in 0..m.nodes.len() {
+        if BTreePageReference.is_dirty(m.nodes[i].pref) {
+            total += BTreePageReference.page_memory_bytes(m.nodes[i].pref)
+        }
+    }
+    total
+}
+
+pub fn BTreeMap.memory_space_used<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> u64 {
+    bt_ensure_pages(mut m)
+    bt_used_memory(m)
+}
+
+pub fn BTreeMap.has_dirty_pages<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> bool {
+    bt_ensure_pages(mut m)
+    m.dirty_pages > 0u64 || m.dirty_nodes > 0u64
+}
+
+fn bt_interval_ms(now: u64, last: u64) -> u64 {
+    if now >= last { now - last } else { 0u64 }
+}
+
+fn bt_quick_release_eligible(now: u64, last: u64, hits: u64) -> bool {
+    let interval = bt_interval_ms(now, last)
+    interval > 300_000u64 || (hits < 2u64 && interval > 1_000u64)
+}
+
+fn bt_leaf_can_gc<K, V>(m: BTreeMap<K, V>, idx: u64) -> bool {
+    if idx >= m.pages.len() { return false }
+    (BTreePageReference.page_resident(m.pages[idx].pref)
+        || BTreePageReference.buff_resident(m.pages[idx].pref))
+        && BTreePageReference.page_pos(m.pages[idx].pref) != 0u64
+        && BTreePageReference.lock_owner_at(m.pages[idx].pref) == 0u64
+}
+
+fn bt_node_can_gc<K, V>(m: BTreeMap<K, V>, idx: u64) -> bool {
+    if idx >= m.nodes.len() { return false }
+    (BTreePageReference.page_resident(m.nodes[idx].pref)
+        || BTreePageReference.buff_resident(m.nodes[idx].pref))
+        && BTreePageReference.page_pos(m.nodes[idx].pref) != 0u64
+        && BTreePageReference.lock_owner_at(m.nodes[idx].pref) == 0u64
+}
+
+fn bt_leaf_offline<K, V>(m: BTreeMap<K, V>, idx: u64) -> bool {
+    idx >= m.pages.len()
+        || (!BTreePageReference.page_resident(m.pages[idx].pref)
+            && !BTreePageReference.buff_resident(m.pages[idx].pref))
+}
+
+fn bt_node_offline<K, V>(m: BTreeMap<K, V>, idx: u64) -> bool {
+    idx >= m.nodes.len()
+        || (!BTreePageReference.page_resident(m.nodes[idx].pref)
+            && !BTreePageReference.buff_resident(m.nodes[idx].pref))
+}
+
+// gc_type: 0 release page+buff, 1 release page only, 2 release buff only.
+fn bt_release_leaf_cas<K, V>(mut m: BTreeMap<K, V>, idx: u64, gc_type: u64, expected_version: u64) -> bool {
+    if idx >= m.pages.len() { return false }
+    if !bt_leaf_can_gc(m, idx) { return false }
+    let before = BTreePageReference.used_memory(m.pages[idx].pref)
+    let was_page = BTreePageReference.page_resident(m.pages[idx].pref)
+    if !BTreePageReference.gc_page_version_cas(m.pages[idx].pref, expected_version, gc_type) { return false }
+    let now_page = BTreePageReference.page_resident(m.pages[idx].pref)
+    if was_page && !now_page {
+        if m.resident_pages > 0u64 { m.resident_pages -= 1u64 }
+    }
+    let after = BTreePageReference.used_memory(m.pages[idx].pref)
+    bt_add_used_delta(mut m, before, after)
+    true
+}
+
+fn bt_node_children_page_clear<K, V>(m: BTreeMap<K, V>, idx: u64) -> bool {
+    if idx >= m.nodes.len() { return false }
+    let first_child = m.nodes[idx].first_child
+    let child_count = m.nodes[idx].child_count
+    let child_is_leaf = m.nodes[idx].child_is_leaf
+    if first_child + child_count > m.nodes.len() && !child_is_leaf { return false }
+    if child_is_leaf {
+        if first_child + child_count > m.pages.len() { return false }
+        for i in first_child..(first_child + child_count) {
+            if BTreePageReference.page_resident(m.pages[i].pref) { return false }
+            if !bt_leaf_offline(m, i) && !bt_leaf_can_gc(m, i) { return false }
+        }
+        true
+    } else {
+        for i in first_child..(first_child + child_count) {
+            if BTreePageReference.page_resident(m.nodes[i].pref) { return false }
+            if !bt_node_offline(m, i) && !bt_node_can_gc(m, i) { return false }
+        }
+        true
+    }
+}
+
+fn bt_release_node_cas<K, V>(mut m: BTreeMap<K, V>, idx: u64, gc_type: u64,
+    expected_version: u64, check_children: bool) -> bool {
+    if idx >= m.nodes.len() { return false }
+    if !bt_node_can_gc(m, idx) { return false }
+    if check_children && !bt_node_children_page_clear(m, idx) { return false }
+    let before = BTreePageReference.used_memory(m.nodes[idx].pref)
+    let was_page = BTreePageReference.page_resident(m.nodes[idx].pref)
+    if !BTreePageReference.gc_page_version_cas(m.nodes[idx].pref, expected_version, gc_type) { return false }
+    let now_page = BTreePageReference.page_resident(m.nodes[idx].pref)
+    if was_page && !now_page {
+        if m.resident_nodes > 0u64 { m.resident_nodes -= 1u64 }
+    }
+    let after = BTreePageReference.used_memory(m.nodes[idx].pref)
+    bt_add_used_delta(mut m, before, after)
+    true
+}
+
+fn bt_node_subtree_gc_ok<K, V>(m: BTreeMap<K, V>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.new()
+    for i in 0..m.nodes.len() { out.push(false) }
+    let max_level = if m.nodes.len() == 0u64 { 0u64 } else {
+        let lv = 0u64
+        for i in 0..m.nodes.len() { if m.nodes[i].level > lv { lv = m.nodes[i].level } }
+        lv
+    }
+    let level = 1u64
+    while level <= max_level {
+        for i in 0..m.nodes.len() {
+            if m.nodes[i].level == level {
+                let all_ok = true
+                let start = m.nodes[i].first_child
+                let cnt = m.nodes[i].child_count
+                if m.nodes[i].child_is_leaf {
+                    if start + cnt > m.pages.len() {
+                        all_ok = false
+                    } else {
+                        for c in start..(start + cnt) {
+                            if !bt_leaf_offline(m, c) && !bt_leaf_can_gc(m, c) {
+                                all_ok = false
+                            }
+                        }
+                    }
+                } else {
+                    if start + cnt > m.nodes.len() {
+                        all_ok = false
+                    } else {
+                        for c in start..(start + cnt) {
+                            if !bt_node_offline(m, c)
+                                && (!bt_node_can_gc(m, c) || !out[c]) {
+                                all_ok = false
+                            }
+                        }
+                    }
+                }
+                out[i] = all_ok
+            }
+        }
+        level += 1u64
+    }
+    out
+}
+
+fn bt_leaf_quick_eligible<K, V>(m: BTreeMap<K, V>, idx: u64, now: u64) -> bool {
+    if idx >= m.pages.len() { return false }
+    bt_quick_release_eligible(now,
+        BTreePageReference.last_time(m.pages[idx].pref),
+        BTreePageReference.hits(m.pages[idx].pref))
+}
+
+fn bt_node_quick_eligible<K, V>(m: BTreeMap<K, V>, idx: u64, now: u64) -> bool {
+    if idx >= m.nodes.len() { return false }
+    bt_quick_release_eligible(now,
+        BTreePageReference.last_time(m.nodes[idx].pref),
+        BTreePageReference.hits(m.nodes[idx].pref))
+}
+
+fn bt_max_node_level<K, V>(m: BTreeMap<K, V>) -> u64 {
+    let lv = 0u64
+    for i in 0..m.nodes.len() { if m.nodes[i].level > lv { lv = m.nodes[i].level } }
+    lv
+}
+
+fn bt_gc_release<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, full: bool) -> u64 {
+    let before = bt_used_memory(m)
+    let now = bt_now_ms()
+    m.last_gc_time = now
+    if full {
+        for i in 0..m.pages.len() {
+            if bt_leaf_can_gc(m, i) {
+                let ver = BTreePageReference.info_version(m.pages[i].pref)
+                let _ = bt_release_leaf_cas(mut m, i, 0u64, ver)
+            }
+        }
+        let max_level = bt_max_node_level(m)
+        let cur_level = 1u64
+        while cur_level <= max_level {
+            for i in 0..m.nodes.len() {
+                if m.nodes[i].level == cur_level && bt_node_can_gc(m, i) {
+                    let ver = BTreePageReference.info_version(m.nodes[i].pref)
+                    let _ = bt_release_node_cas(mut m, i, 0u64, ver, true)
+                }
+            }
+            cur_level += 1u64
+        }
+    } else {
+        // Quick-release old pages (older than 5 minutes, or hit fewer than
+        // twice and idle more than 1 second) during the collector trail.
+        for i in 0..m.pages.len() {
+            if bt_leaf_can_gc(m, i) && bt_leaf_quick_eligible(m, i, now) {
+                let ver = BTreePageReference.info_version(m.pages[i].pref)
+                let _ = bt_release_leaf_cas(mut m, i, 0u64, ver)
+            }
+        }
+        let node_ok = bt_node_subtree_gc_ok(m)
+        let max_level = bt_max_node_level(m)
+        let level = 1u64
+        while level <= max_level {
+            for i in 0..m.nodes.len() {
+                if m.nodes[i].level == level && bt_node_can_gc(m, i)
+                    && node_ok[i] && bt_node_quick_eligible(m, i, now) {
+                    let ver = BTreePageReference.info_version(m.nodes[i].pref)
+                    let _ = bt_release_node_cas(mut m, i, 0u64, ver, false)
+                }
+            }
+            level += 1u64
+        }
+        // If the quick pass brought memory below the threshold, Java BTreeGC
+        // stops before the LRU phase.
+        if !bt_need_gc(m) { return before - bt_used_memory(m) }
+
+        let clean: Vec<u64> = Vec.new()
+        let clean_ver: Vec<u64> = Vec.new()
+        for i in 0..m.pages.len() {
+            if bt_leaf_can_gc(m, i) {
+                clean.push(i)
+                clean_ver.push(BTreePageReference.info_version(m.pages[i].pref))
+            }
+        }
+        let n = clean.len()
+        for i in 1..n {
+            let key = clean[i]
+            let key_ver = clean_ver[i]
+            let key_time = BTreePageReference.last_time(m.pages[key].pref)
+            let j = i
+            while j > 0u64 {
+                let a = clean[j - 1u64]
+                if !(key_time < BTreePageReference.last_time(m.pages[a].pref)) { break }
+                clean[j] = clean[j - 1u64]
+                clean_ver[j] = clean_ver[j - 1u64]
+                j -= 1u64
+            }
+            clean[j] = key
+            clean_ver[j] = key_ver
+        }
+        let split_idx = if n == 0u64 { 0u64 } else { n / 2u64 + 1u64 }
+        for i in 0..split_idx {
+            let _ = bt_release_leaf_cas(mut m, clean[i], 0u64, clean_ver[i])
+        }
+        if bt_need_gc(m) {
+            for i in split_idx..n {
+                let idx = clean[i]
+                let ver = clean_ver[i]
+                if bt_release_leaf_cas(mut m, idx, 1u64, ver) {
+                    clean_ver[i] = BTreePageReference.info_version(m.pages[idx].pref)
+                }
+            }
+        }
+        if bt_need_gc(m) {
+            for i in split_idx..n {
+                let _ = bt_release_leaf_cas(mut m, clean[i], 2u64, clean_ver[i])
+            }
+        }
+        if bt_need_gc(m) && m.nodes.len() > 0u64 {
+            let cur_level = 1u64
+            while cur_level <= max_level && bt_need_gc(m) {
+                for i in 0..m.nodes.len() {
+                    if m.nodes[i].level == cur_level && bt_node_can_gc(m, i) {
+                        let ver = BTreePageReference.info_version(m.nodes[i].pref)
+                        let _ = bt_release_node_cas(mut m, i, 1u64, ver, true)
+                    }
+                }
+                if bt_need_gc(m) {
+                    for i in 0..m.nodes.len() {
+                        if m.nodes[i].level == cur_level && bt_node_can_gc(m, i) {
+                            let ver = BTreePageReference.info_version(m.nodes[i].pref)
+                            let _ = bt_release_node_cas(mut m, i, 2u64, ver, true)
+                        }
+                    }
+                }
+                cur_level += 1u64
+            }
+        }
+    }
+    before - bt_used_memory(m)
+}
+
+pub fn BTreeMap.gc<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> () {
+    bt_ensure_pages(mut m)
+    m.gc_calls += 1u64
+    if !bt_need_gc(m) { return () }
+    m.gc_count += 1u64
+    let freed = bt_gc_release(mut m, false)
+    m.reclaimed_bytes += freed
+}
+
+pub fn BTreeMap.full_gc<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> () {
+    bt_ensure_pages(mut m)
+    m.gc_calls += 1u64
+    m.full_gc_count += 1u64
+    let freed = bt_gc_release(mut m, true)
+    m.reclaimed_bytes += freed
+}
+
+const BT_DEFAULT_MAX_MEMORY: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn BTreeMap.set_max_memory<K, V>(mut m: BTreeMap<K, V>, max: u64) -> () {
+    let bytes = if max == 0u64 { BT_DEFAULT_MAX_MEMORY } else { max * 1024u64 * 1024u64 }
+    BTreeGlobalMemoryManager.set_max(m.memory_manager, bytes)
+}
+
+pub fn BTreeMap.set_max_memory_bytes<K, V>(mut m: BTreeMap<K, V>, max: u64) -> () {
+    let bytes = if max == 0u64 { BT_DEFAULT_MAX_MEMORY } else { max }
+    BTreeGlobalMemoryManager.set_max(m.memory_manager, bytes)
+}
+
+pub fn BTreeMap.max_memory_bytes_limit<K, V>(m: BTreeMap<K, V>) -> u64 {
+    bt_max_memory_bytes(m)
+}
+
+pub fn BTreeMap.gc_threshold_bytes<K, V>(m: BTreeMap<K, V>) -> u64 {
+    bt_gc_threshold_bytes(m)
+}
+
+pub fn BTreeMap.need_gc<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>) -> bool {
+    bt_ensure_pages(mut m)
+    bt_need_gc(m)
+}
+
+pub fn BTreeMap.need_gc_with_global<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    global: BTreeGlobalMemoryManager,
+) -> bool {
+    bt_ensure_pages(mut m)
+    bt_need_gc(m) || BTreeGlobalMemoryManager.need_gc(global)
+}
+
+pub fn BTreeMap.gc_with_global<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>,
+    global: BTreeGlobalMemoryManager,
+) -> () {
+    bt_ensure_pages(mut m)
+    m.gc_calls += 1u64
+    if !(bt_need_gc(m) || BTreeGlobalMemoryManager.need_gc(global)) { return () }
+    m.gc_count += 1u64
+    let freed = bt_gc_release(mut m, false)
+    m.reclaimed_bytes += freed
+    if freed > 0u64 {
+        let _ = BTreeGlobalMemoryManager.add(global, -(freed.to_i64()))
+    }
+}
+
+pub fn BTreeMap.memory_manager_used_memory<K, V>(m: BTreeMap<K, V>) -> u64 {
+    BTreeGlobalMemoryManager.used(m.memory_manager)
+}
+
+pub fn BTreeMap.memory_manager_max_memory<K, V>(m: BTreeMap<K, V>) -> u64 {
+    BTreeGlobalMemoryManager.max_bytes(m.memory_manager)
+}
+
+pub fn BTreeMap.memory_manager_threshold<K, V>(m: BTreeMap<K, V>) -> u64 {
+    BTreeGlobalMemoryManager.threshold(m.memory_manager)
+}
+
+pub fn BTreeMap.page_lock_owner_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.lock_owner_at(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.node_lock_owner_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    BTreePageReference.lock_owner_at(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.try_lock_page<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, owner: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() || owner == 0u64 { return false }
+    BTreePageReference.try_lock(m.pages[idx].pref, owner)
+}
+
+pub fn BTreeMap.try_lock_node<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, owner: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() || owner == 0u64 { return false }
+    BTreePageReference.try_lock(m.nodes[idx].pref, owner)
+}
+
+pub fn BTreeMap.lock_wait_page<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, owner: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() || owner == 0u64 { return false }
+    let q = m.pages[idx].wait_queue.clone()
+    let got = BTreePageReference.lock_wait_local(m.pages[idx].pref, owner, mut q)
+    m.pages[idx].wait_queue = q
+    got
+}
+
+pub fn BTreeMap.try_lock_page_timeout<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, owner: u64, timeout_ns: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() || owner == 0u64 { return false }
+    let q = m.pages[idx].wait_queue.clone()
+    let got = BTreePageReference.try_lock_timeout_local(m.pages[idx].pref, owner, timeout_ns, mut q)
+    m.pages[idx].wait_queue = q
+    got
+}
+
+pub fn BTreeMap.lock_wait_node<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, owner: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() || owner == 0u64 { return false }
+    let q = m.nodes[idx].wait_queue.clone()
+    let got = BTreePageReference.lock_wait_local(m.nodes[idx].pref, owner, mut q)
+    m.nodes[idx].wait_queue = q
+    got
+}
+
+pub fn BTreeMap.try_lock_node_timeout<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, owner: u64, timeout_ns: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() || owner == 0u64 { return false }
+    let q = m.nodes[idx].wait_queue.clone()
+    let got = BTreePageReference.try_lock_timeout_local(m.nodes[idx].pref, owner, timeout_ns, mut q)
+    m.nodes[idx].wait_queue = q
+    got
+}
+
+pub fn BTreeMap.unlock_page<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> () {
+    bt_ensure_pages(mut m)
+    if idx < m.pages.len() {
+        let q = m.pages[idx].wait_queue.clone()
+        BTreePageReference.unlock_local(m.pages[idx].pref, mut q)
+        m.pages[idx].wait_queue = q
+    }
+}
+
+pub fn BTreeMap.unlock_node<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> () {
+    bt_ensure_pages(mut m)
+    if idx < m.nodes.len() {
+        let q = m.nodes[idx].wait_queue.clone()
+        BTreePageReference.unlock_local(m.nodes[idx].pref, mut q)
+        m.nodes[idx].wait_queue = q
+    }
+}
+
+pub fn BTreeMap.page_info_version_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.info_version(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.node_info_version_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    BTreePageReference.info_version(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.page_state_word_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.state_word(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.node_state_word_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.nodes.len() { return 0u64 }
+    BTreePageReference.state_word(m.nodes[idx].pref)
+}
+
+pub fn BTreeMap.page_wait_events_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.wait_events(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_wakeups_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.wakeups(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_lock_cas_failures_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.lock_cas_failures(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.page_wait_list_len_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreeWaitQueue.waiting_count(m.pages[idx].wait_queue)
+}
+
+pub fn BTreeMap.page_wait_list_owner_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> Option<u64> {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return Option.None }
+    BTreeWaitQueue.owner_id(m.pages[idx].wait_queue)
+}
+
+pub fn BTreeMap.page_wait_list_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64, slot: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreeWaitQueue.waiter_at(m.pages[idx].wait_queue, slot)
+}
+
+pub fn BTreeMap.page_wait_list_snapshot_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> Vec<u64> {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return Vec.new() }
+    BTreeWaitQueue.snapshot(m.pages[idx].wait_queue)
+}
+
+pub fn BTreeMap.page_info_cas_failures_at<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(mut m: BTreeMap<K, V>, idx: u64) -> u64 {
+    bt_ensure_pages(mut m)
+    if idx >= m.pages.len() { return 0u64 }
+    BTreePageReference.info_cas_failures(m.pages[idx].pref)
+}
+
+pub fn BTreeMap.gc_page_cas<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, expected_version: u64, gc_type: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    bt_release_leaf_cas(mut m, idx, gc_type, expected_version)
+}
+
+pub fn BTreeMap.gc_node_cas<K: std.Clone + BTreePageValue, V: std.Clone + BTreePageValue>(
+    mut m: BTreeMap<K, V>, idx: u64, expected_version: u64, gc_type: u64,
+) -> bool {
+    bt_ensure_pages(mut m)
+    bt_release_node_cas(mut m, idx, gc_type, expected_version, false)
+}

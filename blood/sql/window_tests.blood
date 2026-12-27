@@ -1,0 +1,47 @@
+namespace lealone.sql.tests;
+
+priv fn wd_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "window ROW_NUMBER RANK DENSE_RANK partition and order" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("win1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE emp (id INT PRIMARY KEY, dept TEXT, name TEXT, salary INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (1, 'eng', 'alice', 200), (2, 'eng', 'bob', 200), (3, 'eng', 'carol', 100), (4, 'sales', 'dan', 150), (5, 'sales', 'eve', 50)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT id, name, salary, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS rn FROM emp ORDER BY id")?
+        assert r.rows.len() == 5u64
+        assert wd_text(r, 0u64, 0u64) == "1" && wd_text(r, 0u64, 3u64) == "1"
+        assert wd_text(r, 1u64, 0u64) == "2" && wd_text(r, 1u64, 3u64) == "2"
+        assert wd_text(r, 2u64, 0u64) == "3" && wd_text(r, 2u64, 3u64) == "3"
+        assert wd_text(r, 3u64, 3u64) == "1" && wd_text(r, 4u64, 3u64) == "2"
+        let rk = lealone.sql.execute(mut db, mut s, "SELECT name, RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS r, DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC) AS d FROM emp WHERE dept = 'eng' ORDER BY r, name")?
+        assert rk.rows.len() == 3u64
+        assert wd_text(rk, 0u64, 0u64) == "alice" && wd_text(rk, 0u64, 1u64) == "1" && wd_text(rk, 0u64, 2u64) == "1"
+        assert wd_text(rk, 1u64, 0u64) == "bob" && wd_text(rk, 1u64, 1u64) == "1" && wd_text(rk, 1u64, 2u64) == "1"
+        assert wd_text(rk, 2u64, 0u64) == "carol" && wd_text(rk, 2u64, 1u64) == "3" && wd_text(rk, 2u64, 2u64) == "2"
+        let g = lealone.sql.execute(mut db, mut s, "SELECT name, ROW_NUMBER() OVER (ORDER BY salary DESC, id) AS rn FROM emp ORDER BY 2 LIMIT 2")?
+        assert g.rows.len() == 2u64
+        assert wd_text(g, 0u64, 0u64) == "alice" && wd_text(g, 0u64, 1u64) == "1"
+        assert wd_text(g, 1u64, 0u64) == "bob"
+        db.close()
+    }
+}
+
+test "window aggregate OVER partition" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("win2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE emp (id INT PRIMARY KEY, dept TEXT, name TEXT, salary INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (1, 'eng', 'alice', 200), (2, 'eng', 'bob', 200), (3, 'eng', 'carol', 100), (4, 'sales', 'dan', 150), (5, 'sales', 'eve', 50)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT name, SUM(salary) OVER (PARTITION BY dept) AS total, AVG(salary) OVER (PARTITION BY dept) AS av, COUNT(*) OVER (PARTITION BY dept) AS cnt, MIN(salary) OVER (PARTITION BY dept) AS mn, MAX(salary) OVER (PARTITION BY dept) AS mx FROM emp WHERE dept = 'sales' ORDER BY name")?
+        assert r.rows.len() == 2u64
+        assert wd_text(r, 0u64, 0u64) == "dan"
+        assert wd_text(r, 0u64, 1u64) == "200" && wd_text(r, 0u64, 2u64) == "100.0"
+        assert wd_text(r, 0u64, 3u64) == "2" && wd_text(r, 0u64, 4u64) == "50" && wd_text(r, 0u64, 5u64) == "150"
+        let rc = lealone.sql.execute(mut db, mut s, "SELECT name, COUNT(*) OVER () AS c FROM emp ORDER BY c")?
+        assert wd_text(rc, 0u64, 1u64) == "5"
+        db.close()
+    }
+}

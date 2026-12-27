@@ -1,0 +1,1262 @@
+/// JOIN execution: combine tables into a canonical column namespace (`alias.col`),
+/// rewrite expressions/projections to that namespace, then reuse exec_select_core.
+namespace lealone.sql;
+
+struct JoinTable {
+    alias: str,
+    name: str,
+    tid: u64,
+    rt: lealone.db.RowType,
+    rows: Vec<lealone.db.Row>,
+    offset: u64,
+    using_cols: Vec<str>,
+    join_kind: JoinKind,
+    is_table: bool,
+}
+
+fn synthetic_row_type(cols: Vec<str>) -> lealone.db.RowType {
+    let rc: Vec<lealone.db.Column> = Vec.new()
+    for i in 0..cols.len() {
+        rc.push(lealone.db.Column.new(cols[i].clone(), lealone.db.ColumnKind.Text, false, true))
+    }
+    lealone.db.RowType.new(rc)
+}
+
+fn join_split_qualified(name: str) -> Option<(str, str)> {
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            let left = std.bytes.Bytes.with_capacity(i)
+            for j in 0..i { left.push_byte(name.byte(j)) }
+            let l = std.bytes.to_str(left.view_of()) ?? ""
+            let right = std.bytes.Bytes.with_capacity(name.len() - i - 1u64)
+            for j in (i + 1u64)..name.len() { right.push_byte(name.byte(j)) }
+            let r = std.bytes.to_str(right.view_of()) ?? ""
+            return Option.Some((l, r))
+        }
+    }
+    Option.None
+}
+
+fn join_find_table(tables: Vec<JoinTable>, tname: str) -> Option<JoinTable> {
+    // Prefer an explicit alias match so `<alias>.<col>` is not shadowed by another
+    // table whose base name happens to equal that alias (e.g. `tab0 AS cor0, tab0`).
+    for i in 0..tables.len() {
+        if eq_ci(tables[i].alias.clone(), tname) {
+            return Option.Some(tables[i].clone())
+        }
+    }
+    for i in 0..tables.len() {
+        if eq_ci(tables[i].name.clone(), tname) {
+            return Option.Some(tables[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn join_resolve_column(
+    tables: Vec<JoinTable>,
+    table: Option<str>,
+    name: str,
+) -> str fails { lealone.common.DbError } {
+    match table {
+        .Some(t) => {
+            let jt = match join_find_table(tables, t.clone()) {
+                .Some(x) => x,
+                .None => fail lealone.common.not_found("table alias not found: ${t}"),
+            }
+            match jt.rt.column_index(name.clone()) {
+                .Some(_) => "${jt.alias}.${name}",
+                .None => fail lealone.common.not_found("column not found: ${t}.${name}"),
+            }
+        },
+        .None => {
+            let hits = 0u64
+            let chosen = ""
+            for i in 0..tables.len() {
+                if tables[i].rt.column_index(name.clone()) is .Some(_) {
+                    hits += 1u64
+                    chosen = tables[i].alias.clone()
+                }
+            }
+            if hits == 0u64 {
+                fail lealone.common.not_found("column not found: ${name}")
+            }
+            if hits > 1u64 {
+                // A JOIN ... USING column resolves to its owning side (left except RIGHT JOIN).
+                let using_found = false
+                let using_owner = ""
+                for i in 1..tables.len() {
+                    let t = tables[i].clone()
+                    for ui in 0..t.using_cols.len() {
+                        if eq_ci(t.using_cols[ui].clone(), name.clone()) {
+                            if t.join_kind is JoinKind.Right {
+                                using_owner = t.alias.clone()
+                            } else {
+                                using_owner = tables[i - 1u64].alias.clone()
+                            }
+                            using_found = true
+                        }
+                    }
+                }
+                if using_found {
+                    return "${using_owner}.${name}"
+                }
+                fail lealone.common.constraint("ambiguous column: ${name}")
+            }
+            "${chosen}.${name}"
+        },
+    }
+}
+
+fn join_resolve_ref(tables: Vec<JoinTable>, name: str) -> str fails { lealone.common.DbError } {
+    match join_split_qualified(name.clone()) {
+        .Some((t, n)) => join_resolve_column(tables, Option.Some(t), n)?,
+        .None => join_resolve_column(tables, Option.None, name)?,
+    }
+}
+
+fn join_resolve_agg_col(tables: Vec<JoinTable>, column: str) -> str fails { lealone.common.DbError } {
+    if column == "*" { return "*" }
+    if column.starts_with("__agg_expr__") || column.starts_with("__agg_const_")
+        || column.starts_with("__sum_distinct__") || column.starts_with("__avg_distinct__")
+        || column.starts_with("__gco__") {
+        return column.clone()
+    }
+    join_resolve_ref(tables, column)?
+}
+
+fn join_rewrite_operand(tables: Vec<JoinTable>, op: Operand) -> Operand fails { lealone.common.DbError } {
+    match op.clone() {
+        Operand.Column { name } => {
+            let canon = join_resolve_column(tables, Option.None, name)?
+            Operand.Column { name: canon }
+        },
+        Operand.QualifiedColumn { table, name } => {
+            let canon = join_resolve_column(tables, Option.Some(table), name)?
+            Operand.Column { name: canon }
+        },
+        Operand.Aggregate { kind, column } => {
+            let canon = join_resolve_agg_col(tables, column.clone())?
+            Operand.Aggregate { kind, column: canon }
+        },
+        Operand.Literal { value } => Operand.Literal { value: value.clone() },
+        Operand.Unary { op: uop, expr } => {
+            let inner = join_rewrite_operand(tables, std.Box.view(expr))?
+            Operand.Unary { op: uop, expr: std.Box.new(move inner) }
+        },
+        Operand.Binary { op: bop, left, right } => {
+            let l = join_rewrite_operand(tables, std.Box.get(left).clone())?
+            let r = join_rewrite_operand(tables, std.Box.view(right))?
+            Operand.Binary { op: bop, left: std.Box.new(move l), right: std.Box.new(move r) }
+        },
+        Operand.Func { name, args } => {
+            let nargs: Vec<Operand> = Vec.new()
+            for i in 0..args.len() {
+                nargs.push(join_rewrite_operand(tables, args[i].clone())?)
+            }
+            Operand.Func { name: name.clone(), args: nargs }
+        },
+        Operand.Cast { expr, kind, type_spec } => {
+            let inner = join_rewrite_operand(tables, std.Box.view(expr))?
+            Operand.Cast { expr: std.Box.new(move inner), kind, type_spec: type_spec.clone() }
+        },
+        Operand.Subquery { query } => Operand.Subquery { query: std.Box.new(std.Box.get(query).clone()) },
+        Operand.SequenceNext { name } => Operand.SequenceNext { name: name.clone() },
+        Operand.SequenceCurrent { name } => Operand.SequenceCurrent { name: name.clone() },
+        Operand.Case { whens, else_expr } => {
+            let nw: Vec<(std.Box<Expr>, std.Box<Operand>)> = Vec.new()
+            for i in 0..whens.len() {
+                let cb = whens[i].0.clone()
+                let vb = whens[i].1.clone()
+                let c = join_rewrite_expr(tables, std.Box.get(cb).clone())?
+                let v = join_rewrite_operand(tables, std.Box.get(vb).clone())?
+                nw.push((std.Box.new(move c), std.Box.new(move v)))
+            }
+            let ne: Option<std.Box<Operand>> = match else_expr {
+                .Some(eb) => Option.Some(std.Box.new(join_rewrite_operand(tables, std.Box.view(eb))?)),
+                .None => Option.None,
+            }
+            Operand.Case { whens: nw, else_expr: ne }
+        },
+        Operand.Array { items } => {
+            let nitems: Vec<Operand> = Vec.new()
+            for i in 0..items.len() {
+                nitems.push(join_rewrite_operand(tables, items[i].clone())?)
+            }
+            Operand.Array { items: nitems }
+        },
+        Operand.BoolExpr { expr } => {
+            let be = join_rewrite_expr(tables, std.Box.view(expr))?
+            Operand.BoolExpr { expr: std.Box.new(move be) }
+        },
+    }
+}
+
+fn join_rewrite_expr(tables: Vec<JoinTable>, e: Expr) -> Expr fails { lealone.common.DbError } {
+    match e {
+        Expr.Compare { left, op, right } => {
+            let l = join_rewrite_operand(tables, left)?
+            let r = join_rewrite_operand(tables, right)?
+            Expr.Compare { left: l, op, right: r }
+        },
+        Expr.IsNull { left, negated } => {
+            let l = join_rewrite_operand(tables, left)?
+            Expr.IsNull { left: l, negated }
+        },
+        Expr.Like { left, pattern, escape, negated } => {
+            let l = join_rewrite_operand(tables, left)?
+            let p = join_rewrite_operand(tables, pattern)?
+            let e: Option<Operand> = match escape {
+                .Some(eb) => Option.Some(join_rewrite_operand(tables, eb)?),
+                .None => Option.None,
+            }
+            Expr.Like { left: l, pattern: p, escape: e, negated }
+        },
+        Expr.InList { left, values, negated } => {
+            let l = join_rewrite_operand(tables, left)?
+            let vs: Vec<Operand> = Vec.new()
+            for i in 0..values.len() {
+                vs.push(join_rewrite_operand(tables, values[i].clone())?)
+            }
+            Expr.InList { left: l, values: vs, negated }
+        },
+        Expr.Between { left, low, high, negated } => {
+            let l = join_rewrite_operand(tables, left)?
+            let lo = join_rewrite_operand(tables, low)?
+            let hi = join_rewrite_operand(tables, high)?
+            Expr.Between { left: l, low: lo, high: hi, negated }
+        },
+        Expr.Truthy { expr } => {
+            let x = join_rewrite_operand(tables, expr)?
+            Expr.Truthy { expr: x }
+        },
+        Expr.And { left, right } => {
+            let l = join_rewrite_expr(tables, left)?
+            let r = join_rewrite_expr(tables, right)?
+            Expr.And { left: l, right: r }
+        },
+        Expr.Or { left, right } => {
+            let l = join_rewrite_expr(tables, left)?
+            let r = join_rewrite_expr(tables, right)?
+            Expr.Or { left: l, right: r }
+        },
+        Expr.Not { expr } => {
+            let x = join_rewrite_expr(tables, expr)?
+            Expr.Not { expr: x }
+        },
+        Expr.InSubquery { left, query, negated } => {
+            let l = join_rewrite_operand(tables, left)?
+            Expr.InSubquery { left: l, query: std.Box.new(std.Box.get(query).clone()), negated }
+        },
+        Expr.Exists { query, negated } => {
+            Expr.Exists { query: std.Box.new(std.Box.get(query).clone()), negated }
+        },
+        Expr.QuantifiedSubquery { left, op, query, all } => {
+            let l = join_rewrite_operand(tables, left)?
+            Expr.QuantifiedSubquery { left: l, op, query: std.Box.new(std.Box.get(query).clone()), all }
+        },
+    }
+}
+
+fn join_out_item(item: SelectItem) -> SelectItem {
+    match item {
+        SelectItem.Star => SelectItem.Star,
+        SelectItem.Column { name, alias } => {
+            let out_name = match alias { .Some(a) => a.clone(), .None => name.clone() }
+            SelectItem.Expr { expr: Operand.Column { name: name.clone() }, alias: Option.Some(out_name) }
+        },
+        SelectItem.QualifiedColumn { table: _, name, alias } => {
+            let out_name = match alias { .Some(a) => a.clone(), .None => name.clone() }
+            SelectItem.Expr { expr: Operand.Column { name: name.clone() }, alias: Option.Some(out_name) }
+        },
+        SelectItem.Aggregate { kind, column, alias } => {
+            let out_name = match alias.clone() {
+                .Some(a) => a.clone(),
+                .None => agg_display(kind, column.clone()),
+            }
+            SelectItem.Expr { expr: Operand.Aggregate { kind, column: column.clone() }, alias: Option.Some(out_name) }
+        },
+        SelectItem.Expr { expr, alias } => {
+            let out_name = match alias.clone() {
+                .Some(a) => a.clone(),
+                .None => operand_display(expr.clone()),
+            }
+            SelectItem.Expr { expr: expr.clone(), alias: Option.Some(out_name) }
+        },
+        SelectItem.Window { kind, arg, offset, partition_by, order_by, alias } => {
+            let out_name = match alias.clone() { .Some(a) => a.clone(), .None => window_kind_name(kind) }
+            SelectItem.Window { kind, arg: arg.clone(), offset, partition_by: partition_by.clone(), order_by: order_by.clone(), alias: Option.Some(out_name) }
+        },
+    }
+}
+
+fn join_rewrite_items(tables: Vec<JoinTable>, items: Vec<SelectItem>) -> Vec<SelectItem> fails { lealone.common.DbError } {
+    let out: Vec<SelectItem> = Vec.new()
+    for i in 0..items.len() {
+        match items[i].clone() {
+            SelectItem.Star => {
+                // RIGHT JOIN USING exposes the right table columns first.
+                let order: Vec<u64> = Vec.new()
+                order.push(0u64)
+                for i in 1..tables.len() {
+                    if tables[i].join_kind is JoinKind.Right {
+                        let norder: Vec<u64> = Vec.new()
+                        norder.push(i)
+                        for j in 0..order.len() { norder.push(order[j]) }
+                        order = norder
+                    } else {
+                        order.push(i)
+                    }
+                }
+                for oi in 0..order.len() {
+                    let ti = order[oi]
+                    let t = tables[ti].clone()
+                    for c in t.rt.columns.clone() {
+                        let skip = false
+                        if ti > 0u64 {
+                            let jk = t.join_kind
+                            if !(jk is JoinKind.Right) {
+                                for ui in 0..t.using_cols.len() {
+                                    if eq_ci(t.using_cols[ui].clone(), c.name.clone()) { skip = true }
+                                }
+                            }
+                        }
+                        if ti + 1u64 < tables.len() {
+                            let rt = tables[ti + 1u64].clone()
+                            if rt.join_kind is JoinKind.Right {
+                                for ui in 0..rt.using_cols.len() {
+                                    if eq_ci(rt.using_cols[ui].clone(), c.name.clone()) { skip = true }
+                                }
+                            }
+                        }
+                        if !skip {
+                            out.push(SelectItem.Expr {
+                                expr: Operand.Column { name: "${t.alias}.${c.name}" },
+                                alias: Option.Some(c.name.clone()),
+                            })
+                        }
+                    }
+                }
+            },
+            SelectItem.Column { name, alias } => {
+                let canon = join_resolve_column(tables, Option.None, name.clone())?
+                let out_name = match alias { .Some(a) => a.clone(), .None => name.clone() }
+                out.push(SelectItem.Expr { expr: Operand.Column { name: canon }, alias: Option.Some(out_name) })
+            },
+            SelectItem.QualifiedColumn { table, name, alias } => {
+                let canon = join_resolve_column(tables, Option.Some(table), name.clone())?
+                let out_name = match alias { .Some(a) => a.clone(), .None => name.clone() }
+                out.push(SelectItem.Expr { expr: Operand.Column { name: canon }, alias: Option.Some(out_name) })
+            },
+            SelectItem.Aggregate { kind, column, alias } => {
+                let canon = join_resolve_agg_col(tables, column.clone())?
+                let out_name = match alias.clone() { .Some(a) => a.clone(), .None => agg_display(kind, column.clone()) }
+                out.push(SelectItem.Expr { expr: Operand.Aggregate { kind, column: canon }, alias: Option.Some(out_name) })
+            },
+            SelectItem.Expr { expr, alias } => {
+                let disp = match alias.clone() { .Some(a) => a.clone(), .None => operand_display(expr.clone()) }
+                let rewritten = join_rewrite_operand(tables, expr)?
+                out.push(SelectItem.Expr { expr: rewritten, alias: Option.Some(disp) })
+            },
+            SelectItem.Window { kind, arg, offset, partition_by, order_by, alias } => {
+                let nparts: Vec<str> = Vec.new()
+                for pi in 0..partition_by.len() {
+                    nparts.push(join_resolve_ref(tables, partition_by[pi].clone())?)
+                }
+                let norder: Vec<OrderSpec> = Vec.new()
+                for oi in 0..order_by.len() {
+                    let os = order_by[oi].clone()
+                    let canon = join_resolve_ref(tables, os.column.clone())?
+                    norder.push(OrderSpec { column: canon, descending: os.descending, nulls_first: os.nulls_first })
+                }
+                let narg = if arg == "*" || arg.len() == 0u64 { arg.clone() } else { join_resolve_ref(tables, arg.clone())? }
+                out.push(SelectItem.Window { kind, arg: narg, offset, partition_by: nparts, order_by: norder, alias })
+            },
+        }
+    }
+    out
+}
+
+fn join_item_alias(item: SelectItem) -> str {
+    match item.clone() {
+        SelectItem.Expr { alias, .. } => match alias { .Some(a) => a.clone(), .None => "".clone() },
+        SelectItem.Column { name, alias } => match alias { .Some(a) => a.clone(), .None => name.clone() },
+        SelectItem.QualifiedColumn { name, alias, .. } => match alias { .Some(a) => a.clone(), .None => name.clone() },
+        SelectItem.Aggregate { kind, column, alias } => match alias { .Some(a) => a.clone(), .None => agg_display(kind, column.clone()) },
+        SelectItem.Star => "*".clone(),
+        SelectItem.Window { alias, kind, .. } => match alias { .Some(a) => a.clone(), .None => window_kind_name(kind) },
+    }
+}
+
+fn join_rewrite_order(
+    tables: Vec<JoinTable>,
+    items: Vec<SelectItem>,
+    order_by: Vec<OrderSpec>,
+) -> Vec<OrderSpec> fails { lealone.common.DbError } {
+    let out: Vec<OrderSpec> = Vec.new()
+    for s in order_by.clone() {
+        let col = s.column.clone()
+        if ordinal_position(col.clone()) is .Some(_) {
+            out.push(s.clone())
+            continue
+        }
+        let mut_matched = false
+        for i in 0..items.len() {
+            if eq_ci(join_item_alias(items[i].clone()), col.clone()) {
+                mut_matched = true
+            }
+        }
+        if mut_matched {
+            out.push(s.clone())
+        } else {
+            let canon = match join_split_qualified(col.clone()) {
+                .Some((t, n)) => join_resolve_column(tables, Option.Some(t), n)?,
+                .None => join_resolve_column(tables, Option.None, col.clone())?,
+            }
+            let mut_target = canon.clone()
+            let bare = match join_split_qualified(col.clone()) {
+                .Some((_, n)) => n,
+                .None => col.clone(),
+            }
+            for i in 0..items.len() {
+                if eq_ci(join_item_alias(items[i].clone()), bare.clone()) {
+                    mut_target = bare.clone()
+                }
+            }
+            out.push(OrderSpec { column: mut_target, descending: s.descending, nulls_first: s.nulls_first })
+        }
+    }
+    out
+}
+
+fn join_alias_or_table(table: str, alias: str) -> str {
+    if alias.len() > 0u64 && alias != table { alias.clone() } else { table.clone() }
+}
+
+fn natural_common_cols(left_tables: Vec<JoinTable>, right_rt: lealone.db.RowType) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for ri in 0..right_rt.columns.len() {
+        let rn = right_rt.columns[ri].name.clone()
+        let in_left = false
+        for li in 0..left_tables.len() {
+            if left_tables[li].rt.column_index(rn.clone()) is .Some(_) { in_left = true }
+        }
+        if in_left {
+            let dup = false
+            for ui in 0..out.len() {
+                if eq_ci(out[ui].clone(), rn.clone()) { dup = true }
+            }
+            if !dup { out.push(rn) }
+        }
+    }
+    out
+}
+
+fn build_natural_on(tables: Vec<JoinTable>, right_index: u64) -> Option<Expr> {
+    let right = tables[right_index].clone()
+    let cols = right.using_cols.clone()
+    if cols.len() == 0u64 { return Option.None }
+    let mut_on: Option<Expr> = Option.None
+    for ci in 0..cols.len() {
+        let col = cols[ci].clone()
+        let left_alias = ""
+        let found = false
+        for i in 0..right_index {
+            if !found && tables[i].rt.column_index(col.clone()) is .Some(_) {
+                left_alias = tables[i].alias.clone()
+                found = true
+            }
+        }
+        if found {
+            let cmp = Expr.Compare {
+                left: Operand.QualifiedColumn { table: left_alias, name: col.clone() },
+                op: CompareOp.Eq,
+                right: Operand.QualifiedColumn { table: right.alias.clone(), name: col.clone() },
+            }
+            match mut_on {
+                .None => mut_on = Option.Some(cmp),
+                .Some(prev) => mut_on = Option.Some(Expr.And { left: prev, right: cmp }),
+            }
+        }
+    }
+    mut_on
+}
+
+fn join_push_note_alias(alias: str, mut out: Vec<str>) {
+    if alias.len() == 0u64 { return () }
+    for i in 0..out.len() {
+        if eq_ci(out[i].clone(), alias.clone()) { return () }
+    }
+    out.push(alias.clone())
+}
+
+fn join_push_note_column(name: str, mut out: Vec<str>) {
+    let dot = u64.MAX
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i; break }
+    }
+    if dot == u64.MAX { return () }
+    join_push_note_alias(var_slice(name, 0u64, dot), mut out)
+}
+
+fn join_push_operand_refs(op: Operand, mut out: Vec<str>, mut has_subq: bool) {
+    match op {
+        Operand.Column { name } => join_push_note_column(name, mut out),
+        Operand.QualifiedColumn { table, .. } => join_push_note_alias(table, mut out),
+        Operand.Aggregate { column, .. } => {
+            if column != "*" { join_push_note_column(column, mut out) }
+        },
+        Operand.Literal { .. } => {},
+        Operand.Unary { expr, .. } => join_push_operand_refs(std.Box.get(expr).clone(), mut out, mut has_subq),
+        Operand.Binary { left, right, .. } => {
+            join_push_operand_refs(std.Box.get(left).clone(), mut out, mut has_subq)
+            join_push_operand_refs(std.Box.get(right).clone(), mut out, mut has_subq)
+        },
+        Operand.Func { args, .. } => {
+            for i in 0..args.len() {
+                join_push_operand_refs(args[i].clone(), mut out, mut has_subq)
+            }
+        },
+        Operand.Cast { expr, .. } => join_push_operand_refs(std.Box.get(expr).clone(), mut out, mut has_subq),
+        Operand.Case { whens, else_expr } => {
+            for i in 0..whens.len() {
+                join_push_expr_refs(std.Box.get(whens[i].0).clone(), mut out, mut has_subq)
+                join_push_operand_refs(std.Box.get(whens[i].1).clone(), mut out, mut has_subq)
+            }
+            match else_expr {
+                .Some(b) => join_push_operand_refs(std.Box.get(b).clone(), mut out, mut has_subq),
+                .None => {},
+            }
+        },
+        Operand.Subquery { .. } => { has_subq = true },
+        Operand.SequenceNext { .. } => {},
+        Operand.SequenceCurrent { .. } => {},
+        Operand.Array { items } => {
+            for i in 0..items.len() {
+                join_push_operand_refs(items[i].clone(), mut out, mut has_subq)
+            }
+        },
+        Operand.BoolExpr { expr } => join_push_expr_refs(std.Box.get(expr).clone(), mut out, mut has_subq),
+    }
+}
+
+fn join_push_expr_refs(e: Expr, mut out: Vec<str>, mut has_subq: bool) {
+    match e {
+        Expr.Compare { left, right, .. } => {
+            join_push_operand_refs(left, mut out, mut has_subq)
+            join_push_operand_refs(right, mut out, mut has_subq)
+        },
+        Expr.IsNull { left, .. } => join_push_operand_refs(left, mut out, mut has_subq),
+        Expr.Like { left, pattern, escape, .. } => {
+            join_push_operand_refs(left, mut out, mut has_subq)
+            join_push_operand_refs(pattern, mut out, mut has_subq)
+            match escape {
+                .Some(e2) => join_push_operand_refs(e2, mut out, mut has_subq),
+                .None => {},
+            }
+        },
+        Expr.InList { left, values, .. } => {
+            join_push_operand_refs(left, mut out, mut has_subq)
+            for i in 0..values.len() {
+                join_push_operand_refs(values[i].clone(), mut out, mut has_subq)
+            }
+        },
+        Expr.InSubquery { left, .. } => {
+            join_push_operand_refs(left, mut out, mut has_subq)
+            has_subq = true
+        },
+        Expr.Exists { .. } => { has_subq = true },
+        Expr.QuantifiedSubquery { left, .. } => {
+            join_push_operand_refs(left, mut out, mut has_subq)
+            has_subq = true
+        },
+        Expr.Between { left, low, high, .. } => {
+            join_push_operand_refs(left, mut out, mut has_subq)
+            join_push_operand_refs(low, mut out, mut has_subq)
+            join_push_operand_refs(high, mut out, mut has_subq)
+        },
+        Expr.Truthy { expr } => join_push_operand_refs(expr, mut out, mut has_subq),
+        Expr.And { left, right } => {
+            join_push_expr_refs(left, mut out, mut has_subq)
+            join_push_expr_refs(right, mut out, mut has_subq)
+        },
+        Expr.Or { left, right } => {
+            join_push_expr_refs(left, mut out, mut has_subq)
+            join_push_expr_refs(right, mut out, mut has_subq)
+        },
+        Expr.Not { expr } => join_push_expr_refs(expr, mut out, mut has_subq),
+    }
+}
+
+fn join_push_expr_single_table(e: Expr, alias: str) -> bool {
+    let refs: Vec<str> = Vec.new()
+    let has_subq = false
+    join_push_expr_refs(e, mut refs, mut has_subq)
+    if has_subq || refs.len() != 1u64 { return false }
+    eq_ci(refs[0u64].clone(), alias)
+}
+
+fn join_push_split_conjuncts(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        Expr.And { left, right } => {
+            join_push_split_conjuncts(left.clone(), mut out)
+            join_push_split_conjuncts(right.clone(), mut out)
+        },
+        other => out.push(other.clone()),
+    }
+}
+
+fn join_push_local_rt(t: JoinTable) -> lealone.db.RowType {
+    let cols: Vec<lealone.db.Column> = Vec.new()
+    for c in t.rt.columns.clone() {
+        cols.push(lealone.db.Column {
+            name: "${t.alias}.${c.name}",
+            kind: c.kind,
+            primary_key: c.primary_key,
+            nullable: c.nullable,
+            default_value: c.default_value.clone(),
+            default_sequence: c.default_sequence.clone(),
+            auto_increment: c.auto_increment,
+            unique: c.unique,
+            check_expr: c.check_expr.clone(),
+            ref_table: c.ref_table.clone(),
+            ref_column: c.ref_column.clone(),
+            type_spec: c.type_spec.clone(),
+        })
+    }
+    lealone.db.RowType.new(cols)
+}
+
+fn join_push_alias_index(tables: Vec<JoinTable>, alias: str) -> Option<u64> {
+    for i in 0..tables.len() {
+        if eq_ci(tables[i].alias.clone(), alias.clone()) { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn join_push_full_row(r: lealone.db.Row, offset: u64, width: u64) -> lealone.db.Row {
+    let vals: Vec<lealone.common.Value> = Vec.with_capacity(width)
+    for _ in 0..width { vals.push(lealone.common.Value.Null) }
+    for vi in 0..r.values.len() {
+        if offset + vi < width { vals[offset + vi] = r.values[vi].clone() }
+    }
+    lealone.db.Row.new_move(vals)
+}
+
+@inline
+fn join_make_cand(lvals: Vec<lealone.common.Value>, rr: lealone.db.Row, off: u64, twidth: u64) -> lealone.db.Row {
+    let vals = lvals.clone()
+    for vi in 0..twidth {
+        if vi < rr.values.len() {
+            vals[off + vi] = rr.values[vi].clone()
+        }
+    }
+    lealone.db.Row.new_move(vals)
+}
+
+fn join_push_new_col(op: Operand, alias: str, lrt: lealone.db.RowType) -> Option<u64> {
+    match op {
+        Operand.Column { name } => {
+            let dot = u64.MAX
+            for i in 0..name.len() {
+                if name.byte(i) == '.' { dot = i; break }
+            }
+            if dot == u64.MAX { return Option.None }
+            if !eq_ci(var_slice(name.clone(), 0u64, dot), alias) { return Option.None }
+            match lrt.column_index(name) {
+                .Some(ci) => Option.Some(ci),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn join_push_operand_joined(
+    tables: Vec<JoinTable>,
+    pos_of_table: Vec<u64>,
+    step: u64,
+    other: Operand,
+) -> bool {
+    let refs: Vec<str> = Vec.new()
+    let has_subq = false
+    join_push_operand_refs(other, mut refs, mut has_subq)
+    if has_subq { return false }
+    for i in 0..refs.len() {
+        match join_push_alias_index(tables, refs[i].clone()) {
+            .Some(ti) => if pos_of_table[ti] >= step { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn join_push_lookup_candidate(
+    tables: Vec<JoinTable>,
+    pos_of_table: Vec<u64>,
+    step: u64,
+    t: JoinTable,
+    preds: Vec<Expr>,
+) -> Option<(u64, Operand)> {
+    let lrt = join_push_local_rt(t)
+    for pi in 0..preds.len() {
+        match preds[pi].clone() {
+            Expr.Compare { left, op, right } => {
+                if !(op is CompareOp.Eq) { continue }
+                match join_push_new_col(left.clone(), t.alias.clone(), lrt) {
+                    .Some(ci) => {
+                        if join_push_operand_joined(tables, pos_of_table, step, right.clone()) {
+                            return Option.Some((ci, right.clone()))
+                        }
+                    },
+                    .None => {},
+                }
+                match join_push_new_col(right.clone(), t.alias.clone(), lrt) {
+                    .Some(ci) => {
+                        if join_push_operand_joined(tables, pos_of_table, step, left.clone()) {
+                            return Option.Some((ci, left.clone()))
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    Option.None
+}
+
+fn join_push_trim_hidden(rt: lealone.db.RowType, r: lealone.db.Row) -> lealone.db.Row {
+    let vcols = rt.columns.len()
+    if rt.hidden_pk && r.values.len() > vcols {
+        let vals: Vec<lealone.common.Value> = Vec.with_capacity(vcols)
+        for j in 0..vcols { vals.push(r.values[j].clone()) }
+        lealone.db.Row.new(vals)
+    } else {
+        r
+    }
+}
+
+fn exec_select_join(
+    mut db: lealone.db.Database,
+    tx: lealone.aote.AOTransaction,
+    table: str,
+    table_alias: str,
+    derived: Option<Box<Statement>>,
+    joins: Vec<JoinSpec>,
+    items: Vec<SelectItem>,
+    distinct: bool,
+    filter: Option<Expr>,
+    group_by: Vec<str>,
+    having: Option<Expr>,
+    order_by: Vec<OrderSpec>,
+    limit: Option<u64>,
+    offset: u64,
+    max_memory_rows: u64,
+) -> QueryResult needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let tables: Vec<JoinTable> = Vec.new()
+    let main_alias = join_alias_or_table(table.clone(), table_alias.clone())
+    let main_tid = 0u64
+    let main_rt = lealone.db.RowType.new(Vec.new())
+    let main_rows: Vec<lealone.db.Row> = Vec.new()
+    let main_is_table = true
+    match derived.clone() {
+        .Some(dq) => {
+            main_is_table = false
+            let dres = resolve_stmt_select(mut db, tx, std.Box.get(dq).clone())?
+            main_rt = synthetic_row_type(dres.columns.clone())
+            for i in 0..dres.rows.len() { main_rows.push(dres.rows[i].clone()) }
+        },
+        .None => {
+            main_tid = table_id_or_fail(db, table.clone())?
+            main_rt = match db.table_row_type(main_tid)? {
+                .Some(rt) => rt,
+                .None => fail lealone.common.not_found("table"),
+            }
+            let srows = db.scan(tx, main_tid)?
+            let vcols = main_rt.columns.len()
+            for i in 0..srows.len() {
+                let sr = srows[i].clone()
+                if main_rt.hidden_pk && sr.values.len() > vcols {
+                    let vals: Vec<lealone.common.Value> = Vec.with_capacity(vcols)
+                    for j in 0..vcols { vals.push(sr.values[j].clone()) }
+                    main_rows.push(lealone.db.Row.new(vals))
+                } else {
+                    main_rows.push(sr)
+                }
+            }
+        },
+    }
+    tables.push(JoinTable { alias: main_alias, name: table.clone(), tid: main_tid, rt: main_rt.clone(), rows: main_rows.clone(), offset: 0u64, using_cols: Vec.new(), join_kind: JoinKind.Inner, is_table: main_is_table })
+    let width = main_rt.columns.len()
+    for j in joins.clone() {
+        let ja = join_alias_or_table(j.table.clone(), j.alias.clone())
+        for k in 0..tables.len() {
+            if eq_ci(tables[k].alias.clone(), ja.clone()) {
+                fail lealone.common.duplicate("duplicate table alias: ${ja}")
+            }
+        }
+        let jtid = 0u64
+        let jrt = lealone.db.RowType.new(Vec.new())
+        let jrows: Vec<lealone.db.Row> = Vec.new()
+        let j_is_table = true
+        match j.query.clone() {
+            .Some(jq) => {
+                j_is_table = false
+                let dres = resolve_stmt_select(mut db, tx, std.Box.get(jq).clone())?
+                jrt = synthetic_row_type(dres.columns.clone())
+                for i in 0..dres.rows.len() { jrows.push(dres.rows[i].clone()) }
+            },
+            .None => {
+                jtid = table_id_or_fail(db, j.table.clone())?
+                jrt = match db.table_row_type(jtid)? {
+                    .Some(rt) => rt,
+                    .None => fail lealone.common.not_found("table"),
+                }
+                let srows = db.scan(tx, jtid)?
+                let vcols = jrt.columns.len()
+                for i in 0..srows.len() {
+                    let sr = srows[i].clone()
+                    if jrt.hidden_pk && sr.values.len() > vcols {
+                        let vals: Vec<lealone.common.Value> = Vec.with_capacity(vcols)
+                        for j in 0..vcols { vals.push(sr.values[j].clone()) }
+                        jrows.push(lealone.db.Row.new(vals))
+                    } else {
+                        jrows.push(sr)
+                    }
+                }
+            },
+        }
+        let off = width
+        width += jrt.columns.len()
+        let eff_using = if j.natural {
+            natural_common_cols(tables, jrt)
+        } else {
+            j.using_cols.clone()
+        }
+        tables.push(JoinTable { alias: ja, name: j.table.clone(), tid: jtid, rt: jrt, rows: jrows, offset: off, using_cols: eff_using, join_kind: j.kind, is_table: j_is_table })
+    }
+    let comb_cols: Vec<lealone.db.Column> = Vec.new()
+    for ti in 0..tables.len() {
+        let t = tables[ti].clone()
+        for c in t.rt.columns.clone() {
+            comb_cols.push(lealone.db.Column {
+                name: "${t.alias}.${c.name}",
+                kind: c.kind,
+                primary_key: c.primary_key,
+                nullable: c.nullable,
+                default_value: c.default_value.clone(),
+                default_sequence: c.default_sequence.clone(),
+                auto_increment: c.auto_increment,
+                unique: c.unique,
+                check_expr: c.check_expr.clone(),
+                ref_table: c.ref_table.clone(),
+                ref_column: c.ref_column.clone(),
+                type_spec: c.type_spec.clone(),
+            })
+        }
+    }
+    let combined_rt = lealone.db.RowType.new(comb_cols)
+    let rew_items = join_rewrite_items(tables, items)?
+    let rew_filter: Option<Expr> = match filter.clone() {
+        .Some(e) => Option.Some(join_rewrite_expr(tables, e)?),
+        .None => Option.None,
+    }
+    let rew_group: Vec<str> = Vec.new()
+    for g in group_by.clone() {
+        rew_group.push(join_resolve_ref(tables, g.clone())?)
+    }
+    let rew_having: Option<Expr> = match having.clone() {
+        .Some(e) => Option.Some(join_rewrite_expr(tables, e)?),
+        .None => Option.None,
+    }
+    let rew_order = join_rewrite_order(tables, rew_items, order_by)?
+    // Push single-table WHERE conjuncts down before the potentially large
+    // Cartesian-product join loop. Only inner/cross joins are safe: outer join
+    // preserved-side semantics depend on observing pre-filter row matches.
+    let ff = FastFilter { nodes: Vec.new(), root: -1i64, consts: Vec.new(), sets: Vec.new() }
+    let all_inner = true
+    for ji in 0..joins.len() {
+        let jk = joins[ji].kind
+        if jk is JoinKind.Left || jk is JoinKind.Right || jk is JoinKind.Full { all_inner = false }
+    }
+    if all_inner {
+        match rew_filter.clone() {
+            .Some(fe) => {
+                let conj: Vec<Expr> = Vec.new()
+                join_push_split_conjuncts(fe, mut conj)
+                for ti in 0..tables.len() {
+                    let alias = tables[ti].alias.clone()
+                    let preds: Vec<Expr> = Vec.new()
+                    let proots: Vec<i64> = Vec.new()
+                    for ci in 0..conj.len() {
+                        if join_push_expr_single_table(conj[ci].clone(), alias.clone()) {
+                            let lrt = join_push_local_rt(tables[ti].clone())
+                            preds.push(conj[ci].clone())
+                            match ff_compile_expr(mut db, tx, lrt, conj[ci].clone(), mut ff) {
+                                .Some(r) => proots.push(r),
+                                .None => proots.push(-1i64),
+                            }
+                        }
+                    }
+                    if preds.len() > 0u64 {
+                        let lrt = join_push_local_rt(tables[ti].clone())
+                        let kept: Vec<lealone.db.Row> = Vec.new()
+                        for ri in 0..tables[ti].rows.len() {
+                            let row = tables[ti].rows[ri].clone()
+                            let ok = true
+                            for pi in 0..preds.len() {
+                                if proots[pi] >= 0i64 {
+                                    if ff_eval(ff, row.values.view_of(), proots[pi]) != 1i64 { ok = false; break }
+                                } else {
+                                    match eval_expr_row(lrt, row, preds[pi].clone())? {
+                                        .Some(true) => {},
+                                        _ => { ok = false; break },
+                                    }
+                                }
+                            }
+                            if ok { kept.push(row) }
+                        }
+                        tables[ti].rows = kept
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    // Execute the join pipeline.
+    let all_cross = true
+    for ji in 0..joins.len() {
+        let js = joins[ji].clone()
+        if !(js.kind is JoinKind.Cross) || js.on is .Some(_) || js.natural || js.using_cols.len() > 0u64 {
+            all_cross = false
+        }
+    }
+    let core_filter: Option<Expr> = rew_filter.clone()
+    let mut_rows: Vec<lealone.db.Row> = Vec.new()
+    if all_cross {
+        // Inner cross joins are freely reorderable. Start from the smallest
+        // filtered table, follow predicates to connected tables, and apply
+        // each multi-table WHERE conjunct as soon as all of its tables exist.
+        let nt = tables.len()
+        let total_width = combined_rt.columns.len()
+        let multi_conjs: Vec<Expr> = Vec.new()
+        let multi_roots: Vec<i64> = Vec.new()
+        let multi_idxs: Vec<Vec<u64>> = Vec.new()
+        let links: Vec<(u64, u64)> = Vec.new()
+        let filter_covered = true
+        match rew_filter.clone() {
+            .Some(fe) => {
+                let conj: Vec<Expr> = Vec.new()
+                join_push_split_conjuncts(fe, mut conj)
+                for ci in 0..conj.len() {
+                    let refs: Vec<str> = Vec.new()
+                    let has_subq = false
+                    join_push_expr_refs(conj[ci].clone(), mut refs, mut has_subq)
+                    if has_subq { filter_covered = false; continue }
+                    if refs.len() == 1u64 {
+                        if join_push_alias_index(tables, refs[0u64].clone()) is .None { filter_covered = false }
+                        continue
+                    }
+                    if refs.len() == 0u64 { filter_covered = false; continue }
+                    let idxs: Vec<u64> = Vec.new()
+                    let map_ok = true
+                    for ri in 0..refs.len() {
+                        match join_push_alias_index(tables, refs[ri].clone()) {
+                            .Some(ti) => idxs.push(ti),
+                            .None => map_ok = false,
+                        }
+                    }
+                    if map_ok && idxs.len() > 1u64 {
+                        multi_conjs.push(conj[ci].clone())
+                        match ff_compile_expr(mut db, tx, combined_rt, conj[ci].clone(), mut ff) {
+                            .Some(r) => multi_roots.push(r),
+                            .None => multi_roots.push(-1i64),
+                        }
+                        multi_idxs.push(idxs.clone())
+                        for k in 1..idxs.len() {
+                            links.push((idxs[0u64], idxs[k]))
+                        }
+                    } else {
+                        filter_covered = false
+                    }
+                }
+            },
+            .None => {},
+        }
+        let order: Vec<u64> = Vec.new()
+        let selected: Vec<bool> = Vec.new()
+        let pos_of_table: Vec<u64> = Vec.new()
+        for _ in 0..nt {
+            selected.push(false)
+            pos_of_table.push(0u64)
+        }
+        for step in 0..nt {
+            let chosen = u64.MAX
+            let chosen_rank = 0u64
+            let chosen_len = u64.MAX
+            for ti in 0..nt {
+                if selected[ti] { continue }
+                let conn = step == 0u64
+                if !conn {
+                    for li in 0..links.len() {
+                        let a = links[li].0
+                        let b = links[li].1
+                        if (a == ti && selected[b]) || (b == ti && selected[a]) { conn = true }
+                    }
+                }
+                let linked_unused = false
+                if !conn {
+                    for li in 0..links.len() {
+                        let a = links[li].0
+                        let b = links[li].1
+                        if (a == ti && !selected[b]) || (b == ti && !selected[a]) { linked_unused = true }
+                    }
+                }
+                let rank = if conn {
+                    2u64
+                } else if linked_unused {
+                    1u64
+                } else {
+                    0u64
+                }
+                let rlen = tables[ti].rows.len()
+                let better = if chosen == u64.MAX {
+                    true
+                } else if rank > chosen_rank {
+                    true
+                } else if rank == chosen_rank && rlen < chosen_len {
+                    true
+                } else {
+                    false
+                }
+                if better {
+                    chosen = ti
+                    chosen_rank = rank
+                    chosen_len = rlen
+                }
+            }
+            selected[chosen] = true
+            order.push(chosen)
+            pos_of_table[chosen] = step
+        }
+        let stage_preds: Vec<Vec<Expr>> = Vec.new()
+        let stage_roots: Vec<Vec<i64>> = Vec.new()
+        for _ in 0..nt {
+            let lst: Vec<Expr> = Vec.new()
+            stage_preds.push(lst)
+            let rlst: Vec<i64> = Vec.new()
+            stage_roots.push(rlst)
+        }
+        for mi in 0..multi_conjs.len() {
+            let idxs = multi_idxs[mi].clone()
+            let maxpos = 0u64
+            for k in 0..idxs.len() {
+                let p = pos_of_table[idxs[k]]
+                if p > maxpos { maxpos = p }
+            }
+            stage_preds[maxpos].push(multi_conjs[mi].clone())
+            stage_roots[maxpos].push(multi_roots[mi])
+        }
+        let first = order[0u64]
+        let first_rows = tables[first].rows.clone()
+        let first_off = tables[first].offset
+        for ri in 0..first_rows.len() {
+            mut_rows.push(join_push_full_row(first_rows[ri].clone(), first_off, total_width))
+        }
+        for step in 1..nt {
+            let ti = order[step]
+            let t = tables[ti].clone()
+            let off = t.offset
+            let twidth = t.rt.columns.len()
+            let preds = stage_preds[step].clone()
+            let proots = stage_roots[step].clone()
+            let lookup_opt: Option<(u64, Operand)> = if t.is_table {
+                join_push_lookup_candidate(tables, pos_of_table, step, t, preds)
+            } else {
+                Option.None
+            }
+            let lookup_idx: Option<lealone.db.Index> = match lookup_opt.clone() {
+                .Some(pair) => {
+                    let idxs = db.table_indexes(t.tid)?
+                    let col = t.rt.columns[pair.0].clone()
+                    let found = Option.None
+                    if !spec_is_enum(col.type_spec.clone()) {
+                        for ii in 0..idxs.len() {
+                            let idx = idxs[ii].clone()
+                            if idx.columns.len() == 1u64 && idx.columns[0] == pair.0 {
+                                found = Option.Some(idx)
+                                break
+                            }
+                        }
+                    }
+                    found
+                },
+                .None => Option.None,
+            }
+            let next_rows: Vec<lealone.db.Row> = Vec.new()
+            for li in 0..mut_rows.len() {
+                exec_check_cancel()?
+                let vals = mut_rows[li].values.clone()
+                let cand_rows: Vec<lealone.db.Row> = Vec.new()
+                let used_lookup = false
+                match lookup_opt.clone() {
+                    .Some(pair) => match lookup_idx.clone() {
+                        .Some(idx) => {
+                            used_lookup = true
+                            let v = operand_value_row(combined_rt, mut_rows[li], pair.1.clone())?
+                            let col = t.rt.columns[pair.0].clone()
+                            if !v.is_null() && index_literal_kind_ok(col, v.clone()) {
+                                let mrows = db.scan_index_equal(tx, t.tid, idx, v.clone())?
+                                for mi in 0..mrows.len() {
+                                    cand_rows.push(join_push_trim_hidden(t.rt, mrows[mi].clone()))
+                                }
+                            }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                if used_lookup {
+                    for ri in 0..cand_rows.len() {
+                        let rr = cand_rows[ri]
+                        for vi in 0..twidth {
+                            if vi < rr.values.len() { vals[off + vi] = rr.values[vi].clone() }
+                            else { vals[off + vi] = lealone.common.Value.Null }
+                        }
+                        let ok = true
+                        let need_row = false
+                        for pi in 0..preds.len() {
+                            if proots[pi] >= 0i64 {
+                                if ff_eval(ff, vals.view_of(), proots[pi]) != 1i64 { ok = false; break }
+                            } else {
+                                need_row = true
+                            }
+                        }
+                        if ok && need_row {
+                            let cand = lealone.db.Row.new(vals.clone())
+                            for pi in 0..preds.len() {
+                                if proots[pi] < 0i64 {
+                                    match eval_expr_row(combined_rt, cand, preds[pi].clone())? {
+                                        .Some(true) => {},
+                                        _ => { ok = false; break },
+                                    }
+                                }
+                            }
+                        }
+                        if ok { next_rows.push(lealone.db.Row.new_move(vals.clone())) }
+                    }
+                } else {
+                    for ri in 0..t.rows.len() {
+                        let rr = t.rows[ri]
+                        for vi in 0..twidth {
+                            if vi < rr.values.len() { vals[off + vi] = rr.values[vi].clone() }
+                            else { vals[off + vi] = lealone.common.Value.Null }
+                        }
+                        let ok = true
+                        let need_row = false
+                        for pi in 0..preds.len() {
+                            if proots[pi] >= 0i64 {
+                                if ff_eval(ff, vals.view_of(), proots[pi]) != 1i64 { ok = false; break }
+                            } else {
+                                need_row = true
+                            }
+                        }
+                        if ok && need_row {
+                            let cand = lealone.db.Row.new(vals.clone())
+                            for pi in 0..preds.len() {
+                                if proots[pi] < 0i64 {
+                                    match eval_expr_row(combined_rt, cand, preds[pi].clone())? {
+                                        .Some(true) => {},
+                                        _ => { ok = false; break },
+                                    }
+                                }
+                            }
+                        }
+                        if ok { next_rows.push(lealone.db.Row.new_move(vals.clone())) }
+                    }
+                }
+            }
+            mut_rows = next_rows
+        }
+        if filter_covered { core_filter = Option.None }
+    } else {
+        let main_rows = tables[0].rows.clone()
+        for i in 0..main_rows.len() {
+            mut_rows.push(main_rows[i].clone())
+        }
+        for ji in 0..joins.len() {
+            let js = joins[ji].clone()
+            let jt = tables[ji + 1u64].clone()
+            let rrows = jt.rows.clone()
+            let on_opt: Option<Expr> = match js.on.clone() {
+                .Some(e) => Option.Some(join_rewrite_expr(tables, e)?),
+                .None => if js.natural {
+                    match build_natural_on(tables.clone(), ji + 1u64) {
+                        .Some(e) => Option.Some(join_rewrite_expr(tables, e)?),
+                        .None => Option.None,
+                    }
+                } else {
+                    Option.None
+                },
+            }
+            let out_rows: Vec<lealone.db.Row> = Vec.new()
+            let left_n = mut_rows.len()
+            let right_matched: Vec<bool> = Vec.new()
+            for _ in 0..rrows.len() { right_matched.push(false) }
+            for li in 0..left_n {
+                let lr = mut_rows[li].clone()
+                let matched = false
+                let right_n = rrows.len()
+                for ri in 0..right_n {
+                    let rr = rrows[ri].clone()
+                    let vals: Vec<lealone.common.Value> = Vec.new()
+                    for v in lr.values.clone() { vals.push(v.clone()) }
+                    for v in rr.values.clone() { vals.push(v.clone()) }
+                    let cand = lealone.db.Row.new(vals)
+                    let ok = match on_opt.clone() {
+                        .None => true,
+                        .Some(e) => match eval_expr_row(combined_rt, cand, e)? {
+                            .Some(true) => true,
+                            _ => false,
+                        },
+                    }
+                    if ok {
+                        out_rows.push(cand)
+                        matched = true
+                        right_matched[ri] = true
+                    }
+                }
+                if !matched && (js.kind is JoinKind.Left || js.kind is JoinKind.Full) {
+                    let vals = lr.values.clone()
+                    for _ in 0..jt.rt.columns.len() {
+                        vals.push(lealone.common.Value.Null)
+                    }
+                    out_rows.push(lealone.db.Row.new(vals))
+                }
+            }
+            if js.kind is JoinKind.Right || js.kind is JoinKind.Full {
+                for ri in 0..rrows.len() {
+                    if !right_matched[ri] {
+                        let vals: Vec<lealone.common.Value> = Vec.new()
+                        for _ in 0..jt.offset { vals.push(lealone.common.Value.Null) }
+                        for v in rrows[ri].values.clone() { vals.push(v.clone()) }
+                        out_rows.push(lealone.db.Row.new(vals))
+                    }
+                }
+            }
+            mut_rows = out_rows
+        }
+    }
+    let aliases: Vec<str> = Vec.new()
+    for ti in 0..tables.len() {
+        aliases.push(tables[ti].alias.clone())
+        if tables[ti].name.len() > 0u64 { aliases.push(tables[ti].name.clone()) }
+    }
+    let (mrt, mrows, mitems, mfilter, mhaving) = if items_have_subquery(rew_items, core_filter, rew_having) {
+        materialize_subqueries(mut db, tx, combined_rt, mut_rows, rew_items, core_filter, rew_having, aliases)?
+    } else {
+        (combined_rt, mut_rows, rew_items, core_filter, rew_having)
+    };
+    exec_select_core(mrt, mrows, mitems, distinct, mfilter, rew_group, mhaving, rew_order, limit, offset, max_memory_rows)?
+}

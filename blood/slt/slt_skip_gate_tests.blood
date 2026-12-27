@@ -1,0 +1,205 @@
+namespace lealone.slt.tests;
+
+priv fn sg_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read(path)?
+    std.bytes.to_str(raw.view_of())?
+}
+
+test "SLT runner skipif onlyif conditions skip records and track skipped_by" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-slt-skip-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "skip_policy.test".clone())
+        let script = "skipif postgresql\nstatement ok\ncreate table skipped_t(id int primary key)\n\nonlyif mysql\nquery I\nselect 1\n----\n1\n\nskipif mysql\nquery I\nselect 2\n----\n2\n\nstatement ok\ncreate table used_t(id int primary key)\n\nonlyif postgresql\nquery I\nselect 3\n----\n3\n\nonlyif lealone\nquery I\nselect 4\n----\n4\n\nonlyif mysql\nhalt\n\nquery I\nselect 7\n----\n7\n\nskipif PostgreSQL\nquery I\nselect 9\n----\n9\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let r = lealone.slt.SltRunner.run_file(file.clone(), "skip_policy.test".clone(), "slt_skip_policy_${std.sys.Clock.now()}")
+        assert r.records == 9i64
+        assert r.skipped == 4i64
+        assert r.executed == 5i64
+        assert r.q_total == 4i64 && r.q_pass == 4i64 && r.q_fail == 0i64
+        assert r.skipped_by.len() == 3u64
+        assert r.skipped_by[0].0 == "onlyif mysql" && r.skipped_by[0].1 == 2i64
+        assert r.skipped_by[1].0 == "skipif PostgreSQL" && r.skipped_by[1].1 == 1i64
+        assert r.skipped_by[2].0 == "skipif postgresql" && r.skipped_by[2].1 == 1i64
+        let json = lealone.slt.SltRunner.json_for(r.clone())
+        assert json.contains("\"skipped\":4")
+        assert json.contains("\"skipped_by\":{\"onlyif mysql\":2,\"skipif PostgreSQL\":1,\"skipif postgresql\":1}")
+    }
+}
+
+test "SLT runner renders real values with three decimal places" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-slt-render-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "render_real.test".clone())
+        let script = "query R\nselect 1.5\n----\n1.500\n\nquery R\nselect -0.25\n----\n-0.250\n\nquery R\nselect 2\n----\n2.000\n\nquery R\nselect 1.25\n----\n1.250\n\n"
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(script.clone()).view_of())?
+        let r = lealone.slt.SltRunner.run_file(file, "render_real.test".clone(), "slt_render_real_${std.sys.Clock.now()}")
+        assert r.q_total == 4i64 && r.q_pass == 4i64 && r.q_fail == 0i64
+    }
+}
+
+test "SltBaseline file path loaders match text loaders" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-slt-loaders-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let allow_file = std.path.join(dir.clone(), "allowlist.txt".clone())
+        let base_file = std.path.join(dir.clone(), "baseline.txt".clone())
+        let allow_text = "# comment\nDIV\t^value\tvalue mismatch\n"
+        let base_text = "file\tt.test\t1\t2\nfail\tt.test\tkey1\tvalue\t3\tselect 1\n"
+        std.sys.Fs.write_atomic(allow_file.clone(), std.bytes.of_str(allow_text.clone()).view_of())?
+        std.sys.Fs.write_atomic(base_file.clone(), std.bytes.of_str(base_text.clone()).view_of())?
+        let rules = lealone.slt.SltBaseline.load_allowlist_file(allow_file.clone())?
+        let text_rules = lealone.slt.SltBaseline.load_allowlist(allow_text.clone())?
+        assert rules.len() == 1u64 && text_rules.len() == 1u64
+        assert rules[0].id == "DIV" && rules[0].regex == text_rules[0].regex
+        let b = lealone.slt.SltBaseline.load_baseline_file(base_file.clone())?
+        let tb = lealone.slt.SltBaseline.load_baseline(base_text.clone())?
+        assert lealone.slt.Baseline.count_of(b.clone(), "t.test".clone()) == 1i64
+        assert lealone.slt.Baseline.count_of(tb.clone(), "t.test".clone()) == 1i64
+        let ks = lealone.slt.Baseline.keys_of(b, "t.test".clone())
+        assert ks.len() == 1u64 && ks[0] == "key1"
+        let f = lealone.slt.Failure.new()
+        f.subtype = "value".clone()
+        f.sql = "select 9".clone()
+        f.detail = "type=I".clone()
+        assert lealone.slt.Rule.matches(rules[0].clone(), lealone.slt.Failure.signature(f))
+    }
+}
+
+test "SltTest curated subset gate writes reports and updates baseline" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-slt-curated-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let suite = std.path.join(base.clone(), "suite".clone())
+        std.sys.Fs.make_dir_all(suite.clone())?
+        std.sys.Fs.write_atomic(std.path.join(suite.clone(), "a.test".clone()), std.bytes.of_str("query I\nselect 1\n----\n1\n\n").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(suite.clone(), "bad.test".clone()), std.bytes.of_str("query I\nselect 9\n----\n1\n\n").view_of())?
+        let files = std.path.join(base.clone(), "files.txt".clone())
+        let allow = std.path.join(base.clone(), "allowlist.txt".clone())
+        let baseline = std.path.join(base.clone(), "baseline.txt".clone())
+        std.sys.Fs.write_atomic(files.clone(), std.bytes.of_str("a.test\nbad.test\nmissing.test\n").view_of())?
+        std.sys.Fs.write_atomic(allow.clone(), std.bytes.of_str("VAL\t^value\tknown value mismatch\n").view_of())?
+        std.sys.Fs.write_atomic(baseline.clone(), std.bytes.of_str("").view_of())?
+        let out1 = std.path.join(base.clone(), "report1".clone())
+        let o = lealone.slt.SltTest.curated_subset(
+            suite.clone(), files.clone(), allow.clone(), baseline.clone(),
+            out1.clone(), std.path.join(base.clone(), "slt-base1".clone()), 30i64, false, "".clone(),
+        )?
+        assert o.results.len() == 3u64
+        assert o.results[0].status == "OK"
+        assert o.results[1].allowlisted == 1i64 && o.results[1].unexpected == 0i64 && o.results[1].status == "OK"
+        assert o.results[2].setup_error.contains("file not found")
+        assert o.results[2].status == "SETUP"
+        assert o.queries == 2i64 && o.pass == 1i64
+        assert o.allowed == 1i64 && o.unexp == 0i64
+        assert o.problems.len() == 1u64 && o.problems[0].kind == "SETUP"
+        assert o.stale.len() == 0u64 && !o.baseline_written
+        assert o.delta_text.contains("TOTAL 2 1 1 1 0 0 0")
+        assert o.delta_text.contains("VAL")
+        assert o.baseline_text.contains("file\tbad.test\t0\t1")
+        let summary = sg_read(std.path.join(out1.clone(), "summary.tsv".clone()))?
+        assert summary.contains("bad.test\t1\t0\t1\t1\t0\t0\t0")
+        assert sg_read(std.path.join(out1.clone(), "delta.txt".clone()))?.contains("known value mismatch")
+        assert std.sys.Fs.exists(std.path.join(out1.clone(), "a.json".clone()))?
+        // Rewrite the baseline into a nested output directory.
+        let out2 = std.path.join(base.clone(), "report2".clone())
+        let bout = "${out2}/nested/baseline.txt"
+        let o2 = lealone.slt.SltTest.curated_subset(
+            suite.clone(), files.clone(), allow.clone(), baseline.clone(),
+            out2.clone(), std.path.join(base.clone(), "slt-base2".clone()), 30i64, true, bout.clone(),
+        )?
+        assert o2.baseline_written && o2.problems.len() == 0u64 && o2.stale.len() == 0u64
+        assert o2.baseline_text.contains("file\tbad.test\t0\t1")
+        assert sg_read(bout.clone())? == o2.baseline_text
+    }
+}
+
+test "SltTest curated subset classifies NEW and STALE baseline keys" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-slt-stale-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let suite = std.path.join(base.clone(), "suite".clone())
+        std.sys.Fs.make_dir_all(suite.clone())?
+        std.sys.Fs.write_atomic(std.path.join(suite.clone(), "bad.test".clone()), std.bytes.of_str("query I\nselect 9\n----\n1\n\n").view_of())?
+        let files = std.path.join(base.clone(), "files.txt".clone())
+        let allow = std.path.join(base.clone(), "allowlist.txt".clone())
+        let baseline = std.path.join(base.clone(), "baseline.txt".clone())
+        std.sys.Fs.write_atomic(files.clone(), std.bytes.of_str("bad.test\n").view_of())?
+        std.sys.Fs.write_atomic(allow.clone(), std.bytes.of_str("").view_of())?
+        std.sys.Fs.write_atomic(baseline.clone(), std.bytes.of_str("").view_of())?
+        let out1 = std.path.join(base.clone(), "report1".clone())
+        let o = lealone.slt.SltTest.curated_subset(
+            suite.clone(), files.clone(), allow.clone(), baseline.clone(),
+            out1.clone(), std.path.join(base.clone(), "slt-base1".clone()), 30i64, false, "".clone(),
+        )?
+        assert o.problems.len() == 1u64 && o.problems[0].kind == "NEW"
+        assert o.results[0].delta == 1i64 && o.results[0].status == "NEW(+1)"
+        let bout = std.path.join(base.clone(), "baseline_new.txt".clone())
+        let out2 = std.path.join(base.clone(), "report2".clone())
+        let o2 = lealone.slt.SltTest.curated_subset(
+            suite.clone(), files.clone(), allow.clone(), baseline.clone(),
+            out2.clone(), std.path.join(base.clone(), "slt-base2".clone()), 30i64, true, bout.clone(),
+        )?
+        assert o2.baseline_written && o2.baseline_text.contains("fail\tbad.test\t")
+        // Same failure with the generated baseline is OK.
+        let out3 = std.path.join(base.clone(), "report3".clone())
+        let o3 = lealone.slt.SltTest.curated_subset(
+            suite.clone(), files.clone(), allow.clone(), bout.clone(),
+            out3.clone(), std.path.join(base.clone(), "slt-base3".clone()), 30i64, false, "".clone(),
+        )?
+        assert o3.problems.len() == 0u64 && o3.stale.len() == 0u64
+        assert o3.results[0].delta == 0i64 && o3.results[0].status == "OK"
+        // Fixing the query makes the baseline key stale without failing the gate.
+        std.sys.Fs.write_atomic(std.path.join(suite.clone(), "bad.test".clone()), std.bytes.of_str("query I\nselect 1\n----\n1\n\n").view_of())?
+        let out4 = std.path.join(base.clone(), "report4".clone())
+        let o4 = lealone.slt.SltTest.curated_subset(
+            suite.clone(), files.clone(), allow.clone(), bout.clone(),
+            out4.clone(), std.path.join(base.clone(), "slt-base4".clone()), 30i64, false, "".clone(),
+        )?
+        assert o4.problems.len() == 0u64
+        assert o4.stale.len() == 1u64 && o4.stale[0].kind == "STALE"
+        assert o4.results[0].delta < 0i64 && o4.results[0].status.starts_with("STALE")
+    }
+}
+
+test "SltRunner run_cli discovers tests skips missing suite loads allowlist and resets base dir" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-slt-cli2-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base.clone())?
+        let suite = std.path.join(base.clone(), "suite".clone())
+        let sub = std.path.join(suite.clone(), "sub".clone())
+        std.sys.Fs.make_dir_all(sub.clone())?
+        std.sys.Fs.write_atomic(std.path.join(suite.clone(), "a.test".clone()), std.bytes.of_str("query I\nselect 1\n----\n1\n\n").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(sub.clone(), "b.test".clone()), std.bytes.of_str("query I\nselect 9\n----\n1\n\n").view_of())?
+        let allow = std.path.join(base.clone(), "allowlist.txt".clone())
+        let baseline = std.path.join(base.clone(), "baseline.txt".clone())
+        std.sys.Fs.write_atomic(allow.clone(), std.bytes.of_str("VAL\t^value\tknown value mismatch\n").view_of())?
+        std.sys.Fs.write_atomic(baseline.clone(), std.bytes.of_str("").view_of())?
+        let out = std.path.join(base.clone(), "report".clone())
+        let bd = std.path.join(base.clone(), "slt-base".clone())
+        let skip_args: Vec<str> = Vec.new()
+        skip_args.push("--dir=/tmp/opencode/no-such-slt-suite-${std.sys.Clock.now()}")
+        skip_args.push("--out=${out}")
+        assert lealone.slt.SltRunner.run_cli(skip_args) == 0i64
+        let args: Vec<str> = Vec.new()
+        args.push("--dir=${suite}")
+        args.push("--out=${out}")
+        args.push("--allowlist=${allow}")
+        args.push("--baseline=${baseline}")
+        args.push("--base-dir=${bd}")
+        args.push("--timeout=30")
+        assert lealone.slt.SltRunner.run_cli(args) == 0i64
+        assert std.sys.Fs.exists(bd.clone())?
+        let summary = sg_read(std.path.join(out.clone(), "summary.tsv".clone()))?
+        assert summary.contains("a.test\t1\t1\t0")
+        assert summary.contains("sub/b.test\t1\t0\t1\t1\t0")
+        assert sg_read(std.path.join(out.clone(), "delta.txt".clone()))?.contains("PASS")
+        let out2 = std.path.join(base.clone(), "report2".clone())
+        let args2: Vec<str> = Vec.new()
+        args2.push("--dir=${suite}")
+        args2.push("--out=${out2}")
+        assert lealone.slt.SltRunner.run_cli(args2) == 1i64
+        assert sg_read(std.path.join(out2.clone(), "summary.tsv".clone()))?.contains("sub/b.test")
+    }
+}

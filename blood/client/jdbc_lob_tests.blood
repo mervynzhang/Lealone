@@ -1,0 +1,135 @@
+namespace lealone.client.tests;
+
+priv fn lob_bytes_of_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn lob_repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { std.text.push(mut out, s.clone()) }
+    out
+}
+
+test "JdbcBlob JdbcClob client helpers and FILE_READ roundtrip" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("jdbclob1", lealone.common.default_config())
+        let s = db.create_session()
+
+        // JdbcBlobTest
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS JdbcBlobTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS JdbcBlobTest (f1 int, f2 long, f3 blob)")?
+        let blob_str = lob_repeat("blob-test".clone(), 1000u64)
+        let blob = lealone.client.JdbcBlob.new()
+        assert lealone.client.JdbcBlob.set_bytes(mut blob, 1u64, lob_bytes_of_str(blob_str.clone()))
+        assert lealone.client.JdbcBlob.length(blob.clone()) == blob_str.len()
+        let bp: Vec<lealone.common.Value> = Vec.new()
+        bp.push(lealone.common.Value.Int(1i64))
+        bp.push(lealone.common.Value.Int(2i64))
+        bp.push(lealone.common.Value.Bytes(lealone.client.JdbcBlob.to_bytes(blob.clone())))
+        lealone.sql.execute_params(mut db, mut s, "INSERT INTO JdbcBlobTest(f1, f2, f3) VALUES(?, ?, ?)", bp)?
+        let br = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM JdbcBlobTest")?
+        assert br.rows.len() == 1u64
+        assert lealone.common.Value.as_i64(br.rows[0].values[0].clone()) == Option.Some(1i64)
+        assert lealone.common.Value.as_i64(br.rows[0].values[1].clone()) == Option.Some(2i64)
+        let got_b: Vec<u8> = match br.rows[0].values[2].clone() {
+            lealone.common.Value.Bytes(v) => v,
+            _ => { assert false; Vec.new() },
+        }
+        let blob2 = lealone.client.JdbcBlob.new()
+        assert lealone.client.JdbcBlob.set_bytes(mut blob2, 1u64, got_b.clone())
+        let blob_str2 = std.bytes.to_str(lealone.client.JdbcBlob.to_bytes(blob2.clone()).view_of()) ?? ""
+        assert blob_str2 == blob_str
+        assert lealone.client.JdbcBlob.get_bytes(blob2, 1u64, 4u64).len() == 4u64
+        lealone.sql.execute(mut db, mut s, "DELETE FROM JdbcBlobTest WHERE f1 = 1")?
+
+        // JdbcClobTest
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS JdbcClobTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS JdbcClobTest (f1 int, f2 long, f3 clob) parameters(USE_TABLE_LOB_STORAGE=true)")?
+        let clob_str = lob_repeat("clob-test".clone(), 1000u64)
+        let clob = lealone.client.JdbcClob.new()
+        assert lealone.client.JdbcClob.set_string(mut clob, 1u64, clob_str.clone())
+        assert lealone.client.JdbcClob.length(clob.clone()) == clob_str.len()
+        let cp: Vec<lealone.common.Value> = Vec.new()
+        cp.push(lealone.common.Value.Int(1i64))
+        cp.push(lealone.common.Value.Int(2i64))
+        cp.push(lealone.common.Value.Text(lealone.client.JdbcClob.to_str(clob.clone())))
+        lealone.sql.execute_params(mut db, mut s, "INSERT INTO JdbcClobTest(f1, f2, f3) VALUES(?, ?, ?)", cp)?
+        let cr = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM JdbcClobTest")?
+        assert cr.rows.len() == 1u64
+        assert lealone.common.Value.as_i64(cr.rows[0].values[0].clone()) == Option.Some(1i64)
+        let clob_text = lealone.common.Value.to_text(cr.rows[0].values[2].clone())
+        let clob2 = lealone.client.JdbcClob.new()
+        assert lealone.client.JdbcClob.set_string(mut clob2, 1u64, clob_text.clone())
+        assert lealone.client.JdbcClob.get_sub_string(clob2.clone(), 1u64, clob_str.len()) == clob_str
+        assert lealone.client.JdbcClob.get_sub_string(clob2, 6u64, 4u64) == "test"
+
+        // AddClobTest: ALTER ADD clob column reads null
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS AddClobTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS AddClobTest (f1 int, f2 long)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO AddClobTest(f1, f2) VALUES(1, 2)")?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE AddClobTest ADD f3 clob")?
+        let ar = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM AddClobTest")?
+        assert ar.rows.len() == 1u64 && ar.rows[0].values[2].is_null()
+
+        // UniqueClobTest: duplicate unique insert fails then update succeeds
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS UniqueClobTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS UniqueClobTest (f1 int, f2 clob, CONSTRAINT uk_configinfo_datagrouptenant UNIQUE (f1))")?
+        let up1: Vec<lealone.common.Value> = Vec.new()
+        up1.push(lealone.common.Value.Int(1i64))
+        up1.push(lealone.common.Value.Text(clob_str.clone()))
+        lealone.sql.execute_params(mut db, mut s, "INSERT INTO UniqueClobTest(f1, f2) VALUES(?, ?)", up1.clone())?
+        let dup = try {
+            lealone.sql.execute_params(mut db, mut s, "INSERT INTO UniqueClobTest(f1, f2) VALUES(?, ?)", up1.clone())?
+            false
+        } catch {
+            _ => true,
+        }
+        assert dup
+        let up2: Vec<lealone.common.Value> = Vec.new()
+        up2.push(lealone.common.Value.Text(clob_str.clone()))
+        up2.push(lealone.common.Value.Int(1i64))
+        let ur = lealone.sql.execute_params(mut db, mut s, "UPDATE UniqueClobTest SET f2=? WHERE f1=?", up2)?
+        assert ur.changes == 1u64
+
+        // test_FILE_READ: FILE_READ(path, null) reads file content into CLOB
+        let dir = "/tmp/opencode/blood-file-read-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let file = std.path.join(dir.clone(), "lealone-test.sql".clone())
+        let content = "select 1;\nselect 2;\n".clone()
+        std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(content.clone()).view_of())?
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS test_FILE_READ")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS test_FILE_READ (f1 int, f2 clob)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO test_FILE_READ(f1, f2) VALUES(1, FILE_READ('${file}', NULL))")?
+        assert lealone.sql.execute(mut db, mut s, "UPDATE test_FILE_READ SET f2 = FILE_READ('${file}', NULL)")?.changes == 1u64
+        let fr = lealone.sql.execute(mut db, mut s, "SELECT f1, f2 FROM test_FILE_READ")?
+        assert fr.rows.len() == 1u64 && lealone.common.Value.to_text(fr.rows[0].values[1].clone()) == content
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "JdbcClobEmbed embedded URL CLOB query" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("jdbclob_embed", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE IF NOT EXISTS JdbcClobTest (f1 int, f2 long, f3 clob)")?
+        let clob_str = lob_repeat("clob-test".clone(), 1000u64)
+        let cp: Vec<lealone.common.Value> = Vec.new()
+        cp.push(lealone.common.Value.Int(1i64))
+        cp.push(lealone.common.Value.Int(2i64))
+        cp.push(lealone.common.Value.Text(clob_str.clone()))
+        lealone.sql.execute_params(mut db, mut s, "INSERT INTO JdbcClobTest(f1, f2, f3) VALUES(?, ?, ?)", cp)?
+        let c = lealone.client.JdbcDriver.open("jdbc:lealone:embed:jdbclob_embed".clone())?
+        assert c.db_name == "jdbclob_embed"
+        let r = lealone.sql.execute(mut db, mut s, "SELECT f1, f2, f3 FROM JdbcClobTest")?
+        let txt = lealone.common.Value.to_text(r.rows[0].values[2].clone())
+        assert txt == clob_str
+        let clob = lealone.client.JdbcClob.new()
+        assert lealone.client.JdbcClob.set_string(mut clob, 1u64, txt)
+        assert lealone.client.JdbcClob.get_sub_string(clob, 1u64, clob_str.len()) == clob_str
+        db.close_session(mut s)
+        db.close()
+    }
+}

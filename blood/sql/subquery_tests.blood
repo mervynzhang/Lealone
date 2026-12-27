@@ -1,0 +1,58 @@
+namespace lealone.sql.tests;
+
+priv fn sq_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "scalar subqueries in projection where having and update" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("subq1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dept (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT, name TEXT, salary INT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dept VALUES (1, 'eng'), (2, 'sales')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (1, 1, 'a', 100), (2, 1, 'b', 200), (3, 2, 'c', 50)")?
+        let r = lealone.sql.execute(mut db, mut s, "SELECT name, salary FROM emp WHERE salary > (SELECT AVG(salary) FROM emp) ORDER BY id")?
+        assert r.rows.len() == 1u64
+        assert sq_text(r, 0u64, 0u64) == "b"
+        let p = lealone.sql.execute(mut db, mut s, "SELECT name, (SELECT MAX(salary) FROM emp) AS mx FROM emp ORDER BY id")?
+        assert p.rows.len() == 3u64
+        assert sq_text(p, 0u64, 1u64) == "200"
+        let n = lealone.sql.execute(mut db, mut s, "SELECT (SELECT salary FROM emp WHERE id = 99) AS missing")?
+        assert sq_text(n, 0u64, 0u64) == "NULL"
+        let g = lealone.sql.execute(mut db, mut s, "SELECT dept_id, MAX(salary) FROM emp GROUP BY dept_id HAVING MAX(salary) > (SELECT AVG(salary) FROM emp) ORDER BY dept_id")?
+        assert g.rows.len() == 1u64 && sq_text(g, 0u64, 0u64) == "1"
+        lealone.sql.execute(mut db, mut s, "UPDATE emp SET salary = (SELECT MAX(salary) FROM emp) WHERE id = 3")?
+        let u = lealone.sql.execute(mut db, mut s, "SELECT salary FROM emp WHERE id = 3")?
+        assert sq_text(u, 0u64, 0u64) == "200"
+        db.close()
+    }
+}
+
+test "IN EXISTS NOT IN and DELETE with subqueries" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("subq2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE dept (id INT PRIMARY KEY, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE emp (id INT PRIMARY KEY, dept_id INT, name TEXT)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'hr')")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO emp VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c')")?
+        let inp = lealone.sql.execute(mut db, mut s, "SELECT name FROM emp WHERE dept_id IN (SELECT id FROM dept WHERE name = 'eng') ORDER BY id")?
+        assert inp.rows.len() == 2u64
+        assert sq_text(inp, 0u64, 0u64) == "a"
+        let dq = lealone.sql.execute(mut db, mut s, "SELECT name FROM dept WHERE id NOT IN (SELECT dept_id FROM emp)")?
+        assert dq.rows.len() == 1u64 && sq_text(dq, 0u64, 0u64) == "hr"
+        let ex = lealone.sql.execute(mut db, mut s, "SELECT name FROM dept WHERE EXISTS (SELECT 1 FROM emp WHERE emp.dept_id = 1) ORDER BY id")?
+        assert ex.rows.len() == 3u64
+        let nex = lealone.sql.execute(mut db, mut s, "SELECT name FROM dept WHERE NOT EXISTS (SELECT 1 FROM emp WHERE emp.id = 99)")?
+        assert nex.rows.len() == 3u64
+        let emptyin = lealone.sql.execute(mut db, mut s, "SELECT name FROM emp WHERE dept_id IN (SELECT id FROM dept WHERE id = 99)")?
+        assert emptyin.rows.len() == 0u64
+        let joinq = lealone.sql.execute(mut db, mut s, "SELECT e.name FROM emp e JOIN dept d ON e.dept_id = d.id AND d.name = (SELECT name FROM dept WHERE id = 2)")?
+        assert joinq.rows.len() == 1u64 && sq_text(joinq, 0u64, 0u64) == "c"
+        lealone.sql.execute(mut db, mut s, "DELETE FROM emp WHERE dept_id IN (SELECT id FROM dept WHERE name = 'sales')")?
+        let left = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM emp")?
+        assert sq_text(left, 0u64, 0u64) == "2"
+        db.close()
+    }
+}

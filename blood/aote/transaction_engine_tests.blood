@@ -1,0 +1,38 @@
+namespace lealone.aote.tests;
+
+test "TransactionEngineTest auto and manual checkpoint clears dirty memory" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let cfg = lealone.common.default_config().with_log_sync_type("periodic".clone())
+        let e = lealone.aote.AOTransactionEngine.new(cfg)
+        let t1 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = lealone.aote.TransactionMap.open(mut e, "TransactionEngineTest-testCheckpoint".clone())
+        lealone.aote.TransactionMap.remove_map(mut e, map.clone())
+        let map = lealone.aote.TransactionMap.open(mut e, "TransactionEngineTest-testCheckpoint".clone())
+        assert lealone.aote.TransactionMap.disk_space_used(e, map)? == 0u64
+        assert lealone.aote.TransactionMap.size(e, t1, map.clone()) == 0u64
+
+        for i in 1..=50000u64 {
+            lealone.aote.TransactionMap.put(
+                mut e, map.clone(), mut t1,
+                lealone.common.text("key${i}".clone()),
+                lealone.common.text("value${i}".clone()))?
+        }
+        e.commit(mut t1)?
+        assert lealone.aote.TransactionMap.size(e, t1, map.clone()) == 50000u64
+        // auto checkpoint triggered by dirty memory threshold
+        assert lealone.aote.AOTransactionEngine.collect_dirty_memory(e) == 0u64
+
+        // manual checkpoint path after map remove/reopen
+        lealone.aote.TransactionMap.remove_map(mut e, map.clone())
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map2 = lealone.aote.TransactionMap.open(mut e, "TransactionEngineTest-testCheckpoint".clone())
+        assert lealone.aote.TransactionMap.disk_space_used(e, map2.clone())? == 0u64
+        lealone.aote.TransactionMap.put(
+            mut e, map2.clone(), mut t2,
+            lealone.common.text("abc".clone()), lealone.common.text("value123".clone()))?
+        e.commit(mut t2)?
+        let cp = e.checkpoint()
+        assert cp >= 1u64
+        assert lealone.aote.AOTransactionEngine.collect_dirty_memory(e) == 0u64
+    }
+}

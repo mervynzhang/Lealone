@@ -1,0 +1,57 @@
+namespace lealone.sql.tests;
+
+priv fn dtf_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { std.text.push_byte(mut out, b + 32u8) }
+        else { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn dtf_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "DateTimeFunctionTest date time parts format parse and dateadd datediff" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("datetime_function_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS DateAndTimeFunctionTest")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE DateAndTimeFunctionTest (pk int NOT NULL PRIMARY KEY, d date, t time, ts timestamp)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO DateAndTimeFunctionTest(pk, d, t, ts) VALUES(1, DATE '2012-12-21', TIME '11:59:59.999', TIMESTAMP '2012-12-21 11:59:59')")?
+        let q = "SELECT DAYNAME(d), DAY_OF_MONTH(d), DAY_OF_WEEK(d), DAY_OF_YEAR(d), HOUR(ts), MINUTE(ts), MONTHNAME(d), QUARTER(d), SECOND(ts), WEEK(d), YEAR(d), ISO_YEAR(d), ISO_WEEK(d), ISO_DAY_OF_WEEK(d), DATEADD('MONTH', 1, d), DATEDIFF('YEAR', DATE '2001-01-31', DATE '1999-01-31'), EXTRACT(DAY FROM d), EXTRACT(YEAR FROM d), FORMATDATETIME(ts, 'EEE, d MMM yyyy HH:mm:ss z', 'en', 'GMT'), FORMATDATETIME(null, 'EEE, d MMM yyyy HH:mm:ss z'), FORMATDATETIME(ts, null), PARSEDATETIME('Sat, 3 Feb 2001 03:05:06 GMT', 'EEE, d MMM yyyy HH:mm:ss z', 'en', 'GMT') FROM DateAndTimeFunctionTest"
+        let r = lealone.sql.execute(mut db, mut s, q)?
+        assert dtf_lower(dtf_text(r.clone(), 0u64, 0u64)) == "friday"
+        assert dtf_text(r.clone(), 0u64, 1u64) == "21"
+        assert dtf_text(r.clone(), 0u64, 2u64) == "6"
+        assert dtf_text(r.clone(), 0u64, 3u64) == "356"
+        assert dtf_text(r.clone(), 0u64, 4u64) == "11"
+        assert dtf_text(r.clone(), 0u64, 5u64) == "59"
+        assert dtf_lower(dtf_text(r.clone(), 0u64, 6u64)) == "december"
+        assert dtf_text(r.clone(), 0u64, 7u64) == "4"
+        assert dtf_text(r.clone(), 0u64, 8u64) == "59"
+        assert dtf_text(r.clone(), 0u64, 9u64) == "51"
+        assert dtf_text(r.clone(), 0u64, 10u64) == "2012"
+        assert dtf_text(r.clone(), 0u64, 11u64) == "2012"
+        assert dtf_text(r.clone(), 0u64, 12u64) == "51"
+        assert dtf_text(r.clone(), 0u64, 13u64) == "5"
+        assert dtf_text(r.clone(), 0u64, 14u64).starts_with("2013-01-21")
+        assert dtf_text(r.clone(), 0u64, 15u64) == "-2"
+        assert dtf_text(r.clone(), 0u64, 16u64) == "21"
+        assert dtf_text(r.clone(), 0u64, 17u64) == "2012"
+        let dt = dtf_text(r.clone(), 0u64, 18u64)
+        assert dt.starts_with("Fri, 21 Dec 2012 ") && dt.ends_with(":59:59 GMT")
+        assert r.rows[0u64].values[19u64].is_null()
+        assert r.rows[0u64].values[20u64].is_null()
+        let parsed = dtf_text(r.clone(), 0u64, 21u64)
+        assert parsed.starts_with("2001-02-03 ") && parsed.ends_with(":05:06.0")
+
+        let r2 = lealone.sql.execute(mut db, mut s, "SELECT DATEADD('MONTH', 1, DATE '2001-01-31'), DATEDIFF('YEAR', DATE '2001-01-31', DATE '1999-01-31')")?
+        assert dtf_text(r2.clone(), 0u64, 0u64).starts_with("2001-02-28")
+        assert dtf_text(r2, 0u64, 1u64) == "-2"
+        db.close_session(mut s)
+        db.close()
+    }
+}

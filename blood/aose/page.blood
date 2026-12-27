@@ -1,0 +1,48 @@
+/// Page metadata shapes matching AOSE's PageInfo/PageReference vocabulary.
+namespace lealone.aose;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum PageKind {
+    Leaf,
+    Node,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct PageInfo {
+    pub kind: PageKind,
+    pub page_id: u64,
+    pub chunk_id: u64,
+    pub pos: u64,
+    pub length: u64,
+    pub memory: bool,
+}
+
+pub fn PageInfo.leaf(page_id: u64, chunk_id: u64, pos: u64, length: u64) -> PageInfo {
+    PageInfo {
+        kind: PageKind.Leaf,
+        page_id,
+        chunk_id,
+        pos,
+        length,
+        memory: true,
+    }
+}
+
+pub fn PageInfo.node(page_id: u64, chunk_id: u64, pos: u64, length: u64) -> PageInfo {
+    PageInfo {
+        kind: PageKind.Node,
+        page_id,
+        chunk_id,
+        pos,
+        length,
+        memory: true,
+    }
+}
+
+pub fn PageInfo.is_leaf(p: PageInfo) -> bool {
+    p.kind is PageKind.Leaf
+}
+
+pub fn PageInfo.end(p: PageInfo) -> u64 {
+    p.pos + p.length
+}

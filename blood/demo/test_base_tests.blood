@@ -1,0 +1,90 @@
+namespace lealone.demo.tests;
+
+test "TestBase JDBC URL construction for embedded memory tcp ssl edge and mysql style" {
+    let t = lealone.test.TestBase.new()
+    assert t.db_name == "test" && t.user == "root" && t.password == ""
+    assert t.host == "localhost" && t.port == 9210i64
+    assert t.net_factory_name == "bio"
+    assert lealone.test.TestBase.get_default_storage_engine_name() == "AOSE"
+    assert lealone.test.TestBase.join_dirs(Vec.new()) == "./target/test-data/test"
+
+    lealone.test.TestBase.set_embedded(mut t, true)
+    lealone.test.TestBase.set_in_memory(mut t, true)
+    assert lealone.test.TestBase.is_embedded(t.clone())
+    let mem_url = lealone.test.TestBase.get_url(t.clone())
+    assert mem_url == "jdbc:lealone:embed:test;NET_FACTORY_NAME=bio;user=root;password=;NETWORK_TIMEOUT=2147483647;PERSISTENT=false"
+
+    // embedded non-memory uses TEST_DIR path
+    let t2 = lealone.test.TestBase.new()
+    lealone.test.TestBase.set_embedded(mut t2, true)
+    assert lealone.test.TestBase.get_url(t2) == "jdbc:lealone:embed:./target/test-data/test/test;NET_FACTORY_NAME=bio;user=root;password=;NETWORK_TIMEOUT=2147483647"
+
+    // tcp default
+    let t3 = lealone.test.TestBase.new()
+    assert lealone.test.TestBase.get_url(t3.clone()) == "jdbc:lealone:tcp://localhost:9210/test;NET_FACTORY_NAME=bio;user=root;password=;NETWORK_TIMEOUT=2147483647"
+
+    // ssl / edge / custom host+port / mysql url style / trace params
+    let t4 = lealone.test.TestBase.new()
+    lealone.test.TestBase.enable_ssl(mut t4)
+    lealone.test.TestBase.set_host(mut t4, "10.0.0.2".clone())
+    lealone.test.TestBase.set_port(mut t4, 9000i64)
+    lealone.test.TestBase.set_user(mut t4, "sa".clone())
+    lealone.test.TestBase.set_password(mut t4, "pw".clone())
+    assert lealone.test.TestBase.get_host_and_port(t4.clone()) == "10.0.0.2:9000"
+    lealone.test.TestBase.set_mysql_url_style(mut t4, true)
+    assert lealone.test.TestBase.get_url(t4) == "jdbc:lealone:ssl://10.0.0.2:9000/test?NET_FACTORY_NAME=bio&user=sa&password=pw&NETWORK_TIMEOUT=2147483647"
+
+    let t5 = lealone.test.TestBase.new()
+    lealone.test.TestBase.set_edge(mut t5, true)
+    assert lealone.test.TestBase.is_edge(t5.clone())
+    lealone.test.TestBase.set_embedded(mut t5, true)
+    lealone.test.TestBase.set_in_memory(mut t5, true)
+    lealone.test.TestBase.enable_trace(mut t5, 3i64)
+    lealone.test.TestBase.add_connection_parameter(mut t5, "IGNORE_UNKNOWN_SETTINGS".clone(), "true".clone())
+    let u5 = lealone.test.TestBase.get_url(t5.clone())
+    assert u5.contains("TRACE_LEVEL_SYSTEM_OUT=3") && u5.contains("TRACE_LEVEL_FILE=3")
+    assert u5.contains("IGNORE_UNKNOWN_SETTINGS=true") && u5.contains("PERSISTENT=false")
+
+    // user/password helper replaces existing parameter values
+    let t6 = lealone.test.TestBase.new()
+    lealone.test.TestBase.set_embedded(mut t6, true)
+    lealone.test.TestBase.set_in_memory(mut t6, true)
+    let u6 = lealone.test.TestBase.get_url_for_user(t6.clone(), "u".clone(), "secret".clone())
+    assert u6.contains("user=u") && u6.contains("password=secret")
+    assert !u6.contains("user=root") && !u6.contains("password=;")
+    // custom db name and net factory name
+    let u7 = lealone.test.TestBase.get_url_for_db(t6.clone(), "mydb".clone())
+    assert u7.starts_with("jdbc:lealone:embed:mydb;")
+    lealone.test.TestBase.set_net_factory_name(mut t6, "nio".clone())
+    assert lealone.test.TestBase.get_url(t6).contains("NET_FACTORY_NAME=nio")
+    assert !lealone.test.TestBase.delete_file_recursive("/tmp/unsafe".clone())
+    assert lealone.test.TestBase.delete_file_recursive("./target/test-data/test/x".clone())
+    assert lealone.test.TestBase.join_dirs({
+        let d: Vec<str> = Vec.new()
+        d.push("client_trace".clone())
+        d
+    }) == "./target/test-data/test/client_trace"
+}
+
+test "UnitTestBase execute count explain helpers and setup" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let u = lealone.test.UnitTestBase.new()
+        assert !u.base.embedded && !u.base.in_memory
+        lealone.test.UnitTestBase.set_up_before(mut u)
+        assert u.base.embedded && u.base.in_memory
+        let db = lealone.db.Database.open("utb1", lealone.common.default_config())
+        let s = db.create_session()
+        assert lealone.test.UnitTestBase.execute(u.clone(), mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)".clone())
+        assert lealone.test.UnitTestBase.execute(u.clone(), mut db, mut s, "INSERT INTO t VALUES (1, 'a')".clone())
+        assert lealone.test.UnitTestBase.execute(u.clone(), mut db, mut s, "INSERT INTO t VALUES (2, 'b')".clone())
+        assert lealone.test.UnitTestBase.execute(u.clone(), mut db, mut s, "INSERT INTO t VALUES (3, 'c')".clone())
+        assert lealone.test.UnitTestBase.count(u.clone(), mut db, mut s, "SELECT COUNT(*) FROM t".clone()) == 3i64
+        let plan = lealone.test.UnitTestBase.explain(u.clone(), mut db, mut s, "SELECT COUNT(*) FROM t".clone())
+        assert plan.len() > 0u64
+        // errors are swallowed: execute false, count -1, explain ""
+        assert !lealone.test.UnitTestBase.execute(u.clone(), mut db, mut s, "SELECT * FROM missing_table".clone())
+        assert lealone.test.UnitTestBase.count(u.clone(), mut db, mut s, "SELECT * FROM missing_table".clone()) == -1i64
+        assert lealone.test.UnitTestBase.explain(u.clone(), mut db, mut s, "CREATE TABLE".clone()) == ""
+        db.close()
+    }
+}

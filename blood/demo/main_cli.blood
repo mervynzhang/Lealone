@@ -1,0 +1,131 @@
+/// Lealone/Shell command-line option parsing helpers.
+namespace lealone.main;
+
+@derive(std.Eq, std.Show)
+pub struct LealoneOptions {
+    pub help: bool,
+    pub embed: bool,
+    pub client: bool,
+    pub base_dir: str,
+    pub config_file: str,
+    pub host: str,
+    pub port: str,
+    pub database: str,
+    pub sql_scripts: Vec<str>,
+    pub init_sql: str,
+}
+
+pub fn Lealone.default_options() -> LealoneOptions {
+    LealoneOptions {
+        help: false,
+        embed: false,
+        client: false,
+        base_dir: ".".clone(),
+        config_file: "".clone(),
+        host: "".clone(),
+        port: "".clone(),
+        database: "".clone(),
+        sql_scripts: Vec.new(),
+        init_sql: "".clone(),
+    }
+}
+
+pub fn Lealone.parse_args(args: Vec<str>) -> LealoneOptions {
+    let o = Lealone.default_options()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-help" || a == "-?" {
+            o.help = true
+        } else if a == "-embed" {
+            o.embed = true
+        } else if a == "-client" {
+            o.client = true
+        } else if a == "-config" && i + 1u64 < args.len() {
+            i += 1u64
+            o.config_file = args[i].clone()
+        } else if a == "-baseDir" && i + 1u64 < args.len() {
+            i += 1u64
+            o.base_dir = args[i].clone()
+        } else if a == "-host" && i + 1u64 < args.len() {
+            i += 1u64
+            o.host = args[i].clone()
+        } else if a == "-port" && i + 1u64 < args.len() {
+            i += 1u64
+            o.port = args[i].clone()
+        } else if a == "-database" && i + 1u64 < args.len() {
+            i += 1u64
+            o.database = args[i].clone()
+        } else if a == "-sqlScripts" && i + 1u64 < args.len() {
+            i += 1u64
+            o.sql_scripts.push(args[i].clone())
+        } else if a == "-initSql" && i + 1u64 < args.len() {
+            i += 1u64
+            o.init_sql = args[i].clone()
+        } else if a.contains(".") {
+            o.sql_scripts.push(a.clone())
+        }
+        i += 1u64
+    }
+    o
+}
+
+pub fn Lealone.usage() -> str {
+    "Options are case sensitive. Supported options are:\n[-help] or [-?]         Print the list of options\n[-baseDir <dir>]        Database base dir\n[-config <file>]        The config file\n[-host <host>]          Tcp server host\n[-port <port>]          Tcp server port\n[-embed]                Embedded mode\n[-client]               Client mode\n[-database <name>]      Database name\n[-sqlScripts <file>]    SQL scripts\n[-initSql <sql>]        Init SQL\n"
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShellOptions {
+    pub help: bool,
+    pub url: str,
+    pub user: str,
+    pub password: str,
+    pub database: str,
+    pub embed: bool,
+}
+
+pub fn Shell.default_options() -> ShellOptions {
+    ShellOptions {
+        help: false,
+        url: "jdbc:lealone:embed:lealone".clone(),
+        user: "root".clone(),
+        password: "".clone(),
+        database: "".clone(),
+        embed: false,
+    }
+}
+
+pub fn Shell.parse_args(args: Vec<str>) -> ShellOptions {
+    let o = Shell.default_options()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-help" || a == "-?" {
+            o.help = true
+        } else if a == "-embed" {
+            o.embed = true
+        } else if a == "-url" && i + 1u64 < args.len() {
+            i += 1u64
+            o.url = args[i].clone()
+        } else if a == "-user" && i + 1u64 < args.len() {
+            i += 1u64
+            o.user = args[i].clone()
+        } else if a == "-password" && i + 1u64 < args.len() {
+            i += 1u64
+            o.password = args[i].clone()
+        } else if a == "-database" && i + 1u64 < args.len() {
+            i += 1u64
+            o.database = args[i].clone()
+        }
+        i += 1u64
+    }
+    o
+}
+
+pub fn Shell.usage() -> str {
+    "Shell options: [-help] [-url <url>] [-user <user>] [-password <password>] [-database <name>] [-embed]\n"
+}
+
+pub fn LealoneStart.run() -> LealoneOptions {
+    Lealone.parse_args(Vec.new())
+}

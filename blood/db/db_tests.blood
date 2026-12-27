@@ -1,0 +1,354 @@
+namespace lealone.db.tests;
+
+priv fn users_table_columns() -> Vec<lealone.db.Column> {
+    let cols: Vec<lealone.db.Column> = Vec.new()
+    cols.push(lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false))
+    cols.push(lealone.db.Column.new("name", lealone.db.ColumnKind.Text, false, false))
+    cols
+}
+
+priv fn user_row(id: i64, name: str) -> lealone.db.Row {
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    vals.push(lealone.common.int(id))
+    vals.push(lealone.common.text(name))
+    lealone.db.Row.new(vals)
+}
+
+test "create table insert get scan delete through transactions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("test", lealone.common.default_config())
+        let tid = db.create_table("users", users_table_columns())?
+        assert db.table_count() == 1u64
+        match db.find_table("users") {
+            .Some(t) => assert t == tid,
+            .None => assert false,
+        }
+        let s = db.create_session()
+        db.insert(mut s.tx, tid, user_row(1i64, "Ada"))?
+        db.insert(mut s.tx, tid, user_row(2i64, "Bob"))?
+        db.commit_session(mut s)?
+        match db.get(s.tx, tid, lealone.common.int(1i64))? {
+            .Some(r) => assert lealone.common.Value.to_text(r.values[1].clone()) == "Ada",
+            .None => assert false,
+        }
+        let rows = db.scan(s.tx, tid)?
+        assert rows.len() == 2u64
+        assert db.delete(mut s.tx, tid, lealone.common.int(1i64))?
+        db.commit_session(mut s)?
+        assert db.scan(s.tx, tid)?.len() == 1u64
+        db.close()
+    }
+}
+
+test "primary key duplicate fails inside transaction" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("dup", lealone.common.default_config())
+        let tid = db.create_table("users", users_table_columns())?
+        let s = db.create_session()
+        db.insert(mut s.tx, tid, user_row(1i64, "Ada"))?
+        let failed = try {
+            db.insert(mut s.tx, tid, user_row(1i64, "Other"))?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        db.rollback_session(mut s)
+        assert db.scan(s.tx, tid)?.len() == 0u64
+        db.close()
+    }
+}
+
+test "secondary unique index maintained on insert and delete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("idx", lealone.common.default_config())
+        let tid = db.create_table("users", users_table_columns())?
+        let name_cols: Vec<u64> = Vec.new()
+        name_cols.push(1u64)
+        let idx_id = db.create_index(tid, "by_name", name_cols, true)?
+        assert idx_id == 1u64
+        match db.table_index_count(tid)? {
+            .Some(n) => assert n == 1u64,
+            .None => assert false,
+        }
+        let s = db.create_session()
+        db.insert(mut s.tx, tid, user_row(1i64, "Ada"))?
+        let failed = try {
+            db.insert(mut s.tx, tid, user_row(2i64, "Ada"))?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        db.insert(mut s.tx, tid, user_row(2i64, "Bob"))?
+        db.commit_session(mut s)?
+        assert db.scan(s.tx, tid)?.len() == 2u64
+        db.close()
+    }
+}
+
+test "rollback session leaves no rows visible" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("rb", lealone.common.default_config())
+        let tid = db.create_table("users", users_table_columns())?
+        let s = db.create_session()
+        db.insert(mut s.tx, tid, user_row(5i64, "Eve"))?
+        assert db.get(s.tx, tid, lealone.common.int(5i64))? is .Some(_)
+        db.rollback_session(mut s)
+        assert db.scan(s.tx, tid)?.len() == 0u64
+        db.close()
+    }
+}
+
+test "persistent database recovers catalog and WAL then checkpoint" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-db-persist-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("pdb", cfg.clone())?
+        let tid = db.create_table("users", users_table_columns())?
+        let name_cols: Vec<u64> = Vec.new()
+        name_cols.push(1u64)
+        let idx_id = db.create_index(tid, "by_name", name_cols, true)?
+        let s = db.create_session()
+        db.insert(mut s.tx, tid, user_row(1i64, "Ada"))?
+        db.commit_session(mut s)?
+        db.insert(mut s.tx, tid, user_row(2i64, "Bob"))?
+        db.commit_session(mut s)?
+        // no checkpoint: reopen from catalog + WAL
+        let db2 = lealone.db.Database.open_persistent("pdb", cfg.clone())?
+        assert db2.table_count() == 1u64
+        let tid2 = match db2.find_table("users") {
+            .Some(t) => t,
+            .None => { assert false; 0u64 },
+        }
+        assert tid2 == tid
+        match db2.table_index_count(tid2)? {
+            .Some(n) => assert n == 1u64,
+            .None => assert false,
+        }
+        let s2 = db2.create_session()
+        assert db2.scan(s2.tx, tid2)?.len() == 2u64
+        // DDL catalog carries the index too; reopening still enforces uniqueness.
+        let dup = try {
+            db2.insert(mut s2.tx, tid2, user_row(3i64, "Ada"))?
+            false
+        } catch {
+            lealone.common.DbError.Duplicate { .. } => true,
+            _ => ?,
+        }
+        assert dup
+        db2.rollback_session(mut s2)
+
+        let s3 = db2.create_session()
+        db2.insert(mut s3.tx, tid2, user_row(3i64, "Cid"))?
+        db2.commit_session(mut s3)?
+        let cp = db2.checkpoint_persistent()?
+        assert cp == 1u64
+        db2.close()
+        db.close()
+
+        let db3 = lealone.db.Database.open_persistent("pdb", cfg)?
+        let tid3 = match db3.find_table("users") {
+            .Some(t) => t,
+            .None => { assert false; 0u64 },
+        }
+        let s4 = db3.create_session()
+        assert db3.scan(s4.tx, tid3)?.len() == 3u64
+        db3.close()
+    }
+}
+
+test "column default autoincrement not null and index drop find" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("dbcols", lealone.common.default_config())
+        let cols: Vec<lealone.db.Column> = Vec.new()
+        let id_col = lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false).with_auto_increment()
+        let label_col = lealone.db.Column.new("label", lealone.db.ColumnKind.Text, false, false)
+            .with_default(lealone.common.text("anon"))
+        cols.push(id_col)
+        cols.push(label_col)
+        let tid = db.create_table("items", cols.clone())?
+        let rt = match db.table_row_type(tid)? {
+            .Some(rt) => rt,
+            .None => { assert false; lealone.db.RowType.new(Vec.new()) },
+        }
+        assert rt.columns[0].auto_increment
+        match rt.columns[1].default_value {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "anon",
+            .None => assert false,
+        }
+        let s = db.create_session()
+        let v1: Vec<lealone.common.Value> = Vec.new()
+        v1.push(lealone.common.Value.Null)
+        v1.push(lealone.common.text("a"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(v1))?
+        // NOT NULL violation on non-nullable non-autoincrement column.
+        let bad = try {
+            let vb: Vec<lealone.common.Value> = Vec.new()
+            vb.push(lealone.common.Value.Null)
+            vb.push(lealone.common.Value.Null)
+            db.insert(mut s.tx, tid, lealone.db.Row.new(vb))?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        let v2: Vec<lealone.common.Value> = Vec.new()
+        v2.push(lealone.common.Value.Null)
+        v2.push(lealone.common.text("b"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(v2))?
+        db.commit_session(mut s)?
+        let rows = db.scan(s.tx, tid)?
+        assert rows.len() == 2u64
+        assert rows[0].values[0] == lealone.common.int(1i64)
+        assert rows[1].values[0] == lealone.common.int(2i64)
+        // Uncommitted auto-increment row is visible to scan in the same transaction.
+        let v3: Vec<lealone.common.Value> = Vec.new()
+        v3.push(lealone.common.Value.Null)
+        v3.push(lealone.common.text("c"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(v3))?
+        let rows2 = db.scan(s.tx, tid)?
+        assert rows2.len() == 3u64
+        assert rows2[2].values[0] == lealone.common.int(3i64)
+        db.rollback_session(mut s)
+
+        let name_cols: Vec<u64> = Vec.new()
+        name_cols.push(1u64)
+        let iid = db.create_index(tid, "by_name", name_cols.clone(), true)?
+        match db.find_index("by_name") {
+            .Some(idx) => {
+                assert idx.id == iid
+                assert idx.table_id == tid
+            },
+            .None => assert false,
+        }
+        assert db.drop_index("by_name")?
+        assert db.find_index("by_name") is .None
+        assert !db.drop_index("by_name")?
+        let iid2 = db.create_index(tid, "by_name", name_cols, true)?
+        assert iid2 == 2u64
+        assert db.drop_table("items")?
+        assert db.table_count() == 0u64
+        assert db.find_table("items") is .None
+        let gone = try {
+            let _ = db.scan(s.tx, tid)?
+            false
+        } catch {
+            lealone.common.DbError.NotFound { .. } => true,
+            _ => ?,
+        }
+        assert gone
+        assert !db.drop_table("items")?
+        let tid_new = db.create_table("items", cols)?
+        assert tid_new != tid
+        assert db.scan(s.tx, tid_new)?.len() == 0u64
+        db.close()
+    }
+}
+
+test "persistent catalog roundtrips defaults autoincrement and dropped tables" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/opencode/blood-db-newfields-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("pdb2", cfg.clone())?
+        let cols: Vec<lealone.db.Column> = Vec.new()
+        cols.push(lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false).with_auto_increment())
+        cols.push(lealone.db.Column.new("label", lealone.db.ColumnKind.Text, false, false)
+            .with_default(lealone.common.text("x")))
+        let tid = db.create_table("auto_t", cols)?
+        let label_cols: Vec<u64> = Vec.new()
+        label_cols.push(1u64)
+        let idx_id = db.create_index(tid, "by_label", label_cols, false)?
+
+        let gone_cols: Vec<lealone.db.Column> = Vec.new()
+        gone_cols.push(lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false))
+        gone_cols.push(lealone.db.Column.new("v", lealone.db.ColumnKind.Text, false, true))
+        let gone_tid = db.create_table("gone", gone_cols)?
+        assert db.drop_table("gone")?
+
+        let s = db.create_session()
+        let kv: Vec<lealone.common.Value> = Vec.new()
+        kv.push(lealone.common.Value.Null)
+        kv.push(lealone.common.text("a"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(kv))?
+        db.commit_session(mut s)?
+        let kv2: Vec<lealone.common.Value> = Vec.new()
+        kv2.push(lealone.common.Value.Null)
+        kv2.push(lealone.common.text("b"))
+        db.insert(mut s.tx, tid, lealone.db.Row.new(kv2))?
+        db.commit_session(mut s)?
+        db.close()
+
+        let db2 = lealone.db.Database.open_persistent("pdb2", cfg.clone())?
+        assert db2.table_count() == 1u64
+        assert db2.find_table("gone") is .None
+        let tid2 = match db2.find_table("auto_t") {
+            .Some(t) => t,
+            .None => { assert false; 0u64 },
+        }
+        assert tid2 == tid
+        let rt2 = match db2.table_row_type(tid2)? {
+            .Some(rt) => rt,
+            .None => { assert false; lealone.db.RowType.new(Vec.new()) },
+        }
+        assert rt2.columns[0].auto_increment
+        match rt2.columns[1].default_value {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "x",
+            .None => assert false,
+        }
+        match db2.table_index_count(tid2)? {
+            .Some(n) => assert n == 1u64,
+            .None => assert false,
+        }
+        match db2.find_index("by_label") {
+            .Some(idx) => assert idx.id == idx_id,
+            .None => assert false,
+        }
+        let s2 = db2.create_session()
+        let rows = db2.scan(s2.tx, tid2)?
+        assert rows.len() == 2u64
+        assert rows[0].values[0] == lealone.common.int(1i64)
+        assert rows[1].values[0] == lealone.common.int(2i64)
+        let kv3: Vec<lealone.common.Value> = Vec.new()
+        kv3.push(lealone.common.Value.Null)
+        kv3.push(lealone.common.text("c"))
+        db2.insert(mut s2.tx, tid2, lealone.db.Row.new(kv3))?
+        db2.commit_session(mut s2)?
+        let rows3 = db2.scan(s2.tx, tid2)?
+        assert rows3.len() == 3u64
+        assert rows3[2].values[0] == lealone.common.int(3i64)
+
+        // Table ids continue after the previously created (and dropped) table id.
+        let fresh_cols: Vec<lealone.db.Column> = Vec.new()
+        fresh_cols.push(lealone.db.Column.new("id", lealone.db.ColumnKind.Int, true, false))
+        let fresh_tid = db2.create_table("fresh", fresh_cols)?
+        assert fresh_tid == 2u64
+        assert gone_tid == 1u64
+        assert db2.table_count() == 2u64
+        let cp = db2.checkpoint_persistent()?
+        assert cp >= 1u64
+        db2.close()
+
+        let db3 = lealone.db.Database.open_persistent("pdb2", cfg)?
+        assert db3.table_count() == 2u64
+        let tid3 = match db3.find_table("auto_t") {
+            .Some(t) => t,
+            .None => { assert false; 0u64 },
+        }
+        let rt3 = match db3.table_row_type(tid3)? {
+            .Some(rt) => rt,
+            .None => { assert false; lealone.db.RowType.new(Vec.new()) },
+        }
+        assert rt3.columns[0].auto_increment
+        match rt3.columns[1].default_value {
+            .Some(v) => assert lealone.common.Value.to_text(v) == "x",
+            .None => assert false,
+        }
+        let s3 = db3.create_session()
+        assert db3.scan(s3.tx, tid3)?.len() == 3u64
+        db3.close()
+    }
+}

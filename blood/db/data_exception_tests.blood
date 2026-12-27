@@ -1,0 +1,21 @@
+namespace lealone.db.tests;
+
+test "DataExceptionTest data errors are recognized" {
+    assert lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.get(lealone.common.ErrorCode.DivisionByZero1))
+    assert lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.get(lealone.common.ErrorCode.DataConversionError1))
+    assert lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.get(lealone.common.ErrorCode.ValueTooLong2))
+    assert lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.get(lealone.common.ErrorCode.NumericValueOutOfRange1))
+}
+
+test "DataExceptionTest non-data errors are not swallowed" {
+    assert !lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.get(lealone.common.ErrorCode.ParameterNotSet1))
+    assert !lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.get(lealone.common.ErrorCode.SyntaxError1))
+    assert !lealone.common.DbException.is_data_exception(
+        lealone.common.DbException.from_general("boom".clone()))
+}

@@ -1,0 +1,340 @@
+namespace lealone.server.tests;
+
+test "two schedulers execute concurrent requests on affine sessions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("sched", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(16u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(16u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let r0 = try { lealone.server.submit_sql(in0, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+            let r1 = try { lealone.server.submit_sql(in0, "INSERT INTO t VALUES (1, 'a')")? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+            let r2 = try { lealone.server.submit_sql(in1, "INSERT INTO t VALUES (2, 'b')")? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+            let r3 = try { lealone.server.submit_sql(in1, "SELECT * FROM t")? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+            let count = match r3 {
+                .Ok { rows, .. } => rows.len(),
+                .Error { .. } => 0u64,
+            }
+            match in0.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err {
+                    std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item),
+                },
+            }
+            match in1.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err {
+                    std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item),
+                },
+            }
+            let a = s0.join_ok()
+            let b = s1.join_ok()
+            let ok0 = match r0 { .Ok { .. } => true, .Error { .. } => false }
+            let ok1 = match r1 { .Ok { changes, .. } => changes == 1u64, .Error { .. } => false }
+            let ok2 = match r2 { .Ok { changes, .. } => changes == 1u64, .Error { .. } => false }
+            ok0 && ok1 && ok2 && count == 2u64 && a == 2u64 && b == 2u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+fn client_insert(inbox: std.sync.Channel<lealone.server.ServerJob>, id: i64) -> bool needs { std.sys.Fs } {
+    let sql = "INSERT INTO t VALUES (${id}, 'c')"
+    let r = try { lealone.server.submit_sql(inbox, sql)? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+    match r {
+        .Ok { changes, .. } => changes == 1u64,
+        .Error { .. } => false,
+    }
+}
+
+test "concurrent clients overlap on two schedulers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("sched2", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let setup = try { lealone.server.submit_sql(in0, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+            let setup_ok = match setup { .Ok { .. } => true, .Error { .. } => false }
+            let c0 = fork { client_insert(in0, 10i64) }
+            let c1 = fork { client_insert(in1, 20i64) }
+            let c2 = fork { client_insert(in0, 30i64) }
+            let c3 = fork { client_insert(in1, 40i64) }
+            let j0 = c0.join_ok()
+            let j1 = c1.join_ok()
+            let j2 = c2.join_ok()
+            let j3 = c3.join_ok()
+            let all_inserted = j0 && j1 && j2 && j3
+            let sel = try { lealone.server.submit_sql(in1, "SELECT * FROM t")? } catch { err => { dbg(err); lealone.net.Response.Error { msg: "fail" } } }
+            let count = match sel { .Ok { rows, .. } => rows.len(), .Error { .. } => 0u64 }
+            match in0.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item) },
+            }
+            match in1.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err { std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item) },
+            }
+            let a = s0.join_ok()
+            let b = s1.join_ok()
+            setup_ok && all_inserted && count == 4u64 && a == 3u64 && b == 3u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "scheduler affine session lifecycle and stats" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("sched_sessions", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let inbox = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let sched = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(7u64, h, inbox)
+            }
+            let sid = try {
+                lealone.server.open_session(inbox)?
+            } catch {
+                err => { dbg(err); 0u64 }
+            }
+            let create_ok = match (try {
+                lealone.server.execute_session(inbox, sid, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")?
+            } catch {
+                err => { dbg(err); lealone.net.Response.Error { msg: "fail" } }
+            }) {
+                .Ok { .. } => true,
+                .Error { .. } => false,
+            }
+            let insert_ok = match (try {
+                lealone.server.execute_session(inbox, sid, "INSERT INTO t VALUES (1, 'a')")?
+            } catch {
+                err => { dbg(err); lealone.net.Response.Error { msg: "fail" } }
+            }) {
+                .Ok { changes, .. } => changes == 1u64,
+                .Error { .. } => false,
+            }
+            let select_count = match (try {
+                lealone.server.execute_session_timeout(
+                    inbox,
+                    sid,
+                    "SELECT * FROM t",
+                    1_000_000_000u64,
+                )?
+            } catch {
+                err => { dbg(err); lealone.net.Response.Error { msg: "fail" } }
+            }) {
+                .Ok { rows, .. } => rows.len(),
+                .Error { .. } => 0u64,
+            }
+            let closed = try {
+                lealone.server.close_session(inbox, sid)?
+            } catch {
+                err => { dbg(err); 0u64 }
+            }
+            let after_close_error = match (try {
+                lealone.server.execute_session(inbox, sid, "SELECT * FROM t")?
+            } catch {
+                err => { dbg(err); lealone.net.Response.Error { msg: "fail" } }
+            }) {
+                .Ok { .. } => false,
+                .Error { .. } => true,
+            }
+            let missing_close = try {
+                lealone.server.close_session(inbox, 4242u64)?
+            } catch {
+                err => { dbg(err); 1u64 }
+            }
+            let st = try {
+                lealone.server.query_stats(inbox)?
+            } catch {
+                err => {
+                    dbg(err)
+                    lealone.server.SchedulerStats { scheduler_id: 0u64, handled: 0u64, active_sessions: 0u64, queued: 0u64 }
+                }
+            }
+            let stats_ok = st.scheduler_id == 7u64 && st.handled == 6u64 && st.active_sessions == 1u64 && st.queued == 0u64
+            match inbox.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err {
+                    std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item),
+                },
+            }
+            let handled = sched.join_ok()
+            sid == 1u64 && create_ok && insert_ok && select_count == 1u64 && closed == 1u64
+                && after_close_error && missing_close == 0u64 && stats_ok && handled == 6u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inbox, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "scheduler request timeout and bounded inbox backpressure" {
+    provide { std.sys.Host } {
+        let inbox = std.sync.Channel.new<lealone.server.ServerJob>(1u64)
+        let first = try {
+            lealone.server.try_submit_sql_async(inbox, "SELECT 1")?
+        } catch {
+            err => { dbg(err); std.sync.Channel.new<lealone.net.Response>(1u64) }
+        }
+        let _ = std.sync.Channel.into_vec<lealone.net.Response>(move first)
+        let full = try {
+            let r2 = lealone.server.try_submit_sql_async(inbox, "SELECT 2")?
+            let _ = std.sync.Channel.into_vec<lealone.net.Response>(move r2)
+            false
+        } catch {
+            lealone.common.DbError.Io { .. } => true,
+            err => { dbg(err); false }
+        }
+        let pending = lealone.server.inbox_pending(inbox)
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inbox, |move job| { lealone.server.release_job(move job) })
+
+        let inbox2 = std.sync.Channel.new<lealone.server.ServerJob>(4u64)
+        let timed_out = try {
+            let _ = lealone.server.submit_sql_timeout(inbox2, "SELECT 3", 1_000_000u64)?
+            false
+        } catch {
+            lealone.common.DbError.Timeout { .. } => true,
+            err => { dbg(err); false }
+        }
+        let pending2 = lealone.server.inbox_pending(inbox2)
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inbox2, |move job| { lealone.server.release_job(move job) })
+        assert full && pending == 1u64 && timed_out && pending2 == 1u64
+    }
+}
+
+test "scheduler selection helpers" {
+    assert lealone.server.round_robin_index(0u64, 2u64) == 0u64
+    assert lealone.server.round_robin_index(1u64, 2u64) == 1u64
+    assert lealone.server.round_robin_index(2u64, 2u64) == 0u64
+    assert lealone.server.round_robin_index(9u64, 0u64) == 0u64
+    let loads: Vec<u64> = Vec.new()
+    loads.push(5u64)
+    loads.push(2u64)
+    loads.push(2u64)
+    assert lealone.server.least_loaded_index(loads.view_of()) == 1u64
+    let empty: Vec<u64> = Vec.new()
+    assert lealone.server.least_loaded_index(empty.view_of()) == 0u64
+    let sel = lealone.server.SchedulerSelector.new(3u64)
+    let a = sel.next_index()
+    let b = sel.next_index()
+    let c = sel.next_index()
+    let d = sel.next_index()
+    assert a == 0u64 && b == 1u64 && c == 2u64 && d == 0u64
+}
+
+test "scheduler periodic IndexRebuilder task builds index while idle" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("sched_idx_periodic", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE idx_t(id int primary key, v int)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO idx_t SELECT X, X % 1000 FROM SYSTEM_RANGE(1, 25000)")?
+        db.close_session(mut s)
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let inbox = std.sync.Channel.new<lealone.server.ServerJob>(32u64)
+        let ok: bool = scope {
+            let sched = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(11u64, h, inbox)
+            }
+            let sid = try {
+                lealone.server.open_session(inbox)?
+            } catch {
+                err => { dbg(err); 0u64 }
+            }
+            let create_resp = try {
+                lealone.server.execute_session(inbox, sid, "CREATE INDEX idx_t_v ON idx_t(v)")?
+            } catch {
+                err => { dbg(err); lealone.net.Response.Error { msg: "create failed".clone() } }
+            }
+            let create_ok = match create_resp {
+                .Ok { .. } => true,
+                .Error { .. } => false,
+            }
+            assert create_ok
+            // Scheduler mode disables the per-statement cooperative fallback, so
+            // the index is still building until the scheduler periodic task runs.
+            let initially_building = shared.with_mutex(|mut mdb: lealone.db.Database| -> bool {
+                match lealone.db.Database.find_index(mdb, "idx_t_v".clone()) {
+                    Option.Some(idx) => idx.building
+                    Option.None => false
+                }
+            })
+            assert initially_building
+            // With the scheduler completely idle (no client jobs), the periodic
+            // task must backfill the index to completion.
+            let spins = 0u64
+            let built = false
+            while spins < 1000u64 && !built {
+                built = shared.with_mutex(|mut mdb: lealone.db.Database| -> bool {
+                    match lealone.db.Database.find_index(mdb, "idx_t_v".clone()) {
+                        Option.Some(idx) => !idx.building && idx.build_last_key is Option.None,
+                        Option.None => false,
+                    }
+                })
+                if !built {
+                    std.time.sleep(std.time.millis(5i64))
+                    spins += 1u64
+                }
+            }
+            assert built
+            let st = try {
+                lealone.server.query_stats(inbox)?
+            } catch {
+                err => { dbg(err); lealone.server.SchedulerStats { scheduler_id: 0u64, handled: 0u64, active_sessions: 0u64, queued: 0u64 } }
+            }
+            assert st.index_rebuild_ticks >= 1u64
+            let sel = try {
+                lealone.server.execute_session(inbox, sid, "SELECT COUNT(*) FROM idx_t WHERE v = 7")?
+            } catch {
+                err => { dbg(err); lealone.net.Response.Error { msg: "select failed".clone() } }
+            }
+            let count_ok = match sel {
+                .Ok { rows, .. } => rows.len() == 1u64
+                    && lealone.common.Value.to_text(rows[0u64][0u64].clone()) == "25",
+                .Error { .. } => false,
+            }
+            match inbox.send(lealone.server.ServerJob.Shutdown) {
+                .Ok(_) => {},
+                .Err(err) => match err {
+                    std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => lealone.server.release_job(move item),
+                },
+            }
+            let handled = sched.join_ok()
+            assert handled >= 3u64
+            create_ok && built && st.index_rebuild_ticks >= 1u64 && count_ok
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inbox, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

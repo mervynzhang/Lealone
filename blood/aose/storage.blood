@@ -1,0 +1,231 @@
+/// AOStorage: the storage engine facade that owns named maps and chunks.
+namespace lealone.aose;
+
+pub struct AOStorage {
+    pub config: lealone.common.Config,
+    pub storage_path: str,
+    pub closed: bool,
+    priv map_names: Vec<str>,
+    priv map_ids: std.Map<str, u64>,
+    priv maps: Vec<BTreeMap<lealone.common.Value, lealone.common.Value>>,
+    priv closed_map_ids: Vec<(str, u64)>,
+    pub chunks: ChunkManager,
+}
+
+pub fn AOStorage.new(config: lealone.common.Config) -> AOStorage {
+    AOStorage {
+        chunks: ChunkManager.new(config.chunk_size),
+        config: config.clone(),
+        storage_path: if config.persist { std.path.join(config.base_dir.clone(), "aose".clone()) } else { "".clone() },
+        closed: false,
+        map_names: Vec.new(),
+        map_ids: std.Map.new(),
+        maps: Vec.new(),
+        closed_map_ids: Vec.new(),
+    }
+}
+
+pub fn AOStorage.map_count(s: AOStorage) -> u64 {
+    let n = 0u64
+    for i in 0..s.map_names.len() {
+        if s.map_names[i].len() > 0u64 { n += 1u64 }
+    }
+    n
+}
+
+pub fn AOStorage.has_map(s: AOStorage, name: str) -> bool {
+    match s.map_ids.lookup(name) {
+        .Some(id) => id < s.map_names.len() && s.map_names[id] == name,
+        .None => false,
+    }
+}
+
+pub fn AOStorage.close_map(mut s: AOStorage, name: str) -> () {
+    match s.map_ids.lookup(name.clone()) {
+        .Some(id) => {
+            if id < s.map_names.len() && s.map_names[id] == name {
+                s.map_names[id] = "".clone()
+                let _ = s.map_ids.remove(name.clone())
+                s.closed_map_ids.push((name.clone(), id))
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn AOStorage.next_temporary_map_name(s: AOStorage) -> str {
+    "temp_map_${s.maps.len()}"
+}
+
+pub fn AOStorage.open_map_type(mut s: AOStorage, name: str, map_type: str) -> u64 fails { lealone.common.DbError } {
+    if map_type != "BTreeMap" && map_type != "AOSE" && map_type != "BTreeMap".clone() {
+        fail lealone.common.unsupported("Unknow map type: ${map_type}")
+    }
+    AOStorage.open_map(mut s, name)
+}
+
+pub fn AOStorage.backup_to(s: AOStorage, path: str) -> () needs { std.sys.Fs } fails { lealone.common.DbError } {
+    let out = "AOSE-BACKUP\n"
+    for i in 0..s.map_names.len() {
+        if s.map_names[i].len() > 0u64 {
+            std.text.push(mut out, "MAP:${s.map_names[i]}:${s.maps[i].len()}\n")
+        }
+    }
+    let bytes = std.bytes.of_str(out)
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail lealone.common.io("backup failed: ${path}"),
+    }
+}
+
+pub fn AOStorage.drop(mut s: AOStorage) -> () needs { std.sys.Fs } {
+    s.map_names = Vec.new()
+    s.map_ids = std.Map.new()
+    s.maps = Vec.new()
+    s.chunks = ChunkManager.new(s.config.chunk_size)
+    let dir = if s.storage_path.len() > 0u64 {
+        s.storage_path.clone()
+    } else {
+        std.path.join(s.config.base_dir.clone(), "aose".clone())
+    }
+    let _ = try {
+        lealone.fs.FileUtils.delete_recursive(dir)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn AOStorage.open_map(mut s: AOStorage, name: str) -> u64 {
+    if s.map_ids.lookup(name) is .Some(id) {
+        return id
+    }
+    // Reopen a closed map while preserving its data.
+    let reopen_idx = u64.MAX
+    let reopen_id = 0u64
+    for i in 0..s.closed_map_ids.len() {
+        if s.closed_map_ids[i].0 == name {
+            reopen_idx = i
+            reopen_id = s.closed_map_ids[i].1
+        }
+    }
+    if reopen_idx != u64.MAX {
+        let _ = s.closed_map_ids.try_remove(reopen_idx)
+        s.map_names[reopen_id] = name.clone()
+        s.map_ids.insert(name.clone(), reopen_id)
+        return reopen_id
+    }
+    let id = s.maps.len()
+    s.map_names.push(name.clone())
+    s.map_ids.insert(name.clone(), id)
+    s.maps.push(BTreeMap.new<lealone.common.Value, lealone.common.Value>(name))
+    id
+}
+
+pub fn AOStorage.map_name(s: AOStorage, map_id: u64) -> str fails { lealone.common.DbError } {
+    if map_id >= s.map_names.len() { fail lealone.common.not_found("map") }
+    s.map_names[map_id].clone()
+}
+
+pub fn AOStorage.put(
+    mut s: AOStorage,
+    map_id: u64,
+    move key: lealone.common.Value,
+    move value: lealone.common.Value,
+) fails { lealone.common.DbError } {
+    if s.closed { fail lealone.common.DbError.Closed }
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    let _ = s.maps[map_id].put(move key, move value)
+}
+
+pub fn AOStorage.get(
+    s: AOStorage,
+    map_id: u64,
+    key: lealone.common.Value,
+) -> Option<lealone.common.Value> fails { lealone.common.DbError } {
+    if s.closed { fail lealone.common.DbError.Closed }
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    s.maps[map_id].get_cloned(key)
+}
+
+pub fn AOStorage.contains(s: AOStorage, map_id: u64, key: lealone.common.Value) -> bool fails { lealone.common.DbError } {
+    if s.closed { fail lealone.common.DbError.Closed }
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    s.maps[map_id].contains(key)
+}
+
+pub fn AOStorage.remove(
+    mut s: AOStorage,
+    map_id: u64,
+    key: lealone.common.Value,
+) -> Option<lealone.common.Value> fails { lealone.common.DbError } {
+    if s.closed { fail lealone.common.DbError.Closed }
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    s.maps[map_id].remove(key)
+}
+
+pub fn AOStorage.map_len(s: AOStorage, map_id: u64) -> u64 fails { lealone.common.DbError } {
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    s.maps[map_id].len()
+}
+
+pub fn AOStorage.entries(
+    s: AOStorage,
+    map_id: u64,
+) -> Vec<(lealone.common.Value, lealone.common.Value)> fails { lealone.common.DbError } {
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    s.maps[map_id].entries()
+}
+
+pub fn AOStorage.clear_map(mut s: AOStorage, map_id: u64) -> () {
+    if map_id < s.maps.len() { lealone.aose.BTreeMap.clear(mut s.maps[map_id]) }
+}
+
+pub fn AOStorage.remove_map(mut s: AOStorage, map_id: u64) -> () {
+    if map_id < s.maps.len() {
+        let nm = s.map_names[map_id].clone()
+        let _ = s.map_ids.remove(nm)
+        lealone.aose.BTreeMap.clear(mut s.maps[map_id])
+    }
+}
+
+pub fn AOStorage.close(mut s: AOStorage) {
+    s.closed = true
+}
+
+pub fn AOStorage.get_storage_path(s: AOStorage) -> str {
+    s.storage_path.clone()
+}
+
+pub fn AOStorage.open_map_mode(
+    mut s: AOStorage,
+    name: str,
+    page_storage_mode: str,
+    page_size: u64,
+) -> u64 fails { lealone.common.DbError } {
+    let _ = page_size
+    if page_storage_mode != "ROW_STORAGE" && page_storage_mode != "COLUMN_STORAGE" {
+        fail lealone.common.unsupported("unknown page storage mode: ${page_storage_mode}")
+    }
+    AOStorage.open_map(mut s, name)
+}
+
+pub fn AOStorage.put_if_absent(
+    mut s: AOStorage,
+    map_id: u64,
+    key: lealone.common.Value,
+    value: lealone.common.Value,
+) -> bool fails { lealone.common.DbError } {
+    if s.closed { fail lealone.common.DbError.Closed }
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    if s.maps[map_id].contains(key.clone()) { return false }
+    let _ = s.maps[map_id].put(key.clone(), value.clone())
+    true
+}
+
+pub fn AOStorage.save_map(s: AOStorage, map_id: u64) -> () fails { lealone.common.DbError } {
+    if s.closed { fail lealone.common.DbError.Closed }
+    if map_id >= s.maps.len() { fail lealone.common.not_found("map") }
+    ()
+}

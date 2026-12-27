@@ -1,0 +1,53 @@
+namespace lealone.aose.tests;
+
+priv fn csm_worker(shared: std.sync.Shared<std.sync.Mutex<lealone.aose.AOStorage>>, v: str) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.aose.AOStorage>(move h)
+    h.with_mutex(|mut st: lealone.aose.AOStorage| -> bool {
+        let mid = lealone.aose.AOStorage.open_map(mut st, "ConcurrentStorageMapTest".clone())
+        let put_ok = try {
+            lealone.aose.AOStorage.put(mut st, mid, lealone.common.Value.Int(10i64),
+                lealone.common.Value.Text(v.clone()))?
+            true
+        } catch {
+            _ => false,
+        }
+        if !put_ok { return false }
+        let got: Option<lealone.common.Value> = try {
+            lealone.aose.AOStorage.get(st, mid, lealone.common.Value.Int(10i64))?
+        } catch {
+            _ => Option.None,
+        }
+        let val_ok = match got {
+            Option.Some(x) => {
+                let t = lealone.common.Value.to_text(x)
+                t == "a" || t == "b"
+            },
+            Option.None => false,
+        }
+        let has = try {
+            lealone.aose.AOStorage.contains(st, mid, lealone.common.Value.Int(10i64))?
+        } catch {
+            _ => false,
+        }
+        val_ok && has
+    })
+}
+
+test "ConcurrentStorageMapTest concurrent put get contains on shared map" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let st = lealone.aose.AOStorage.new(lealone.common.default_config())
+        let mid = lealone.aose.AOStorage.open_map(mut st, "ConcurrentStorageMapTest".clone())
+        lealone.aose.AOStorage.clear_map(mut st, mid)
+        let shared = std.sync.Shared.new_mutex<lealone.aose.AOStorage>(move st)
+        let ok: bool = scope {
+            let t1 = fork { csm_worker(shared, "a".clone()) }
+            let t2 = fork { csm_worker(shared, "b".clone()) }
+            let j1 = t1.join_ok()
+            let j2 = t2.join_ok()
+            j1 && j2
+        }
+        std.sync.Shared.release_mutex<lealone.aose.AOStorage>(move shared)
+        assert ok
+    }
+}

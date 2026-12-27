@@ -1,0 +1,117 @@
+namespace lealone.sql.tests;
+
+priv fn acu_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+priv fn acu_update_worker(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iters: u64) -> bool needs { std.sys.Fs } {
+    let _ = mt_try_exec(inbox, sid, "SET AUTOCOMMIT false")
+    let i = 0u64
+    while i < iters {
+        match mt_try_exec(inbox, sid, "UPDATE AsyncConcurrentUpdateTest SET f2=3 WHERE f1=1") {
+            .Ok { .. } => { let _ = mt_try_exec(inbox, sid, "COMMIT") },
+            .Error { .. } => { let _ = mt_try_exec(inbox, sid, "ROLLBACK") },
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn acu_delete_worker(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iters: u64) -> bool needs { std.sys.Fs } {
+    let _ = mt_try_exec(inbox, sid, "SET AUTOCOMMIT false")
+    let i = 0u64
+    while i < iters {
+        match mt_try_exec(inbox, sid, "DELETE FROM AsyncConcurrentUpdateTest WHERE f1=1") {
+            .Ok { .. } => { let _ = mt_try_exec(inbox, sid, "COMMIT") },
+            .Error { .. } => { let _ = mt_try_exec(inbox, sid, "ROLLBACK") },
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn acu_query_worker(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iters: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let i = 0u64
+    while i < iters {
+        match mt_try_exec(inbox, sid, "SELECT * FROM AsyncConcurrentUpdateTest WHERE f1=1") {
+            .Ok { rows, .. } => {
+                for r in 0..rows.len() {
+                    if rows[r].len() != 2u64 || rows[r][0].is_null() || rows[r][1].is_null() {
+                        ok = false
+                    }
+                }
+            },
+            .Error { .. } => { ok = false },
+        }
+        i += 1u64
+    }
+    ok
+}
+
+test "AsyncConcurrentUpdate concurrent updates deletes and queries complete" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("acu1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(128u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(128u64)
+        let in2 = std.sync.Channel.new<lealone.server.ServerJob>(128u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let s2 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(2u64, h, in2)
+            }
+            let _ = acu_ok(mt_try_submit(in0, "DROP TABLE IF EXISTS AsyncConcurrentUpdateTest"))
+            let _ = acu_ok(mt_try_submit(in0, "CREATE TABLE IF NOT EXISTS AsyncConcurrentUpdateTest (f1 int primary key, f2 long)"))
+            let _ = acu_ok(mt_try_submit(in0, "INSERT INTO AsyncConcurrentUpdateTest(f1, f2) VALUES(1, 2)"))
+            let sid0a = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid0b = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1a = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sid1b = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sid2a = try { lealone.server.open_session(in2)? } catch { err => { let _ = err; 0u64 } }
+            let sid2b = try { lealone.server.open_session(in2)? } catch { err => { let _ = err; 0u64 } }
+            let u0 = fork { acu_update_worker(in0, sid0a, 15u64) }
+            let u1 = fork { acu_update_worker(in0, sid0b, 15u64) }
+            let d0 = fork { acu_delete_worker(in1, sid1a, 15u64) }
+            let d1 = fork { acu_delete_worker(in1, sid1b, 15u64) }
+            let q0 = fork { acu_query_worker(in2, sid2a, 15u64) }
+            let q1 = fork { acu_query_worker(in2, sid2b, 15u64) }
+            let bu0 = u0.join_ok()
+            let bu1 = u1.join_ok()
+            let bd0 = d0.join_ok()
+            let bd1 = d1.join_ok()
+            let bq0 = q0.join_ok()
+            let bq1 = q1.join_ok()
+            let final_ok = match mt_try_exec(in0, sid0a, "SELECT * FROM AsyncConcurrentUpdateTest") {
+                .Ok { .. } => true,
+                .Error { .. } => false,
+            }
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            mt_shutdown(in2)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            let h2 = s2.join_ok()
+            bu0 && bu1 && bd0 && bd1 && bq0 && bq1 && final_ok && h0 >= 1u64 && h1 >= 1u64 && h2 >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in2, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}

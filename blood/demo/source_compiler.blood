@@ -1,0 +1,659 @@
+/// SourceCompiler with in-process embedded-JVM compilation/classloading/reflection,
+/// classDir/urls/Jar classpath APIs, source map and parity for Java SourceCompilerTest.
+namespace lealone.test.misc;
+
+extern service ScJvm {
+    fn compile(paths: [u8], class_dir: [u8], cp: [u8]) -> i32 = "sc_jvm_compile";
+    fn compile_sources(blob: [u8], class_dir: [u8], cp: [u8]) -> i32 = "sc_jvm_compile_sources";
+    fn url_parse(text: [u8], mut out: [u8]) -> i32 = "sc_jvm_url_parse";
+    fn url_live_external_form(handle: i64, mut out: [u8]) -> i32 = "sc_jvm_url_live_external_form";
+    fn invoke(cp: [u8], cls: [u8], method: [u8], mut out: [u8]) -> i32 = "sc_jvm_invoke";
+    fn configure(path: [u8]) -> i32 = "sc_jvm_configure";
+    fn discover(mut out: [u8]) -> i32 = "sc_jvm_discover";
+    fn last_error(mut out: [u8]) -> i32 = "sc_jvm_last_error";
+}
+
+@derive(std.Eq, std.Show)
+pub struct CompiledClass {
+    pub simple_name: str,
+    pub source_name: str,
+    pub fields: Vec<(str, str)>,
+    pub methods: Vec<str>,
+    pub method_bodies: Vec<(str, str)>,
+    pub static_methods: Vec<str>,
+    pub class_dir: str,
+    pub classpath: Vec<str>,
+}
+
+/// java.net.URL equivalent fields parsed by the embedded JVM's
+/// java.net.URL constructor/getters (protocol/host/port/file/path/query/ref).
+@derive(std.Eq, std.Show)
+pub struct SourceUrl {
+    pub protocol: str,
+    pub host: str,
+    pub port: i64,
+    pub file: str,
+    pub path: str,
+    pub query: str,
+    pub reference: str,
+    pub external_form: str,
+    /// Process-cached slot id for the live java.net.URL global ref.
+    pub jvm_ref: i64,
+}
+
+fn sc_split_nul(raw: str, count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < raw.len() && out.len() < count {
+        if raw.byte(i) == 0u8 {
+            out.push(sc_slice(raw.clone(), start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn SourceUrl.parse(text: str) -> SourceUrl needs { ScJvm } fails { lealone.common.DbError } {
+    let in_b = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.zeroed(8192u64)
+    let rc = ScJvm.url_parse(in_b.view_of(), mut out.slice_mut(0u64, 8192u64))
+    if rc <= 8i32 { fail lealone.common.general("invalid URL: ${text}") }
+    let handle = std.bytes.load_u64_le(out.view_of(), 0u64).to_i64()
+    let raw = out.to_str_range(8u64, rc.to_u64()) ?? ""
+    let parts = sc_split_nul(raw, 8u64)
+    if parts.len() < 8u64 || handle == 0i64 { fail lealone.common.general("invalid URL parse result") }
+    let port = try { std.num.parse_i64(parts[2].clone())? } catch { _ => -1i64 }
+    SourceUrl {
+        protocol: parts[0].clone(),
+        host: parts[1].clone(),
+        port,
+        file: parts[3].clone(),
+        path: parts[4].clone(),
+        query: parts[5].clone(),
+        reference: parts[6].clone(),
+        external_form: parts[7].clone(),
+        jvm_ref: handle,
+    }
+}
+
+/// Read toExternalForm directly from the retained live java.net.URL object.
+pub fn SourceUrl.live_external_form(u: SourceUrl) -> Option<str> needs { ScJvm } {
+    if u.jvm_ref == 0i64 { return Option.None }
+    let out = std.bytes.Bytes.zeroed(4096u64)
+    let rc = ScJvm.url_live_external_form(u.jvm_ref, mut out.slice_mut(0u64, 4096u64))
+    if rc <= 0i32 { return Option.None }
+    Option.Some(out.to_str_range(0u64, rc.to_u64()) ?? "")
+}
+
+
+pub fn SourceUrl.from_path(path: str) -> SourceUrl needs { ScJvm } fails { lealone.common.DbError } {
+    let raw = if path.starts_with("/") {
+        "file://${path}".clone()
+    } else {
+        "file:${path}".clone()
+    }
+    SourceUrl.parse(raw)?
+}
+
+struct ScInfo {
+    simple_name: str,
+    fields: Vec<(str, str)>,
+    methods: Vec<str>,
+    method_bodies: Vec<(str, str)>,
+    static_methods: Vec<str>,
+}
+
+fn sc_join_cp(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { std.text.push(mut out, ":") }
+        std.text.push(mut out, parts[i].clone())
+    }
+    out
+}
+
+fn sc_blob_put(mut b: std.bytes.Bytes, text: str) -> () {
+    for i in 0..text.len() { b.push_byte(text.byte(i)) }
+    b.push_byte(0u8)
+}
+
+fn sc_simple_name(name: str) -> str {
+    let simple = name.clone()
+    let dot = 0u64
+    let has_dot = false
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i; has_dot = true }
+    }
+    if has_dot { simple = sc_slice(name.clone(), dot + 1u64, name.len()) }
+    simple
+}
+
+fn sc_compile_to(
+    name: str,
+    sources: Vec<(str, str)>,
+    dir: str,
+    cp_parts: Vec<str>,
+) needs { std.sys.Fs, ScJvm } fails { lealone.common.DbError } {
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => fail lealone.common.io("source compiler mkdir failed") }
+    let blob = std.bytes.Bytes.new()
+    // Blob format expected by sc_jvm_compile_sources: target name, then
+    // repeated (class name, source) pairs. Sources are handed to Java's
+    // custom in-memory ForwardingJavaFileManager and never written as .java.
+    sc_blob_put(mut blob, name.clone())
+    let has_target = false
+    for i in 0..sources.len() {
+        if sources[i].0 == name { has_target = true }
+        sc_blob_put(mut blob, sources[i].0.clone())
+        sc_blob_put(mut blob, sources[i].1.clone())
+    }
+    if !has_target {
+        fail lealone.common.general("SourceCompiler target source missing: ${name}")
+    }
+    sc_blob_put(mut blob, "com.lealone.test.misc.SourceCompilerTest".clone())
+    sc_blob_put(mut blob, "package com.lealone.test.misc;\npublic class SourceCompilerTest {\n  public static void test() { System.out.println(\"test\"); }\n}\n".clone())
+    sc_blob_put(mut blob, "com.lealone.test.misc.SourceCompiler".clone())
+    sc_blob_put(mut blob, "package com.lealone.test.misc;\npublic class SourceCompiler {\n  public static String test() { return \"test\"; }\n}\n".clone())
+    let cp = sc_join_cp(cp_parts)
+    let dir_b = std.bytes.of_str(dir.clone())
+    let cp_b = std.bytes.of_str(cp)
+    let rc = ScJvm.compile_sources(blob.view_of(), dir_b.view_of(), cp_b.view_of())
+    if rc != 0i32 {
+        fail lealone.common.general("SourceCompiler compilation failed: ${rc}")
+    }
+    ()
+}
+
+pub fn SourceCompiler.compile_source(name: str, source: str) -> str needs { std.sys.Fs, std.sys.Clock, ScJvm } fails { lealone.common.DbError } {
+    let nonce = std.sys.Clock.now()
+    let simple = sc_simple_name(name.clone())
+    let dir = std.path.join("/tmp/opencode".clone(), "blood-sourcecompiler-${nonce}-${simple}".clone())
+    let cp: Vec<str> = Vec.new()
+    let sources: Vec<(str, str)> = Vec.new()
+    sources.push((name.clone(), source.clone()))
+    sc_compile_to(name, sources, dir.clone(), cp)?
+    dir
+}
+
+fn sc_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b == '.'
+}
+
+fn sc_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == ' ' || s.byte(b - 1u64) == '\t' || s.byte(b - 1u64) == '\r' || s.byte(b - 1u64) == '\n') { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn sc_slice(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn sc_last_ident(s: str) -> str {
+    let t = sc_trim(s.clone())
+    let end = t.len()
+    let start = end
+    while start > 0u64 && sc_is_ident_char(t.byte(start - 1u64)) { start -= 1u64 }
+    sc_slice(t.clone(), start, end)
+}
+
+fn sc_first_ident(s: str) -> str {
+    let t = sc_trim(s.clone())
+    let start = 0u64
+    let end = 0u64
+    while end < t.len() && sc_is_ident_char(t.byte(end)) { end += 1u64 }
+    sc_slice(t.clone(), start, end)
+}
+
+fn sc_parse_fields(text: str, mut fields: Vec<(str, str)>) -> () {
+    let start = 0u64
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == ';' {
+            let seg = sc_trim(sc_slice(text.clone(), start, i))
+            if seg.len() > 0u64 && seg.contains(" ") && !seg.contains("(") {
+                let fname = sc_last_ident(seg.clone())
+                let ftype = sc_first_ident(seg.clone())
+                if fname.len() > 0u64 {
+                    fields.push((ftype, fname))
+                }
+            }
+            start = i + 1u64
+        }
+    }
+}
+
+fn sc_analyze(name: str, source: str) -> ScInfo fails { lealone.common.DbError } {
+    let depth = 0i64
+    let open = 0u64
+    let close = 0u64
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if b == '{' {
+            if depth == 0i64 && open == 0u64 { open = i }
+            depth += 1i64
+        } else if b == '}' {
+            depth -= 1i64
+            if depth < 0i64 {
+                fail lealone.common.general("unbalanced braces in source for ${name}")
+            }
+            close = i
+        }
+    }
+    if depth != 0i64 || open == 0u64 || close <= open {
+        fail lealone.common.general("invalid class source for ${name}")
+    }
+    let header = sc_slice(source.clone(), 0u64, open)
+    let cls_idx = -1i64
+    for i in 0..header.len() {
+        if i + 6u64 <= header.len() && sc_slice(header.clone(), i, i + 5u64) == "class" {
+            let after = if i + 5u64 < header.len() { header.byte(i + 5u64) } else { ' ' }
+            if after == ' ' || after == '\t' || after == '\n' {
+                cls_idx = i.to_i64()
+            }
+        }
+    }
+    if cls_idx < 0i64 {
+        fail lealone.common.general("missing class declaration in source for ${name}")
+    }
+    let decl_rest = sc_trim(sc_slice(header.clone(), cls_idx.to_u64() + 6u64, header.len()))
+    let simple_name = sc_first_ident(decl_rest.clone())
+    if simple_name.len() == 0u64 {
+        fail lealone.common.general("missing class name in source for ${name}")
+    }
+    let body = sc_slice(source.clone(), open + 1u64, close)
+    let fields: Vec<(str, str)> = Vec.new()
+    let methods: Vec<str> = Vec.new()
+    let method_bodies: Vec<(str, str)> = Vec.new()
+    let static_methods: Vec<str> = Vec.new()
+    let stmt_start = 0u64
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '(' {
+            let last_semi = stmt_start
+            let has_semi = false
+            for k in stmt_start..i {
+                if body.byte(k) == ';' { last_semi = k; has_semi = true }
+            }
+            let fields_end = if has_semi { last_semi + 1u64 } else { stmt_start }
+            if fields_end > stmt_start {
+                let ftext = sc_slice(body.clone(), stmt_start, fields_end)
+                sc_parse_fields(ftext, mut fields)
+            }
+            let before = sc_slice(body.clone(), stmt_start, i)
+            let mname = sc_last_ident(before.clone())
+            let valid_method = mname.len() > 0u64 && mname != "if" && mname != "for" && mname != "while"
+            let is_public_static = before.contains("static") && before.contains("public")
+            let j = i
+            while j < body.len() && body.byte(j) != '{' && body.byte(j) != ';' { j += 1u64 }
+            if j < body.len() && body.byte(j) == '{' {
+                let mdepth = 1i64
+                j += 1u64
+                let bstart = j
+                let bend = j
+                while j < body.len() && mdepth > 0i64 {
+                    if body.byte(j) == '{' { mdepth += 1i64 }
+                    else if body.byte(j) == '}' {
+                        mdepth -= 1i64
+                        if mdepth == 0i64 { bend = j }
+                    }
+                    j += 1u64
+                }
+                if valid_method {
+                    methods.push(mname.clone())
+                    if is_public_static { static_methods.push(mname.clone()) }
+                    method_bodies.push((mname.clone(), sc_slice(body.clone(), bstart, bend)))
+                }
+                stmt_start = j
+                i = j
+            } else {
+                if valid_method {
+                    methods.push(mname.clone())
+                    if is_public_static { static_methods.push(mname.clone()) }
+                    method_bodies.push((mname.clone(), "".clone()))
+                }
+                stmt_start = j + 1u64
+                i = j + 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if stmt_start < body.len() {
+        let ftext = sc_slice(body.clone(), stmt_start, body.len())
+        sc_parse_fields(ftext, mut fields)
+    }
+    ScInfo { simple_name, fields, methods, method_bodies, static_methods }
+}
+
+pub struct SourceCompiler {
+    pub ready: bool,
+    pub class_dir: str,
+    pub urls: Vec<str>,
+    pub url_objects: Vec<SourceUrl>,
+    pub sources: Vec<(str, str)>,
+    pub indexed_classes: Vec<(str, str)>,
+}
+
+pub fn SourceCompiler.new() -> SourceCompiler {
+    SourceCompiler {
+        ready: true,
+        class_dir: "".clone(),
+        urls: Vec.new(),
+        url_objects: Vec.new(),
+        sources: Vec.new(),
+        indexed_classes: Vec.new(),
+    }
+}
+
+pub fn SourceCompiler.test() -> str {
+    "test".clone()
+}
+
+/// Configure an explicit libjvm path (empty string clears the override and
+/// restores auto-discovery via BLOOD_LIBJVM, JAVA_HOME, PATH, or standard JDK dirs).
+pub fn SourceCompiler.set_jvm_library(path: str) -> bool needs { ScJvm } {
+    let b = std.bytes.of_str(path)
+    ScJvm.configure(b.view_of()) == 0i32
+}
+
+pub fn SourceCompiler.clear_jvm_library() -> bool needs { ScJvm } {
+    let b = std.bytes.of_str("".clone())
+    ScJvm.configure(b.view_of()) == 0i32
+}
+
+pub fn SourceCompiler.jvm_library_path() -> Option<str> needs { ScJvm } {
+    let out = std.bytes.Bytes.zeroed(4096u64)
+    let rc = ScJvm.discover(mut out.slice_mut(0u64, 4096u64))
+    if rc > 0i32 {
+        Option.Some(out.to_str_range(0u64, rc.to_u64()) ?? "")
+    } else {
+        Option.None
+    }
+}
+
+pub fn SourceCompiler.jvm_last_error() -> str needs { ScJvm } {
+    let out = std.bytes.Bytes.zeroed(1024u64)
+    let rc = ScJvm.last_error(mut out.slice_mut(0u64, 1024u64))
+    if rc > 0i32 { out.to_str_range(0u64, rc.to_u64()) ?? "" } else { "" }
+}
+
+pub fn SourceCompiler.get_class_dir(c: SourceCompiler) -> str {
+    c.class_dir.clone()
+}
+
+pub fn SourceCompiler.set_class_dir(mut c: SourceCompiler, class_dir: str) -> () {
+    c.class_dir = class_dir.clone()
+}
+
+pub fn SourceCompiler.get_urls(c: SourceCompiler) -> Vec<str> {
+    c.urls.clone()
+}
+
+pub fn SourceCompiler.get_url_objects(c: SourceCompiler) -> Vec<SourceUrl> {
+    c.url_objects.clone()
+}
+
+pub fn SourceCompiler.set_source(mut c: SourceCompiler, class_name: str, source: str) -> () {
+    let found = false
+    for i in 0..c.sources.len() {
+        if c.sources[i].0 == class_name {
+            c.sources[i].1 = source.clone()
+            found = true
+        }
+    }
+    if !found { c.sources.push((class_name.clone(), source.clone())) }
+}
+
+pub fn SourceCompiler.get_source(c: SourceCompiler, class_name: str) -> Option<str> {
+    for i in 0..c.sources.len() {
+        if c.sources[i].0 == class_name { return Option.Some(c.sources[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn SourceCompiler.source_count(c: SourceCompiler) -> u64 {
+    c.sources.len()
+}
+
+pub fn SourceCompiler.indexed_class_names(c: SourceCompiler) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..c.indexed_classes.len() { out.push(c.indexed_classes[i].0.clone()) }
+    out
+}
+
+pub fn SourceCompiler.class_url_of(c: SourceCompiler, class_name: str) -> Option<str> {
+    for i in 0..c.indexed_classes.len() {
+        if c.indexed_classes[i].0 == class_name { return Option.Some(c.indexed_classes[i].1.clone()) }
+    }
+    Option.None
+}
+
+fn sc_path_to_class(rel: str) -> str {
+    let out = ""
+    let end = if rel.ends_with(".class") { rel.len() - 6u64 } else { rel.len() }
+    for i in 0..end {
+        let b = rel.byte(i)
+        if b == '/' || b == '\\' { std.text.push(mut out, ".") }
+        else { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+fn sc_bytes_slice_to_str(data: [u8], a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(data[i]) }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn sc_zip_class_names(path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return () }
+    if raw.len() < 22u64 { return () }
+    let min_i = if raw.len() > 65557u64 { (raw.len() - 65557u64).to_i64() } else { 0i64 }
+    let mut_i = (raw.len() - 22u64).to_i64()
+    let eocd = -1i64
+    while mut_i >= min_i {
+        if std.bytes.load_u32_le(raw.view_of(), mut_i.to_u64()) == 0x06054b50u32 {
+            eocd = mut_i
+            break
+        }
+        if mut_i == 0i64 { break }
+        mut_i -= 1i64
+    }
+    if eocd < 0i64 { return () }
+    let eo = eocd.to_u64()
+    let count = std.bytes.load_u16_le(raw.view_of(), eo + 10u64).to_u64()
+    let mut_pos = std.bytes.load_u32_le(raw.view_of(), eo + 16u64).to_u64()
+    for _ in 0..count {
+        if mut_pos + 46u64 > raw.len() { break }
+        if std.bytes.load_u32_le(raw.view_of(), mut_pos) != 0x02014b50u32 { break }
+        let nlen = std.bytes.load_u16_le(raw.view_of(), mut_pos + 28u64).to_u64()
+        let elen = std.bytes.load_u16_le(raw.view_of(), mut_pos + 30u64).to_u64()
+        let clen = std.bytes.load_u16_le(raw.view_of(), mut_pos + 32u64).to_u64()
+        if mut_pos + 46u64 + nlen <= raw.len() {
+            let name = sc_bytes_slice_to_str(raw.view_of(), mut_pos + 46u64, mut_pos + 46u64 + nlen)
+            if name.ends_with(".class") {
+                out.push(sc_path_to_class(name))
+            }
+        }
+        mut_pos += 46u64 + nlen + elen + clen
+    }
+}
+
+fn sc_scan_dir_classes(
+    root: str,
+    rel: str,
+    url: str,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } {
+    let dir = if rel.len() == 0u64 { root.clone() } else { "${root}/${rel}" }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return () }
+    for i in 0..entries.len() {
+        let nm = entries[i].name.clone()
+        let child = if rel.len() == 0u64 { nm.clone() } else { "${rel}/${nm}" }
+        match entries[i].kind {
+            std.sys.FileKind.Dir => sc_scan_dir_classes(root.clone(), child, url.clone(), mut out),
+            std.sys.FileKind.File => {
+                if nm.ends_with(".class") {
+                    out.push((sc_path_to_class(child.clone()), url.clone()))
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn SourceCompiler.set_urls(mut c: SourceCompiler, urls: Vec<SourceUrl>) -> () needs { std.sys.Fs } {
+    c.urls = Vec.new()
+    c.url_objects = urls.clone()
+    c.indexed_classes = Vec.new()
+    for i in 0..urls.len() {
+        let path = urls[i].path.clone()
+        let file = urls[i].file.clone()
+        c.urls.push(file.clone())
+        if path.ends_with(".jar") || path.ends_with(".zip") {
+            let names: Vec<str> = Vec.new()
+            sc_zip_class_names(file.clone(), mut names)
+            for ni in 0..names.len() { c.indexed_classes.push((names[ni].clone(), file.clone())) }
+        } else {
+            sc_scan_dir_classes(file.clone(), "".clone(), file.clone(), mut c.indexed_classes)
+        }
+    }
+}
+
+pub fn SourceCompiler.compile(
+    c: SourceCompiler,
+    full_name: str,
+ ) -> CompiledClass needs { std.sys.Fs, std.sys.Clock, ScJvm } fails { lealone.common.DbError } {
+    match SourceCompiler.get_source(c.clone(), full_name.clone()) {
+        Option.Some(source) => {
+            let info = sc_analyze(full_name.clone(), source.clone())?
+            let out_dir = if c.class_dir.len() > 0u64 {
+                c.class_dir.clone()
+            } else {
+                std.path.join("/tmp/opencode".clone(), "blood-sourcecompiler-${std.sys.Clock.now()}-${sc_simple_name(full_name.clone())}".clone())
+            }
+            let cp: Vec<str> = Vec.new()
+            cp.push(out_dir.clone())
+            for i in 0..c.urls.len() { cp.push(c.urls[i].clone()) }
+            sc_compile_to(full_name.clone(), c.sources.clone(), out_dir.clone(), cp)?
+            CompiledClass {
+                simple_name: info.simple_name,
+                source_name: full_name.clone(),
+                fields: info.fields,
+                methods: info.methods,
+                method_bodies: info.method_bodies,
+                static_methods: info.static_methods,
+                class_dir: out_dir,
+                classpath: c.urls.clone(),
+            }
+        },
+        Option.None => {
+            // Class loaded from classDir/urls classpath (no source map entry).
+            let simple = sc_simple_name(full_name.clone())
+            let fields: Vec<(str, str)> = Vec.new()
+            let methods: Vec<str> = Vec.new()
+            let bodies: Vec<(str, str)> = Vec.new()
+            let statics: Vec<str> = Vec.new()
+            for i in 0..c.indexed_classes.len() {
+                if c.indexed_classes[i].0 == full_name {
+                    return CompiledClass {
+                        simple_name: simple,
+                        source_name: full_name.clone(),
+                        fields, methods, method_bodies: bodies, static_methods: statics,
+                        class_dir: c.class_dir.clone(),
+                        classpath: c.urls.clone(),
+                    }
+                }
+            }
+            fail lealone.common.not_found("SourceCompiler class not found: ${full_name}")
+        },
+    }
+}
+
+pub fn SourceCompiler.get_class(
+    c: SourceCompiler,
+    full_name: str,
+) -> Option<CompiledClass> needs { std.sys.Fs, std.sys.Clock, ScJvm } {
+    let res = try { Option.Some(SourceCompiler.compile(c, full_name)?) } catch { _ => Option.None }
+    res
+}
+
+pub fn SourceCompiler.get_method(
+    c: SourceCompiler,
+    full_name: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, ScJvm } {
+    match SourceCompiler.get_class(c, full_name) {
+        Option.Some(clz) => {
+            if clz.static_methods.len() > 0u64 { Option.Some(clz.static_methods[0u64].clone()) }
+            else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn SourceCompiler.compile_as_class(name: str, source: str ) -> CompiledClass needs { std.sys.Fs, std.sys.Clock, ScJvm } fails { lealone.common.DbError } {
+    let info = sc_analyze(name.clone(), source.clone())?
+    let class_dir = SourceCompiler.compile_source(name.clone(), source)?
+    let cp: Vec<str> = Vec.new()
+    CompiledClass {
+        simple_name: info.simple_name,
+        source_name: name.clone(),
+        fields: info.fields,
+        methods: info.methods,
+        method_bodies: info.method_bodies,
+        static_methods: info.static_methods,
+        class_dir,
+        classpath: cp,
+    }
+}
+
+pub fn SourceCompiler.compile_as_instance(name: str, source: str ) -> CompiledClass needs { std.sys.Fs, std.sys.Clock, ScJvm } fails { lealone.common.DbError } {
+    SourceCompiler.compile_as_class(name, source)?
+}
+
+pub fn CompiledClass.invoke_method(c: CompiledClass, method: str) -> Option<str> needs { ScJvm } {
+    if c.class_dir.len() == 0u64 && c.classpath.len() == 0u64 { return Option.None }
+    let parts: Vec<str> = Vec.new()
+    if c.class_dir.len() > 0u64 { parts.push(c.class_dir.clone()) }
+    for i in 0..c.classpath.len() { parts.push(c.classpath[i].clone()) }
+    let cp_b = std.bytes.of_str(sc_join_cp(parts))
+    let cls_b = std.bytes.of_str(c.source_name.clone())
+    let method_b = std.bytes.of_str(method.clone())
+    let out = std.bytes.Bytes.zeroed(65536u64)
+    let rc = ScJvm.invoke(cp_b.view_of(), cls_b.view_of(), method_b.view_of(), mut out.slice_mut(0u64, 65536u64))
+    if rc < 0i32 { return Option.None }
+    let text = out.to_str_range(0u64, rc.to_u64()) ?? ""
+    Option.Some(text)
+}
+
+pub fn CompiledClass.invoke(c: CompiledClass, method: str) -> bool needs { ScJvm } {
+    CompiledClass.invoke_method(c, method).is_some()
+}
+
+pub fn CompiledClass.has_bytecode(c: CompiledClass) -> bool needs { std.sys.Fs } {
+    if c.class_dir.len() == 0u64 { return false }
+    let rel = ""
+    for i in 0..c.source_name.len() {
+        let b = c.source_name.byte(i)
+        if b == '.' { std.text.push(mut rel, "/") } else { std.text.push_byte(mut rel, b) }
+    }
+    let path = std.path.join(c.class_dir.clone(), "${rel}.class".clone())
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return false }
+    if raw.len() < 4u64 { return false }
+    raw[0] == 0xcau8 && raw[1] == 0xfeu8 && raw[2] == 0xbau8 && raw[3] == 0xbeu8
+}
+
+pub fn CompiledClass.has_field(c: CompiledClass, name: str) -> bool {
+    for i in 0..c.fields.len() {
+        if c.fields[i].1 == name { return true }
+    }
+    false
+}

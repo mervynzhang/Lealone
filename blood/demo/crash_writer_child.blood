@@ -1,0 +1,212 @@
+namespace lealone.demo.child;
+
+priv fn crw_write_marker(base: str, name: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(std.path.join(base, name), std.bytes.of_str("ready".clone()).view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn crw_exec(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    sql: str,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    shared.with_mutex(|mut db: lealone.db.Database| -> bool {
+        let s = db.create_session()
+        let ok = try {
+            let _ = lealone.sql.execute(mut db, mut s, sql.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        db.close_session(mut s)
+        ok
+    })
+}
+
+priv fn crw_leave_txn_open(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } {
+    shared.with_mutex(|mut db: lealone.db.Database| -> bool {
+        let s = db.create_session()
+        let ok = try {
+            let _ = lealone.sql.execute(mut db, mut s, "SET AUTOCOMMIT false".clone())?
+            let _ = lealone.sql.execute(mut db, mut s, "UPDATE t SET v = 'dirty' WHERE id = 1".clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        // Intentionally do not close the session: the uncommitted transaction stays open
+        // and must be lost when the parent sends SIGKILL.
+        let _ = s
+        ok
+    })
+}
+
+priv fn crw_pending_wal(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+) -> u64 needs { std.sys.Fs } {
+    shared.with_mutex(|mut db: lealone.db.Database| -> u64 {
+        lealone.db.Database.pending_wal_bytes(db)
+    })
+}
+
+priv fn crw_flush_count(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+) -> u64 needs { std.sys.Fs } {
+    shared.with_mutex(|mut db: lealone.db.Database| -> u64 {
+        db.engine.wal_flush_count
+    })
+}
+
+priv fn crw_stop_load(stop: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    stop.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn crw_stop_set(stop: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) -> () {
+    let _ = stop.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.store(v, std.sync.Ordering.Release)
+        v
+    })
+}
+
+priv fn crw_bg_loop(
+    move shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    defer std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+    defer std.sync.Shared.release_atomic<u64>(move stop)
+    let last = std.sys.Clock.now()
+    while crw_stop_load(stop) == 0u64 {
+        std.time.sleep(std.time.nanos(2_000_000u64))
+        let now = std.sys.Clock.now()
+        let elapsed = (now - last) / 1_000_000u64
+        if elapsed > 0u64 {
+            let _ = shared.with_mutex(|mut db: lealone.db.Database| -> u64 {
+                let n = try { lealone.db.Database.poll_log_sync(mut db, elapsed)? } catch {
+                    _ => 0u64,
+                }
+                n
+            })
+            last = now
+        }
+    }
+}
+
+priv fn crw_run_scenario(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.db.Database>>,
+    base: str,
+    scenario: str,
+    sync_type: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let ops_ok = crw_exec(shared, "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY, v VARCHAR(200))".clone())
+    if !ops_ok { return false }
+    let marker_written = false
+    if scenario == "txn-atomicity" {
+        let a = crw_exec(shared, "INSERT INTO t VALUES (1, 'committed1')".clone())
+        let b = crw_exec(shared, "INSERT INTO t VALUES (2, 'committed2')".clone())
+        let c = crw_leave_txn_open(shared)
+        if !(a && b && c) { return false }
+    } else if scenario == "commit-durability" || scenario == "bulk-load" {
+        let idx = crw_exec(shared, "CREATE INDEX IF NOT EXISTS idx_t_v ON t(v)".clone())
+        let n = if scenario == "bulk-load" { 1000u64 } else { 100u64 }
+        let ins_ok = true
+        for i in 0..n {
+            if !crw_exec(shared, "INSERT INTO t VALUES (${i}, 'v${i}')".clone()) { ins_ok = false }
+        }
+        if !(idx && ins_ok) { return false }
+    } else if scenario == "checkpoint" {
+        let a = crw_exec(shared, "INSERT INTO t SELECT X, 'v'||X FROM SYSTEM_RANGE(1, 100)".clone())
+        let b = crw_exec(shared, "CHECKPOINT SYNC".clone())
+        if !(a && b) { return false }
+    } else if scenario == "log-sync" || scenario == "log-sync-periodic" {
+        let idx = crw_exec(shared, "CREATE INDEX IF NOT EXISTS idx_t_v ON t(v)".clone())
+        let n = if scenario == "log-sync-periodic" { 1000u64 } else { 100u64 }
+        let ins_ok = true
+        for i in 0..n {
+            if !crw_exec(shared, "INSERT INTO t VALUES (${i}, 'v${i}')".clone()) { ins_ok = false }
+        }
+        if !(idx && ins_ok) { return false }
+        // Wait for the real background log-sync task to flush pending WAL at the loop interval.
+        let tries = 0u64
+        while crw_pending_wal(shared) > 0u64 && tries < 2000u64 {
+            std.time.sleep(std.time.nanos(1_000_000u64))
+            tries += 1u64
+        }
+        if crw_pending_wal(shared) > 0u64 { return false }
+        if sync_type == "periodic" && n > 0u64 {
+            // Verify the flush came from the background task, not an inline poll in main.
+            if crw_flush_count(shared) == 0u64 { return false }
+        }
+    } else if scenario == "lob" {
+        let t = crw_exec(shared, "CREATE TABLE IF NOT EXISTS lob_t (id INT PRIMARY KEY, tag VARCHAR(200), c CLOB)".clone())
+        let idx = crw_exec(shared, "CREATE INDEX IF NOT EXISTS idx_lob_tag ON lob_t(tag)".clone())
+        let base_row = crw_exec(shared, "INSERT INTO lob_t VALUES (1, 'baseline', repeat('A', 1048576))".clone())
+        if !(t && idx && base_row) { return false }
+        if !crw_write_marker(base.clone(), "ready.marker".clone()) { return false }
+        marker_written = true
+        let _big = crw_exec(shared, "INSERT INTO lob_t VALUES (2, 'inflight', repeat('B', 5242880))".clone())
+        if !crw_write_marker(base.clone(), "lob_done.marker".clone()) { return false }
+    } else {
+        let a = crw_exec(shared, "INSERT INTO t VALUES (1, 'committed1')".clone())
+        let b = crw_exec(shared, "INSERT INTO t VALUES (2, 'committed2')".clone())
+        let c = crw_leave_txn_open(shared)
+        if !(a && b && c) { return false }
+    }
+    if !marker_written {
+        if !crw_write_marker(base.clone(), "ready.marker".clone()) { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let rc = try {
+        let args = std.os.args()
+        if args.len() < 2u64 { return 2u8 }
+        let base = args[0].clone()
+        let dbname = args[1].clone()
+        let scenario = if args.len() >= 3u64 { args[2].clone() } else { "txn-atomicity".clone() }
+        let sync_type = if args.len() >= 4u64 {
+            args[3].clone()
+        } else if scenario == "log-sync-periodic" { "periodic".clone() } else { "instant".clone() }
+        let done = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let cmap: Vec<(str, str)> = Vec.new()
+            cmap.push(("base_dir".clone(), base.clone()))
+            cmap.push(("redo_log_dir".clone(), "redo_log".clone()))
+            cmap.push(("log_sync_type".clone(), sync_type.clone()))
+            cmap.push(("embedded".clone(), "true".clone()))
+            cmap.push(("log_sync_service_loop_interval".clone(), "10".clone()))
+            let cfg = lealone.common.Config.from_map(cmap).with_persistence(true)
+            let db = lealone.db.Database.open_persistent(dbname, cfg)?
+            let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+            let stop = std.sync.Shared.new_atomic<u64>(0u64)
+            let ops_ok: bool = scope {
+                let bg = fork {
+                    let hs = shared.share()
+                    let hstop = stop.share()
+                    crw_bg_loop(move hs, move hstop)
+                }
+                let ok = crw_run_scenario(shared, base.clone(), scenario.clone(), sync_type.clone())
+                crw_stop_set(stop, 1u64)
+                let _ = bg.join_ok()
+                ok
+            }
+            std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+            std.sync.Shared.release_atomic<u64>(move stop)
+            ops_ok
+        }
+        if !done { return 3u8 }
+        0u8
+    } catch {
+        _ => 3u8,
+    }
+    // Keep process alive until parent sends SIGKILL.
+    if rc == 0u8 {
+        while true {
+            std.time.sleep(std.time.nanos(50_000_000u64))
+        }
+    }
+    rc
+}

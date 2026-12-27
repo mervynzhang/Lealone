@@ -1,0 +1,79 @@
+namespace lealone.client.tests;
+
+fn tr_resp_ok(resp: lealone.net.Response) -> bool {
+    match resp {
+        .Ok { .. } => true,
+        .Error { .. } => false,
+    }
+}
+
+fn tr_workflow(port: u16) -> bool needs { std.sys.Net } {
+    let c = try { lealone.client.ClientSession.open(port)? } catch { err => { dbg(err); return false } }
+    let ok = try {
+        let tr = lealone.client.TraceSystem.new(lealone.client.TraceSystem.DEBUG())
+        let enabled_ok = lealone.client.TraceSystem.enabled(tr.clone(), lealone.client.TraceLevel.Debug) && !lealone.client.TraceSystem.enabled(tr.clone(), lealone.client.TraceLevel.Off)
+        let r0 = lealone.client.ClientSession.execute_traced(c, mut tr, "DROP TABLE IF EXISTS TraceTest".clone())?
+        let r1 = lealone.client.ClientSession.execute_traced(c, mut tr, "CREATE TABLE IF NOT EXISTS TraceTest (f1 int, f2 long)".clone())?
+        let r2 = lealone.client.ClientSession.execute_traced(c, mut tr, "INSERT INTO TraceTest(f1, f2) VALUES(1, 1)".clone())?
+        let r3 = lealone.client.ClientSession.execute_traced(c, mut tr, "SELECT * FROM TraceTest".clone())?
+        let entries = lealone.client.TraceSystem.entries(tr.clone())
+        let sql_lines = 0u64
+        let ok_lines = 0u64
+        for i in 0..entries.len() {
+            if entries[i].starts_with("SQL:") { sql_lines += 1u64 }
+            if entries[i].starts_with("OK:") { ok_lines += 1u64 }
+        }
+        let debug_ok = tr_resp_ok(r0) && tr_resp_ok(r1) && tr_resp_ok(r2) && tr_resp_ok(r3) && sql_lines == 4u64 && ok_lines == 4u64
+        // INFO level records SQL but not OK debug responses
+        let tr_info = lealone.client.TraceSystem.new(lealone.client.TraceSystem.INFO())
+        let ri = try {
+            lealone.client.ClientSession.execute_traced(c, mut tr_info, "SELECT 1".clone())?
+        } catch {
+            err => { dbg(err); lealone.net.Response.Error { msg: "err".clone() } },
+        }
+        let info_entries = lealone.client.TraceSystem.entries(tr_info.clone())
+        let info_ok = tr_resp_ok(ri) && info_entries.len() == 1u64 && info_entries[0].starts_with("SQL:")
+        // OFF records nothing
+        let tr_off = lealone.client.TraceSystem.new(lealone.client.TraceSystem.OFF())
+        let ro = try {
+            lealone.client.ClientSession.execute_traced(c, mut tr_off, "SELECT 2".clone())?
+        } catch {
+            err => { dbg(err); lealone.net.Response.Error { msg: "err".clone() } },
+        }
+        let off_ok = tr_resp_ok(ro) && lealone.client.TraceSystem.count(tr_off) == 0u64
+        // ERROR logging
+        let tr_err = lealone.client.TraceSystem.new(lealone.client.TraceSystem.ERROR())
+        let re = try {
+            lealone.client.ClientSession.execute_traced(c, mut tr_err, "SELECT * FROM missing_trace_table".clone())?
+        } catch {
+            err => { dbg(err); lealone.net.Response.Error { msg: "err".clone() } },
+        }
+        let err_entries = lealone.client.TraceSystem.entries(tr_err.clone())
+        let err_ok = !tr_resp_ok(re) && err_entries.len() == 1u64 && err_entries[0].starts_with("ERROR:")
+        enabled_ok && debug_ok && info_ok && off_ok && err_ok
+    } catch {
+        err => { dbg(err); false },
+    }
+    lealone.client.ClientSession.close(move c)
+    ok
+}
+
+test "client TraceSystem debug info error off levels trace SQL execution" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("trace_client1", lealone.common.default_config())
+        let srv = lealone.net.NetServer.listen(0u16)?
+        let port = srv.port
+        let ok: bool = scope {
+            let client = fork { tr_workflow(port) }
+            let served = try {
+                lealone.server.serve_once(mut db, move srv)?
+            } catch {
+                err => { dbg(err); 0u64 },
+            }
+            let client_ok = client.join_ok()
+            client_ok && served >= 6u64
+        }
+        db.close()
+        assert ok
+    }
+}

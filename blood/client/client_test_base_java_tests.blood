@@ -1,0 +1,16 @@
+namespace lealone.client.tests;
+
+test "ClientTestBase global timeout rule equivalent uses 300s DiagnosticTimeout rule" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let timeout_ns = DiagnosticTimeout.seconds(300u64)
+        assert timeout_ns == 300_000_000_000u64
+        // Exercise the timeout branch with a short budget while keeping the rule shape.
+        let timed = DiagnosticTimeout.run(50_000_000u64, "ClientTestBaseRule".clone(), 200_000_000u64)
+        assert timed.timed_out
+        assert timed.error.contains("TestTimedOutException")
+        assert timed.output.contains("ClientTestBaseRule")
+        assert timed.output.contains("线程栈结束")
+        let fast = DiagnosticTimeout.run(500_000_000u64, "ClientTestBaseFast".clone(), 10_000_000u64)
+        assert !fast.timed_out && fast.error.len() == 0u64
+    }
+}

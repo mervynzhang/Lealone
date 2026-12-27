@@ -1,0 +1,17 @@
+/// Lealone server layer, Blood core form: protocol dispatcher and TCP request loop.
+Package {
+    name: "server"
+    caps: [.Net, .Clock, .Scheduler, .Fs]
+    test_caps: [.Net, .Clock, .Scheduler, .Fs, .Stdio]
+    deps: [
+        Dep { name: "common", caps: [], allow_ffi: true }
+        Dep { name: "db", caps: [.Fs, .Clock] }
+        Dep { name: "sql", caps: [.Fs, .Clock] }
+        Dep { name: "net", caps: [.Net, .Clock, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "client", caps: [.Net, .Clock, .Scheduler, .Fs] }]
+    batches: [
+        Batch { name: "server", include: ["server/*.blood"], exclude: ["server/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["server/*_tests.blood"] }
+    ]
+}

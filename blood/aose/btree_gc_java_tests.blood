@@ -1,0 +1,1026 @@
+namespace lealone.aose.tests;
+
+test "BTreeGCTest full GC retains values cursor and post-GC put" {
+    let m = lealone.aose.BTreeMap.new<i64, str>("BTreeGCTest".clone())
+    for i in 1i64..=10000i64 {
+        let _ = m.put(i, "value-${i}")
+    }
+    let expected_pages = m.page_count()
+    let expected_nodes = m.node_page_count()
+    assert expected_pages > 1u64 && expected_nodes >= 1u64
+    assert m.resident_pages == expected_pages && m.dirty_pages == expected_pages
+    assert m.resident_nodes == expected_nodes && m.dirty_nodes == expected_nodes
+    assert m.page_loads == expected_pages
+    let full_mem = m.memory_space_used()
+    assert full_mem > 0u64
+    assert m.collect_dirty_memory() == full_mem
+    m.save()
+    assert m.dirty_pages == 0u64 && m.dirty_nodes == 0u64 && m.collect_dirty_memory() == 0u64
+    assert m.memory_space_used() == full_mem
+    assert m.page_writes == expected_pages && m.node_writes == expected_nodes
+
+    let limit = full_mem / 2u64
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, full_mem)
+    let cur = m.cursor()
+    let n = 0u64
+    let running = true
+    while running {
+        match cur.next() {
+            Option.Some(kv) => {
+                let _ = kv.0
+                n += 1u64
+            },
+            Option.None => running = false,
+        }
+    }
+    assert n == 10000u64
+    assert m.resident_pages == expected_pages && m.page_hits >= expected_pages
+    assert m.resident_nodes == expected_nodes && m.node_hits >= expected_nodes
+    let before_gc = m.memory_space_used()
+    m.gc()
+    let after_gc = m.memory_space_used()
+    assert m.gc_count == 1u64 && m.gc_calls == 1u64
+    assert after_gc < before_gc && after_gc > 0u64
+    assert after_gc <= limit
+    assert m.reclaimed_bytes == before_gc - after_gc
+    assert m.resident_pages < expected_pages
+    for i in 1i64..=10000i64 {
+        match m.get_cloned_tracked(i) { Option.Some(x) => assert x == "value-${i}", Option.None => assert false }
+    }
+    assert m.resident_pages == expected_pages
+    let _ = m.put(1i64, "v1".clone())
+    assert m.dirty_pages == 1u64 && m.dirty_nodes >= 1u64
+    m.gc()
+    m.full_gc()
+    assert m.full_gc_count == 1u64
+    // Only the dirty leaf and its dirty ancestor node path are pinned.
+    assert m.resident_pages == 1u64
+    assert m.dirty_pages == 1u64 && m.dirty_nodes >= 1u64
+    assert m.memory_space_used() > 0u64
+    assert m.memory_space_used() == m.collect_dirty_memory()
+    match m.get_cloned(1i64) { Option.Some(x) => assert x == "v1", Option.None => assert false }
+    assert m.len() == 10000u64
+    m.save()
+    assert m.collect_dirty_memory() == 0u64 && m.dirty_pages == 0u64 && m.dirty_nodes == 0u64
+    m.full_gc()
+    assert m.full_gc_count == 2u64
+    assert m.resident_pages == 0u64 && m.resident_nodes == 0u64 && m.memory_space_used() == 0u64
+    match m.get_cloned_tracked(5000i64) { Option.Some(x) => assert x == "value-5000", Option.None => assert false }
+    assert m.resident_pages == 1u64 && m.memory_space_used() > 0u64
+    let cur2 = m.cursor()
+    let n2 = 0u64
+    let running2 = true
+    while running2 {
+        match cur2.next() {
+            Option.Some(_) => n2 += 1u64,
+            Option.None => running2 = false,
+        }
+    }
+    assert n2 == 10000u64
+    assert m.resident_pages == expected_pages && m.resident_nodes == expected_nodes
+    // Reloaded pages carry both page object and serialized buff memory.
+    assert m.page_buff_resident_at(0u64)
+    assert m.node_buff_resident_at(0u64)
+    assert m.memory_space_used() > full_mem
+}
+
+test "BTreeMap memory accounting tracks dirty save and removals" {
+    let m = lealone.aose.BTreeMap.new<i64, str>("BTreeMemory".clone())
+    assert m.memory_space_used() == 0u64 && m.collect_dirty_memory() == 0u64
+    let _ = m.put(1i64, "one".clone())
+    assert m.page_count() == 1u64 && m.node_page_count() == 0u64
+    assert m.resident_pages == 1u64 && m.dirty_pages == 1u64
+    assert m.memory_space_used() > 0u64
+    assert m.memory_space_used() == m.page_memory_at(0u64)
+    assert m.page_buff_memory_at(0u64) > 0u64
+    assert m.collect_dirty_memory() == m.memory_space_used()
+    m.save()
+    assert m.collect_dirty_memory() == 0u64 && m.memory_space_used() > 0u64
+    m.gc()
+    assert m.gc_calls == 1u64 && m.gc_count == 0u64 && m.memory_space_used() > 0u64
+    let _ = m.remove(1i64)
+    assert m.len() == 0u64 && m.memory_space_used() == 0u64 && m.collect_dirty_memory() == 0u64
+    for i in 1i64..=1000i64 { let _ = m.put(i, "value-${i}") }
+    let pcount = m.page_count()
+    assert pcount > 0u64 && m.resident_pages == pcount && m.dirty_pages == pcount
+    assert m.collect_dirty_memory() > 0u64
+    for i in 1i64..=1000i64 { let _ = m.remove(i) }
+    assert m.len() == 0u64 && m.memory_space_used() == 0u64
+    let _ = m.put(5i64, "v".clone())
+    assert m.memory_space_used() > 0u64
+    m.clear()
+    assert m.memory_space_used() == 0u64 && m.collect_dirty_memory() == 0u64
+}
+
+test "BTreeGC serialized page sizes match Java KeyValuePage NodePage encoding" {
+    let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeSize".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m.put(i, "v${i}") }
+    assert m.page_count() == 3u64 && m.node_page_count() == 3u64
+    // Actual Java KeyValuePage serialization length for leaf page 0 (keys 1,2).
+    let leaf = lealone.aose.NativeKeyValueLeafPage.new()
+    for i in 1i64..=2i64 {
+        leaf.keys.push(lealone.aose.NativeValue.Long(i))
+        leaf.values.push(lealone.aose.NativeValue.Text("v${i}"))
+    }
+    let leaf_raw = lealone.aose.encode_value_kv_leaf_page(leaf, 2u32, 0u32, 2u32)
+    assert leaf_raw.len() == m.page_buff_memory_at(0u64)
+    // Java KeyValuePage object memory: 144 + key memory (ValueLong 24 each) +
+    // ValueString memory (16 + 2 * len) for "v1"/"v2" => 144 + 2*24 + 2*20 = 232.
+    assert m.page_memory_at(0u64) == 232u64
+    // Actual Java NodePage serialization length for bottom node 0 (2 leaf children).
+    let n0 = lealone.aose.NativeValueNodePage.new()
+    n0.keys.push(lealone.aose.NativeValue.Long(2i64))
+    n0.children.push(lealone.aose.make_page_pos(2u32, 0u32, 0u32))
+    n0.children.push(lealone.aose.make_page_pos(2u32, 100u32, 0u32))
+    n0.child_replication_host_ids.push(0i32)
+    n0.child_replication_host_ids.push(0i32)
+    let n0_raw = lealone.aose.encode_value_node_page(n0, 2u32, 0u32, 2u32)
+    assert n0_raw.len() == m.node_buff_memory_at(0u64)
+    // NodePage object memory: 144 + 2 children * 16 + key memory 24 = 200.
+    assert m.node_memory_at(0u64) == 200u64
+    // Multi-level root node (level 2) has node children (1-byte child type).
+    let root_idx = m.node_page_count() - 1u64
+    assert m.node_level_at(root_idx) == 2u64
+    let root = lealone.aose.NativeValueNodePage.new()
+    root.keys.push(lealone.aose.NativeValue.Long(4i64))
+    root.children.push(lealone.aose.make_page_pos(2u32, 0u32, 1u32))
+    root.children.push(lealone.aose.make_page_pos(2u32, 100u32, 1u32))
+    let root_raw = lealone.aose.encode_value_node_page(root, 2u32, 0u32, 2u32)
+    assert root_raw.len() == m.node_buff_memory_at(root_idx)
+}
+
+test "BTreeMap real per-page page/buff two-tier LRU dirty pinning and reclamation" {
+    let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeLRU".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m.put(i, "v${i}") }
+    assert m.page_count() == 3u64 && m.node_page_count() == 3u64
+    assert m.node_level_at(0u64) == 1u64 && m.node_level_at(1u64) == 1u64
+    assert m.node_level_at(2u64) == 2u64
+    assert m.page_key_count_at(0u64) == 2u64 && m.page_key_count_at(1u64) == 2u64 && m.page_key_count_at(2u64) == 2u64
+    assert m.node_key_count_at(0u64) == 1u64 && m.node_child_count_at(0u64) == 2u64
+    assert m.node_key_count_at(1u64) == 0u64 && m.node_child_count_at(1u64) == 1u64
+    assert m.node_key_count_at(2u64) == 1u64 && m.node_child_count_at(2u64) == 2u64
+    assert m.resident_pages == 3u64 && m.dirty_pages == 3u64
+    assert m.resident_nodes == 3u64 && m.dirty_nodes == 3u64
+    let initial_mem = m.memory_space_used()
+    assert initial_mem > 0u64 && m.collect_dirty_memory() == initial_mem
+
+    // Dirty pages and dirty node pages are pinned (pos==0): gc cannot evict them.
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, 2u64)
+    m.gc()
+    assert m.gc_count == 1u64
+    assert m.resident_pages == 3u64 && m.resident_nodes == 3u64
+    assert m.memory_space_used() == initial_mem && m.reclaimed_bytes == 0u64
+
+    m.save()
+    assert m.dirty_pages == 0u64 && m.dirty_nodes == 0u64 && m.collect_dirty_memory() == 0u64
+    assert m.page_writes == 3u64 && m.node_writes == 3u64
+    assert m.memory_space_used() == initial_mem
+
+    // Full GC releases clean leaf and node pages bottom-up, both page and buff.
+    m.full_gc()
+    assert m.resident_pages == 0u64 && m.resident_nodes == 0u64 && m.memory_space_used() == 0u64
+    // Reload all leaves in distinct wall-clock milliseconds (page2, page0, page1);
+    // reloads carry page+buff.
+    provide { std.sys.Clock.Live } {
+        assert m.touch_key(5i64)
+        std.time.sleep(std.time.millis(5))
+        assert m.touch_key(1i64)
+        std.time.sleep(std.time.millis(5))
+        assert m.touch_key(3i64)
+        std.time.sleep(std.time.millis(5))
+    }
+    assert m.resident_pages == 3u64 && m.resident_nodes == 3u64
+    assert m.page_resident_at(0u64) && m.page_buff_resident_at(0u64)
+    assert m.page_resident_at(1u64) && m.page_buff_resident_at(1u64)
+    assert m.page_resident_at(2u64) && m.page_buff_resident_at(2u64)
+    assert m.node_page_resident_at(0u64) && m.node_buff_resident_at(0u64)
+    assert m.node_page_resident_at(2u64) && m.node_buff_resident_at(2u64)
+
+    // Leaf pages sorted by last access: page2, page0 are the first half and release
+    // both page+buff; with budget one byte above that, page1 releases page only and
+    // retains its serialized buff (Java gcType 1) until further pressure.
+    let loaded_mem = m.memory_space_used()
+    let p2_total = m.page_memory_at(2u64) + m.page_buff_memory_at(2u64)
+    let p0_total = m.page_memory_at(0u64) + m.page_buff_memory_at(0u64)
+    let p1_page = m.page_memory_at(1u64)
+    let after_first_half = loaded_mem - p2_total - p0_total
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, (after_first_half - 1u64) * 2u64)
+    m.gc()
+    assert !m.page_resident_at(2u64) && !m.page_buff_resident_at(2u64)
+    assert !m.page_resident_at(0u64) && !m.page_buff_resident_at(0u64)
+    assert !m.page_resident_at(1u64) && m.page_buff_resident_at(1u64)
+    assert m.resident_pages == 0u64
+    assert m.memory_space_used() == after_first_half - p1_page
+    // Bottom-level node pages release page before buff under tighter budget.
+    let nodes_mem = m.memory_space_used() - m.page_buff_memory_at(1u64)
+    let n0_page = m.node_memory_at(0u64) + m.node_memory_at(1u64)
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, (nodes_mem - n0_page) * 2u64)
+    m.gc()
+    assert m.node_level_at(0u64) == 1u64
+    assert !m.node_page_resident_at(0u64) && m.node_buff_resident_at(0u64)
+    assert !m.node_page_resident_at(1u64) && m.node_buff_resident_at(1u64)
+    // Root node stays resident because its children still hold buffs.
+    assert m.node_page_resident_at(2u64) && m.node_buff_resident_at(2u64)
+
+    // Dirtying a page clears its buff and pins the leaf plus ancestor node path.
+    let _ = m.put(3i64, "x3".clone())
+    assert m.dirty_pages == 1u64
+    assert m.page_resident_at(1u64) && !m.page_buff_resident_at(1u64)
+    assert m.dirty_nodes == 2u64 && m.dirty_nodes > 0u64
+    m.full_gc()
+    assert m.dirty_pages == 1u64 && m.resident_pages == 1u64
+    assert m.resident_nodes == 2u64
+    assert m.memory_space_used() == m.collect_dirty_memory()
+    assert m.collect_dirty_memory() > 0u64
+    m.save()
+    m.full_gc()
+    assert m.resident_pages == 0u64 && m.resident_nodes == 0u64 && m.memory_space_used() == 0u64
+    let cur = m.cursor()
+    let n = 0u64
+    let running = true
+    while running {
+        match cur.next() {
+            Option.Some(_) => n += 1u64,
+            Option.None => running = false,
+        }
+    }
+    assert n == 6u64
+    assert m.resident_pages == 3u64 && m.resident_nodes == 3u64
+    assert m.memory_space_used() > initial_mem
+}
+
+test "BTreeGC wall-clock quick release age and hits heuristics" {
+    // Pages written without access retain lastTime=0 (Java PageInfo default), so
+    // the 5-minute age rule quick-releases them before LRU when memory is tight.
+    let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeQuickOld".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m.put(i, "v${i}") }
+    assert m.page_count() == 3u64 && m.node_page_count() == 3u64
+    m.save()
+    assert m.page_last_time_at(0u64) == 0u64 && m.page_hits_at(0u64) == 0u64
+    // Touch leaf pages 0 and 1 so only leaf page 2 and its parent node 1 remain old.
+    assert m.touch_key(1i64) && m.touch_key(3i64)
+    assert m.page_last_time_at(0u64) > 0u64
+    assert m.page_last_time_at(1u64) > 0u64
+    assert m.page_last_time_at(2u64) == 0u64
+    let used = m.memory_space_used()
+    // Saved pages retain the page object only (buff was cleared by save).
+    let leaf2_total = m.page_memory_at(2u64)
+    let node1_total = m.node_memory_at(1u64)
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, (used - leaf2_total - node1_total) * 2u64)
+    let before_gc = m.memory_space_used()
+    m.gc()
+    assert m.gc_count == 1u64
+    assert m.last_gc_time > 0u64
+    // Old page/node were quick-released; memory then fell to the limit so the LRU
+    // phase was skipped and the recently accessed leaf pages stay resident.
+    assert !m.page_resident_at(2u64)
+    assert !m.node_page_resident_at(1u64)
+    assert m.page_resident_at(0u64) && !m.page_buff_resident_at(0u64)
+    assert m.page_resident_at(1u64) && !m.page_buff_resident_at(1u64)
+    assert m.node_page_resident_at(0u64) && m.node_page_resident_at(2u64)
+    assert m.reclaimed_bytes == leaf2_total + node1_total
+
+    // hits < 2 && interval > 1000ms also quick-releases, while hits >= 2 with the
+    // same age stays for the LRU phase. Use real wall-clock time.
+    let m2 = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeQuickHits".clone(), 24u64)
+    for i in 1i64..=4i64 { let _ = m2.put(i, "x${i}") }
+    assert m2.page_count() == 2u64 && m2.node_page_count() == 1u64
+    m2.save()
+    assert m2.touch_key(1i64)         // page 0: hits=1
+    assert m2.touch_key(3i64)         // page 1: hit #1
+    assert m2.touch_key(4i64)         // page 1: hit #2
+    assert m2.page_hits_at(0u64) == 1u64
+    assert m2.page_hits_at(1u64) == 2u64
+    let t0 = m2.page_last_time_at(0u64)
+    assert t0 > 0u64
+    provide { std.sys.Clock.Live } {
+        std.time.sleep(std.time.millis(1100i64))
+    }
+    let used2 = m2.memory_space_used()
+    let page0_total = m2.page_memory_at(0u64)
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m2, (used2 - page0_total) * 2u64)
+    m2.gc()
+    assert m2.gc_count == 1u64
+    // page 0 (hits<2, idle >1s) quick-released; page 1 (hits=2) was queued for
+    // LRU, but the quick pass met the budget so LRU was skipped.
+    assert !m2.page_resident_at(0u64) && !m2.page_buff_resident_at(0u64)
+    assert m2.page_resident_at(1u64) && !m2.page_buff_resident_at(1u64)
+    assert m2.node_page_resident_at(0u64) && !m2.node_buff_resident_at(0u64)
+    assert m2.memory_space_used() == used2 - page0_total
+    assert m2.reclaimed_bytes == page0_total
+}
+
+test "BTreeGC page lock CAS prevents reclamation and rejects stale versions" {
+    let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeLockCAS".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m.put(i, "v${i}") }
+    m.save()
+    let saved_ver = m.page_info_version_at(0u64)
+    assert saved_ver > 0u64
+
+    // SchedulerLock-style tryLock: only one owner, same owner cannot re-lock.
+    assert m.try_lock_page(0u64, 42u64)
+    assert m.page_lock_owner_at(0u64) == 42u64
+    assert !m.try_lock_page(0u64, 43u64)
+    assert !m.try_lock_page(0u64, 42u64)
+    assert !m.try_lock_page(0u64, 0u64)
+    assert m.try_lock_page(1u64, 43u64)
+    m.unlock_page(1u64)
+    m.unlock_page(0u64)
+    assert m.page_lock_owner_at(0u64) == 0u64
+    assert m.try_lock_page(0u64, 7u64)
+
+    // A locked page is not GC-able even by fullGc; its ancestor path stays too.
+    m.full_gc()
+    assert m.page_resident_at(0u64)
+    assert !m.page_resident_at(1u64) && !m.page_resident_at(2u64)
+    assert m.node_page_resident_at(0u64)
+    m.unlock_page(0u64)
+    m.full_gc()
+    assert m.resident_pages == 0u64 && m.resident_nodes == 0u64
+    assert m.memory_space_used() == 0u64
+
+    // Node page locks are tracked independently and block fullGc node release.
+    assert m.touch_key(1i64) && m.touch_key(3i64) && m.touch_key(5i64)
+    assert m.try_lock_node(0u64, 9u64)
+    assert m.node_lock_owner_at(0u64) == 9u64
+    assert !m.try_lock_node(0u64, 10u64)
+    m.full_gc()
+    assert m.node_page_resident_at(0u64) && m.node_buff_resident_at(0u64)
+    assert m.resident_pages == 0u64
+    m.unlock_node(0u64)
+    m.full_gc()
+    assert m.resident_pages == 0u64 && m.resident_nodes == 0u64
+
+    // PageInfo CAS: markDirty/save/release replace PageInfo and bump the version;
+    // stale versions fail, and gc_page_cas releases only when version and lock match.
+    let m2 = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeCAS2".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m2.put(i, "v${i}") }
+    m2.save()
+    let v_saved = m2.page_info_version_at(0u64)
+    let _ = m2.put(1i64, "w1".clone())
+    let v_dirty = m2.page_info_version_at(0u64)
+    assert v_dirty != v_saved && m2.dirty_pages == 1u64
+    let dirty_used = m2.memory_space_used()
+    assert !m2.gc_page_cas(0u64, v_saved, 0u64)
+    assert m2.page_resident_at(0u64) && m2.memory_space_used() == dirty_used
+    m2.save()
+    let v_clean = m2.page_info_version_at(0u64)
+    assert v_clean != v_dirty
+    let saved_used = m2.memory_space_used()
+    assert !m2.gc_page_cas(0u64, v_dirty, 0u64)
+    assert m2.page_resident_at(0u64) && m2.memory_space_used() == saved_used
+    assert m2.gc_page_cas(0u64, v_clean, 0u64)
+    assert !m2.page_resident_at(0u64)
+    assert m2.page_info_version_at(0u64) == v_clean + 1u64
+    assert m2.memory_space_used() < saved_used
+    // Locked pages reject gc_page_cas even with the current version.
+    let v1 = m2.page_info_version_at(1u64)
+    assert m2.try_lock_page(1u64, 55u64)
+    assert !m2.gc_page_cas(1u64, v1, 0u64)
+    assert m2.page_resident_at(1u64)
+    m2.unlock_page(1u64)
+    assert m2.gc_page_cas(1u64, v1, 0u64)
+    // Node CAS behaves the same way.
+    let nv = m2.node_info_version_at(0u64)
+    assert m2.try_lock_node(0u64, 56u64)
+    assert !m2.gc_node_cas(0u64, nv, 0u64)
+    m2.unlock_node(0u64)
+    assert m2.gc_node_cas(0u64, nv, 0u64)
+}
+
+priv fn btgc_concurrent_gc_worker(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.aose.BTreeMap<i64, str>>>,
+) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.aose.BTreeMap<i64, str>>(move h)
+    let ok = true
+    for _ in 0..20u64 {
+        let one = h.with_mutex(|mut m: lealone.aose.BTreeMap<i64, str>| -> bool {
+            lealone.aose.BTreeMap.full_gc(mut m)
+            lealone.aose.BTreeMap.gc(mut m)
+            true
+        })
+        if !one { ok = false }
+    }
+    ok
+}
+
+priv fn btgc_concurrent_put_worker(
+    shared: std.sync.Shared<std.sync.Mutex<lealone.aose.BTreeMap<i64, str>>>,
+    rounds: u64,
+) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release_mutex<lealone.aose.BTreeMap<i64, str>>(move h)
+    h.with_mutex(|mut m: lealone.aose.BTreeMap<i64, str>| -> bool {
+        let ok = true
+        let r = 0u64
+        while r < rounds {
+            for i in 1i64..=100i64 {
+                let _ = lealone.aose.BTreeMap.put(mut m, i, "v-${i}-${r}")
+                if i % 13i64 == 0i64 {
+                    match lealone.aose.BTreeMap.get_cloned_tracked(mut m, i) {
+                        Option.Some(x) => { if x != "v-${i}-${r}" { ok = false } },
+                        Option.None => ok = false,
+                    }
+                }
+            }
+            lealone.aose.BTreeMap.save(mut m)
+            r += 1u64
+        }
+        ok
+    })
+}
+
+test "BTreeGCTest concurrent fullGc and put preserves data and page invariants" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeGCConcurrent".clone(), 128u64)
+        for i in 1i64..=100i64 { let _ = m.put(i, "init-${i}") }
+        assert m.page_count() > 1u64 && m.node_page_count() >= 1u64
+        m.save()
+        let used = m.memory_space_used()
+        lealone.aose.BTreeMap.set_max_memory_bytes(mut m, used)
+        let shared = std.sync.Shared.new_mutex<lealone.aose.BTreeMap<i64, str>>(move m)
+        let ok: bool = scope {
+            let t1 = fork { btgc_concurrent_gc_worker(shared) }
+            let t2 = fork { btgc_concurrent_put_worker(shared, 4u64) }
+            let j1 = t1.join_ok()
+            let j2 = t2.join_ok()
+            j1 && j2
+        }
+        let final_ok = shared.with_mutex(|mut m: lealone.aose.BTreeMap<i64, str>| -> bool {
+            let good = true
+            if lealone.aose.BTreeMap.len(m) != 100u64 { good = false }
+            for i in 1i64..=100i64 {
+                match lealone.aose.BTreeMap.get_cloned_tracked(mut m, i) {
+                    Option.Some(x) => { if x != "v-${i}-3" { good = false } },
+                    Option.None => good = false,
+                }
+            }
+            lealone.aose.BTreeMap.save(mut m)
+            lealone.aose.BTreeMap.full_gc(mut m)
+            if m.resident_pages != 0u64 || m.resident_nodes != 0u64 { good = false }
+            for i in 1i64..=100i64 {
+                match lealone.aose.BTreeMap.get_cloned_tracked(mut m, i) {
+                    Option.Some(x) => { if x != "v-${i}-3" { good = false } },
+                    Option.None => good = false,
+                }
+            }
+            good
+        })
+        std.sync.Shared.release_mutex<lealone.aose.BTreeMap<i64, str>>(move shared)
+        assert ok && final_ok
+    }
+}
+
+priv fn btgc_toggle_worker(
+    shared: std.sync.Shared<lealone.aose.BTreePageReference>,
+    rounds: u64,
+) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release<lealone.aose.BTreePageReference>(move h)
+    let ok = true
+    let i = 0u64
+    while i < rounds {
+        let one = h.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.toggle_buff_retry(p)
+        })
+        if !one { ok = false }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn btgc_lock_worker(
+    shared: std.sync.Shared<lealone.aose.BTreePageReference>,
+    queue: std.sync.Shared<std.sync.Mutex<lealone.aose.BTreeWaitQueue>>,
+    owner: u64,
+) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release<lealone.aose.BTreePageReference>(move h)
+    let qh = queue.share()
+    defer std.sync.Shared.release_mutex<lealone.aose.BTreeWaitQueue>(move qh)
+    h.with(|p: lealone.aose.BTreePageReference| -> bool {
+        let got = lealone.aose.BTreePageReference.lock_wait(p, owner, qh)
+        if got {
+            lealone.aose.BTreePageReference.unlock(p, qh)
+        }
+        got
+    })
+}
+
+priv fn btgc_q_owner(
+    queue: std.sync.Shared<std.sync.Mutex<lealone.aose.BTreeWaitQueue>>,
+) -> Option<u64> {
+    queue.with_mutex(|mut q: lealone.aose.BTreeWaitQueue| -> Option<u64> {
+        lealone.aose.BTreeWaitQueue.owner_id(q)
+    })
+}
+
+priv fn btgc_q_len(
+    queue: std.sync.Shared<std.sync.Mutex<lealone.aose.BTreeWaitQueue>>,
+) -> u64 {
+    queue.with_mutex(|mut q: lealone.aose.BTreeWaitQueue| -> u64 {
+        lealone.aose.BTreeWaitQueue.waiting_count(q)
+    })
+}
+
+priv fn btgc_q_snapshot(
+    queue: std.sync.Shared<std.sync.Mutex<lealone.aose.BTreeWaitQueue>>,
+) -> Vec<u64> {
+    queue.with_mutex(|mut q: lealone.aose.BTreeWaitQueue| -> Vec<u64> {
+        lealone.aose.BTreeWaitQueue.snapshot(q)
+    })
+}
+
+priv fn btgc_global_add_worker(
+    shared: std.sync.Shared<lealone.aose.BTreeGlobalMemoryManager>,
+    delta: i64,
+    rounds: u64,
+) -> bool {
+    let h = shared.share()
+    defer std.sync.Shared.release<lealone.aose.BTreeGlobalMemoryManager>(move h)
+    let i = 0u64
+    while i < rounds {
+        h.with(|g: lealone.aose.BTreeGlobalMemoryManager| -> bool {
+            let _ = lealone.aose.BTreeGlobalMemoryManager.add(g, delta)
+            true
+        })
+        i += 1u64
+    }
+    true
+}
+
+test "BTreeGC MemoryManager half threshold and direct manager accounting" {
+    let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeMM".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m.put(i, "v${i}") }
+    let used = m.memory_space_used()
+    assert used > 0u64
+    // Java MemoryManager: gcThreshold = maxMemory / 2, and needGc is strictly >.
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, used * 2u64)
+    assert m.max_memory_bytes_limit() == used * 2u64
+    assert m.gc_threshold_bytes() == used
+    assert !lealone.aose.BTreeMap.need_gc(mut m)
+    m.gc()
+    assert m.gc_calls == 1u64 && m.gc_count == 0u64
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m, used * 2u64 - 2u64)
+    assert m.gc_threshold_bytes() == used - 1u64
+    assert lealone.aose.BTreeMap.need_gc(mut m)
+    // Maximum set in MB is multiplied by 1024*1024 before halving.
+    lealone.aose.BTreeMap.set_max_memory(mut m, 1u64)
+    assert m.max_memory_bytes_limit() == 1_048_576u64
+    assert m.gc_threshold_bytes() == 524_288u64
+    assert !lealone.aose.BTreeMap.need_gc(mut m)
+
+    // The per-map MemoryManager is a BTreeGlobalMemoryManager embedded directly
+    // in BTreeMap and updated incrementally on every page memory transition.
+    assert m.memory_manager_used_memory() == used
+    assert lealone.aose.BTreeGlobalMemoryManager.used(m.memory_manager) == used
+    lealone.aose.BTreeMap.set_max_memory(mut m, 16u64)
+    let m1 = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeGMP1".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m1.put(i, "v${i}") }
+    let u1 = m1.memory_space_used()
+    m1.save()
+    assert u1 > 0u64 && m1.memory_manager_used_memory() == u1
+    let m2 = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeGMP2".clone(), 24u64)
+    for i in 1i64..=6i64 { let _ = m2.put(i, "v${i}") }
+    let u2 = m2.memory_space_used()
+    m2.save()
+    assert u1 == u2 && u2 > 0u64 && m2.memory_manager_used_memory() == u2
+    // A live shared BTreeGlobalMemoryManager triggers GC even when the map's
+    // own manager is below threshold; the released bytes are accounted back.
+    let gm = lealone.aose.BTreeGlobalMemoryManager.new(u1 + u2)
+    assert lealone.aose.BTreeGlobalMemoryManager.threshold(gm) == u1
+    let _ = lealone.aose.BTreeGlobalMemoryManager.add(gm, (u1 + u2).to_i64())
+    assert lealone.aose.BTreeGlobalMemoryManager.used(gm) == u1 + u2
+    assert lealone.aose.BTreeGlobalMemoryManager.need_gc(gm)
+    assert lealone.aose.BTreeMap.need_gc_with_global(mut m1, gm)
+    assert lealone.aose.BTreeMap.need_gc_with_global(mut m2, gm)
+    lealone.aose.BTreeMap.gc_with_global(mut m1, gm)
+    assert m1.gc_count == 1u64 && m1.memory_space_used() == 0u64
+    assert m1.memory_manager_used_memory() == 0u64
+    assert lealone.aose.BTreeGlobalMemoryManager.used(gm) == u2
+    assert !lealone.aose.BTreeGlobalMemoryManager.need_gc(gm)
+    assert !lealone.aose.BTreeMap.need_gc_with_global(mut m2, gm)
+    // Manager accounting follows page/buff transitions: GC release subtracts
+    // reclaimed bytes, reload adds them back, and clear returns used to zero.
+    lealone.aose.BTreeMap.set_max_memory_bytes(mut m1, 2u64)
+    m1.gc()
+    assert m1.resident_pages == 0u64 && m1.resident_nodes == 0u64
+    assert m1.memory_space_used() == 0u64 && m1.memory_manager_used_memory() == 0u64
+    assert lealone.aose.BTreeMap.touch_key(mut m1, 1i64)
+    assert m1.memory_manager_used_memory() == m1.memory_space_used()
+    assert m1.memory_manager_used_memory() > 0u64
+    lealone.aose.BTreeMap.clear(mut m1)
+    assert m1.memory_manager_used_memory() == 0u64 && m1.memory_space_used() == 0u64
+    // Shared atomic global manager survives concurrent add/reset accounting.
+    let seg = lealone.aose.BTreeGlobalMemoryManager.new(10_000u64)
+    let gshared = std.sync.Shared.new<lealone.aose.BTreeGlobalMemoryManager>(move seg)
+    let gok: bool = provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork { btgc_global_add_worker(gshared, 100i64, 100u64) }
+            let t2 = fork { btgc_global_add_worker(gshared, 200i64, 100u64) }
+            let j1 = t1.join_ok()
+            let j2 = t2.join_ok()
+            j1 && j2
+        }
+    }
+    assert gok
+    let gused = gshared.with(|g: lealone.aose.BTreeGlobalMemoryManager| -> u64 {
+        lealone.aose.BTreeGlobalMemoryManager.used(g)
+    })
+    assert gused == 30_000u64
+    assert gshared.with(|g: lealone.aose.BTreeGlobalMemoryManager| -> bool {
+        lealone.aose.BTreeGlobalMemoryManager.need_gc(g)
+    })
+    std.sync.Shared.release<lealone.aose.BTreeGlobalMemoryManager>(move gshared)
+    lealone.aose.BTreeMap.clear(mut m1)
+    lealone.aose.BTreeMap.clear(mut m2)
+}
+
+test "BTreeGC shared atomic PageReference CAS retries and SchedulerLock wakeup queue" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Shared atomic PageInfo state: 4 threads CAS-toggle one flag; final
+        // version proves every CAS retry commit succeeded without lost updates.
+        let r = lealone.aose.BTreePageReference.new_with_state(232u64, 20u64, true, false, 1u64)
+        let shared = std.sync.Shared.new<lealone.aose.BTreePageReference>(move r)
+        let cas_ok: bool = scope {
+            let t1 = fork { btgc_toggle_worker(shared, 200u64) }
+            let t2 = fork { btgc_toggle_worker(shared, 200u64) }
+            let t3 = fork { btgc_toggle_worker(shared, 200u64) }
+            let t4 = fork { btgc_toggle_worker(shared, 200u64) }
+            let j1 = t1.join_ok()
+            let j2 = t2.join_ok()
+            let j3 = t3.join_ok()
+            let j4 = t4.join_ok()
+            j1 && j2 && j3 && j4
+        }
+        assert cas_ok
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.info_version(p)
+        }) == 800u64
+        // stale expected state fails gc CAS; current state succeeds; locking
+        // blocks CAS reclamation as well.
+        let s0 = shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.state_word(p)
+        })
+        let _ = shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.toggle_buff_retry(p)
+        })
+        assert !shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.gc_page_cas(p, s0, 0u64)
+        })
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.info_cas_failures(p)
+        }) >= 1u64
+        let s1 = shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.state_word(p)
+        })
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 77u64)
+        })
+        assert !shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.gc_page_cas(p, s1, 0u64)
+        })
+        // Non-blocking lock release on a page without waiters uses a local
+        // empty wait queue (no external waiters to wake).
+        let _ = shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            let q = std.sync.Shared.new_mutex<lealone.aose.BTreeWaitQueue>(move lealone.aose.BTreeWaitQueue.new())
+            lealone.aose.BTreePageReference.unlock(p, q)
+            std.sync.Shared.release_mutex<lealone.aose.BTreeWaitQueue>(move q)
+            true
+        })
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.gc_page_cas(p, s1, 1u64)
+        })
+        assert !shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.page_resident(p)
+        })
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.buff_resident(p)
+        })
+        // markDirty retry CAS and updatePage CAS failure on stale state.
+        let r2 = lealone.aose.BTreePageReference.new_with_state(232u64, 20u64, true, false, 5u64)
+        let dirty_ref = std.sync.Shared.new<lealone.aose.BTreePageReference>(move r2)
+        let before_dirty = dirty_ref.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.state_word(p)
+        })
+        assert dirty_ref.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.mark_dirty(p)
+        })
+        assert dirty_ref.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.is_dirty(p) && lealone.aose.BTreePageReference.page_pos(p) == 0u64
+        })
+        assert !dirty_ref.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.update_page_cas(p, before_dirty, 9u64, false)
+        })
+        let dirty_state = dirty_ref.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.state_word(p)
+        })
+        assert dirty_ref.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.update_page_cas(p, dirty_state, 9u64, false)
+        })
+        assert dirty_ref.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.page_pos(p)
+        }) == 9u64
+        assert dirty_ref.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.load_page(p)
+        })
+        assert dirty_ref.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.hits(p)
+        }) >= 1u64
+        std.sync.Shared.release<lealone.aose.BTreePageReference>(move dirty_ref)
+
+        // SchedulerLock wait/wakeup: owner 1 holds lock, worker owner 2 blocks in
+        // the wait queue; unlock releases a semaphore permit and wakes the waiter
+        // to retry CAS and acquire.
+        let r3 = lealone.aose.BTreePageReference.new_with_state(232u64, 20u64, true, false, 1u64)
+        let lshared = std.sync.Shared.new<lealone.aose.BTreePageReference>(move r3)
+        let lqueue = std.sync.Shared.new_mutex<lealone.aose.BTreeWaitQueue>(move lealone.aose.BTreeWaitQueue.new())
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 1u64)
+        })
+        assert !lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 1u64)
+        })
+        assert !lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 2u64)
+        })
+        let waited: bool = scope {
+            let t = fork { btgc_lock_worker(lshared, lqueue, 2u64) }
+            let spins = 0u64
+            let space = 0u64
+            while spins < 2000u64 && space == 0u64 {
+                let wn = lshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+                    lealone.aose.BTreePageReference.waiters(p)
+                })
+                if wn >= 1u64 { space = 1u64 } else {
+                    std.time.sleep(std.time.millis(1i64))
+                    spins += 1u64
+                }
+            }
+            assert space == 1u64
+            // Explicit owner wait-list semantics: waiter 2 is registered on
+            // owner 1's waiting scheduler list in FIFO slot order.
+            assert btgc_q_len(lqueue) >= 1u64
+            assert btgc_q_owner(lqueue) == Option.Some(1u64)
+            let snap = btgc_q_snapshot(lqueue)
+            assert snap.contains(2u64)
+            let _ = lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+                lealone.aose.BTreePageReference.unlock(p, lqueue)
+                true
+            })
+            t.join_ok()
+        }
+        assert waited
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.lock_owner_at(p)
+        }) == 0u64
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.wait_events(p)
+        }) >= 1u64
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.wakeups(p)
+        }) >= 1u64
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.lock_cas_failures(p)
+        }) >= 1u64
+        assert btgc_q_len(lqueue) == 0u64
+        assert btgc_q_owner(lqueue) is Option.None
+        // Timeout while still held returns false and leaves lock ownership intact.
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 3u64)
+        })
+        assert !lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock_timeout(p, 4u64, 20_000_000u64, lqueue)
+        })
+        assert lshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.lock_owner_at(p)
+        }) == 3u64
+        // Timed-out waiter 4 was removed from owner 3's wait list.
+        assert btgc_q_len(lqueue) == 0u64
+        assert btgc_q_owner(lqueue) is Option.None
+        let _ = lshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.unlock(p, lqueue)
+            true
+        })
+        // Multiple waiters are all woken by unlock and acquire sequentially.
+        let r4 = lealone.aose.BTreePageReference.new_with_state(232u64, 20u64, true, false, 1u64)
+        let wshared = std.sync.Shared.new<lealone.aose.BTreePageReference>(move r4)
+        let wqueue = std.sync.Shared.new_mutex<lealone.aose.BTreeWaitQueue>(move lealone.aose.BTreeWaitQueue.new())
+        assert wshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 10u64)
+        })
+        let both_waited: bool = scope {
+            let a = fork { btgc_lock_worker(wshared, wqueue, 11u64) }
+            let b = fork { btgc_lock_worker(wshared, wqueue, 12u64) }
+            let spins2 = 0u64
+            let ready2 = 0u64
+            while spins2 < 2000u64 && ready2 == 0u64 {
+                let wn2 = wshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+                    lealone.aose.BTreePageReference.waiters(p)
+                })
+                if wn2 >= 2u64 { ready2 = 1u64 } else {
+                    std.time.sleep(std.time.millis(1i64))
+                    spins2 += 1u64
+                }
+            }
+            assert ready2 == 1u64
+            assert btgc_q_len(wqueue) >= 2u64
+            assert btgc_q_owner(wqueue) == Option.Some(10u64)
+            let snap2 = btgc_q_snapshot(wqueue)
+            assert snap2.contains(11u64) && snap2.contains(12u64)
+            let _ = wshared.with(|p: lealone.aose.BTreePageReference| -> bool {
+                lealone.aose.BTreePageReference.unlock(p, wqueue)
+                true
+            })
+            let ja = a.join_ok()
+            let jb = b.join_ok()
+            ja && jb
+        }
+        assert both_waited
+        assert wshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.lock_owner_at(p)
+        }) == 0u64
+        assert wshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.wait_events(p)
+        }) >= 2u64
+        assert wshared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.wakeups(p)
+        }) >= 2u64
+        assert btgc_q_len(wqueue) == 0u64
+        assert btgc_q_owner(wqueue) is Option.None
+        std.sync.Shared.release_mutex<lealone.aose.BTreeWaitQueue>(move wqueue)
+        std.sync.Shared.release<lealone.aose.BTreePageReference>(move wshared)
+        std.sync.Shared.release_mutex<lealone.aose.BTreeWaitQueue>(move lqueue)
+        std.sync.Shared.release<lealone.aose.BTreePageReference>(move lshared)
+        std.sync.Shared.release<lealone.aose.BTreePageReference>(move shared)
+    }
+}
+
+test "BTreeMap pages integrate shared atomic PageReference state locks and manager" {
+    provide { std.sys.Clock.Live } {
+        let m = lealone.aose.BTreeMap.new_with_page_size<i64, str>("BTreeMapRefInteg".clone(), 24u64)
+        for i in 1i64..=6i64 { let _ = m.put(i, "v${i}") }
+        m.save()
+        let v0 = m.page_info_version_at(0u64)
+        let state0 = m.page_state_word_at(0u64)
+        assert v0 > 0u64 && (state0 & 0xffffffffu64) == v0
+        assert m.memory_manager_used_memory() == m.memory_space_used()
+        assert m.try_lock_page(0u64, 42u64)
+        assert m.page_lock_owner_at(0u64) == 42u64
+        assert !m.try_lock_page(0u64, 43u64)
+        let timer = std.time.Timer.start()
+        assert !lealone.aose.BTreeMap.try_lock_page_timeout(mut m, 0u64, 43u64, 25_000_000u64)
+        let waited = timer.elapsed_ms()
+        assert waited >= 15u64 && waited < 2000u64
+        assert m.page_lock_owner_at(0u64) == 42u64
+        assert m.page_wait_events_at(0u64) >= 1u64
+        assert m.page_lock_cas_failures_at(0u64) >= 1u64
+        assert m.page_wait_list_len_at(0u64) == 0u64
+        assert m.page_wait_list_owner_at(0u64) is Option.None
+        // Locked pages reject the version CAS without reclaiming memory.
+        assert !m.gc_page_cas(0u64, v0, 0u64)
+        assert m.page_resident_at(0u64)
+        m.unlock_page(0u64)
+        assert m.page_lock_owner_at(0u64) == 0u64
+        assert m.gc_page_cas(0u64, v0, 0u64)
+        assert !m.page_resident_at(0u64)
+        let v1 = m.page_info_version_at(0u64)
+        assert v1 == v0 + 1u64
+        assert (m.page_state_word_at(0u64) & 0xffffffffu64) == v1
+        // put marks the page dirty through the shared PageReference CAS.
+        let _ = m.put(1i64, "w1".clone())
+        let v2 = m.page_info_version_at(0u64)
+        assert v2 != v1 && m.page_dirty_at(0u64)
+        assert (m.page_state_word_at(0u64) & 0xffffffffu64) == v2
+        let used_dirty = m.memory_space_used()
+        assert !m.gc_page_cas(0u64, v1, 0u64)
+        assert m.page_resident_at(0u64) && m.memory_space_used() == used_dirty
+        assert m.memory_manager_used_memory() == used_dirty
+        m.save()
+        assert m.memory_manager_used_memory() == m.memory_space_used()
+        // On a clean page a stale expected version reaches the atomic CAS and
+        // is rejected/counted without reclaiming the page.
+        let stale_failures = m.page_info_cas_failures_at(0u64)
+        let used_saved = m.memory_space_used()
+        assert !m.gc_page_cas(0u64, v2, 0u64)
+        assert m.page_info_cas_failures_at(0u64) >= stale_failures + 1u64
+        assert m.page_resident_at(0u64) && m.memory_space_used() == used_saved
+        m.full_gc()
+        assert m.memory_space_used() == 0u64 && m.memory_manager_used_memory() == 0u64
+        assert m.touch_key(1i64)
+        assert m.page_resident_at(0u64) && m.page_buff_resident_at(0u64)
+        assert m.memory_manager_used_memory() == m.memory_space_used()
+        assert m.memory_manager_used_memory() > 0u64
+        lealone.aose.BTreeMap.clear(mut m)
+        assert m.memory_manager_used_memory() == 0u64 && m.memory_space_used() == 0u64
+    }
+}
+
+test "BTreeGC unbounded explicit owner wait queue order removal and wake-all" {
+    let q = std.sync.Shared.new_mutex<lealone.aose.BTreeWaitQueue>(move lealone.aose.BTreeWaitQueue.new())
+    q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> bool {
+        for i in 2u64..=13u64 {
+            lealone.aose.BTreeWaitQueue.add(mut wq, 1u64, i)
+        }
+        true
+    })
+    assert btgc_q_owner(q) == Option.Some(1u64)
+    assert btgc_q_len(q) == 12u64
+    assert q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> bool {
+        lealone.aose.BTreeWaitQueue.waiter_at(wq, 0u64) == 2u64
+            && lealone.aose.BTreeWaitQueue.waiter_at(wq, 11u64) == 13u64
+    })
+    let snap = btgc_q_snapshot(q)
+    assert snap.len() == 12u64 && snap[0u64] == 2u64 && snap[11u64] == 13u64
+    assert q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> bool {
+        lealone.aose.BTreeWaitQueue.remove(mut wq, 7u64)
+    })
+    assert !q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> bool {
+        lealone.aose.BTreeWaitQueue.remove(mut wq, 999u64)
+    })
+    assert btgc_q_owner(q) == Option.Some(1u64)
+    assert btgc_q_len(q) == 11u64
+    let snap2 = btgc_q_snapshot(q)
+    assert !snap2.contains(7u64) && snap2.contains(2u64) && snap2.contains(13u64)
+    let woken = q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> Vec<u64> {
+        lealone.aose.BTreeWaitQueue.wake_all(mut wq)
+    })
+    assert woken.len() == 11u64 && woken[0u64] == 2u64 && !woken.contains(7u64)
+    assert btgc_q_len(q) == 0u64 && btgc_q_owner(q) is Option.None
+    // Queue is reusable/unbounded after wake-all.
+    q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> bool {
+        for i in 0..20u64 { lealone.aose.BTreeWaitQueue.add(mut wq, 5u64, 200u64 + i) }
+        true
+    })
+    assert btgc_q_len(q) == 20u64 && btgc_q_owner(q) == Option.Some(5u64)
+    let woken2 = q.with_mutex(|mut wq: lealone.aose.BTreeWaitQueue| -> Vec<u64> {
+        lealone.aose.BTreeWaitQueue.wake_all(mut wq)
+    })
+    assert woken2.len() == 20u64 && woken2[19u64] == 219u64
+    std.sync.Shared.release_mutex<lealone.aose.BTreeWaitQueue>(move q)
+}
+
+test "BTreeGC SchedulerLock registers more than eight waiters and wakes all" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = lealone.aose.BTreePageReference.new_with_state(232u64, 20u64, true, false, 1u64)
+        let shared = std.sync.Shared.new<lealone.aose.BTreePageReference>(move r)
+        let queue = std.sync.Shared.new_mutex<lealone.aose.BTreeWaitQueue>(move lealone.aose.BTreeWaitQueue.new())
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+            lealone.aose.BTreePageReference.try_lock(p, 1u64)
+        })
+        let all_ok: bool = scope {
+            let t0 = fork { btgc_lock_worker(shared, queue, 101u64) }
+            let t1 = fork { btgc_lock_worker(shared, queue, 102u64) }
+            let t2 = fork { btgc_lock_worker(shared, queue, 103u64) }
+            let t3 = fork { btgc_lock_worker(shared, queue, 104u64) }
+            let t4 = fork { btgc_lock_worker(shared, queue, 105u64) }
+            let t5 = fork { btgc_lock_worker(shared, queue, 106u64) }
+            let t6 = fork { btgc_lock_worker(shared, queue, 107u64) }
+            let t7 = fork { btgc_lock_worker(shared, queue, 108u64) }
+            let t8 = fork { btgc_lock_worker(shared, queue, 109u64) }
+            let spins = 0u64
+            let ready = 0u64
+            while spins < 4000u64 && ready == 0u64 {
+                if btgc_q_len(queue) >= 9u64 {
+                    ready = 1u64
+                } else {
+                    std.time.sleep(std.time.millis(1i64))
+                    spins += 1u64
+                }
+            }
+            assert ready == 1u64
+            assert btgc_q_len(queue) >= 9u64
+            assert btgc_q_owner(queue) == Option.Some(1u64)
+            let snap = btgc_q_snapshot(queue)
+            for id in 101u64..=109u64 { assert snap.contains(id) }
+            let _ = shared.with(|p: lealone.aose.BTreePageReference| -> bool {
+                lealone.aose.BTreePageReference.unlock(p, queue)
+                true
+            })
+            let j0 = t0.join_ok()
+            let j1 = t1.join_ok()
+            let j2 = t2.join_ok()
+            let j3 = t3.join_ok()
+            let j4 = t4.join_ok()
+            let j5 = t5.join_ok()
+            let j6 = t6.join_ok()
+            let j7 = t7.join_ok()
+            let j8 = t8.join_ok()
+            j0 && j1 && j2 && j3 && j4 && j5 && j6 && j7 && j8
+        }
+        assert all_ok
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.lock_owner_at(p)
+        }) == 0u64
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.wait_events(p)
+        }) >= 9u64
+        assert shared.with(|p: lealone.aose.BTreePageReference| -> u64 {
+            lealone.aose.BTreePageReference.wakeups(p)
+        }) >= 9u64
+        assert btgc_q_len(queue) == 0u64 && btgc_q_owner(queue) is Option.None
+        std.sync.Shared.release_mutex<lealone.aose.BTreeWaitQueue>(move queue)
+        std.sync.Shared.release<lealone.aose.BTreePageReference>(move shared)
+    }
+}

@@ -1,0 +1,125 @@
+/// Embedded equivalent of the SltTest curated sqllogictest regression gate.
+namespace lealone.slt;
+
+@derive(std.Eq, std.Show)
+pub struct SltOutcome {
+    pub results: Vec<FileResult>,
+    pub problems: Vec<Problem>,
+    pub stale: Vec<Problem>,
+    pub queries: i64,
+    pub pass: i64,
+    pub allowed: i64,
+    pub unexp: i64,
+    pub delta_text: str,
+    pub baseline_text: str,
+    pub baseline_written: bool,
+}
+
+fn slt_parent_dir(path: str) -> str {
+    let i = path.len()
+    let found = false
+    let pos = 0u64
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            found = true
+            pos = i
+            break
+        }
+    }
+    if found {
+        if pos == 0u64 { "/".clone() } else { slt_slice(path.clone(), 0u64, pos) }
+    } else {
+        ".".clone()
+    }
+}
+
+/// Runs the curated file list through SltRunner, classifies with the allowlist and baseline,
+/// writes the report + delta.txt and optionally rewrites the baseline (equivalent to the
+/// SltTest.curatedSubset flow with property/resource paths supplied by the caller).
+pub fn SltTest.curated_subset(
+    suite_dir: str,
+    files_file: str,
+    allowlist_file: str,
+    baseline_file: str,
+    out_dir: str,
+    base_dir: str,
+    timeout_sec: i64,
+    update_baseline: bool,
+    baseline_out: str,
+) -> SltOutcome needs { std.sys.Fs, std.sys.Clock } fails { lealone.common.DbError } {
+    let files = SltRunner.read_file_list(files_file)?
+    let rules = SltBaseline.load_allowlist_file(allowlist_file)?
+    let baseline = SltBaseline.load_baseline_file(baseline_file)?
+    SltRunner.reset_base_dir(base_dir)?
+    let results: Vec<FileResult> = Vec.new()
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        let path = std.path.join(suite_dir.clone(), rel.clone())
+        let ex = try { std.sys.Fs.exists(path.clone())? } catch {
+            std.sys.IoError { .. } => fail lealone.common.io("slt file exists failed: ${path}"),
+        }
+        if !ex {
+            let r = FileResult.new()
+            r.file = rel.clone()
+            r.setup_error = "file not found: ${path}".clone()
+            r.status = "MISSING".clone()
+            results.push(r)
+        } else {
+            let r = SltRunner.run_file_with_timeout(path, rel.clone(), SltRunner.db_name_for(rel.clone()), timeout_sec)
+            results.push(r)
+        }
+    }
+    SltBaseline.classify_with_rules(mut results, rules.clone(), baseline.clone())
+    SltRunner.write_report(out_dir.clone(), results.clone())?
+    let table = SltBaseline.delta_table(results.clone(), true)
+    let usage = SltBaseline.rule_usage(results.clone(), rules.clone())
+    let delta_text = "${table}\n${usage}"
+    slt_fs_write(std.path.join(out_dir.clone(), "delta.txt".clone()), delta_text.clone())?
+
+    let queries = 0i64
+    let pass = 0i64
+    let allowed = 0i64
+    let unexp = 0i64
+    for i in 0..results.len() {
+        let r = results[i].clone()
+        queries += r.q_total
+        pass += r.q_pass
+        allowed += r.allowlisted
+        unexp += r.unexpected
+    }
+    let baseline_text = SltBaseline.render_baseline(results.clone())
+    let problems: Vec<Problem> = Vec.new()
+    let stale: Vec<Problem> = Vec.new()
+    let baseline_written = false
+    if update_baseline {
+        let parent = slt_parent_dir(baseline_out.clone())
+        if parent.len() > 0u64 && parent != "." {
+            try { std.sys.Fs.make_dir_all(parent.clone())? } catch {
+                std.sys.IoError { .. } => fail lealone.common.io("slt baseline mkdir failed: ${parent}"),
+            }
+        }
+        slt_fs_write(baseline_out.clone(), baseline_text.clone())?
+        baseline_written = true
+    } else {
+        let hard = SltBaseline.regressions(results.clone(), false)
+        for i in 0..hard.len() { problems.push(hard[i].clone()) }
+        let all = SltBaseline.regressions(results.clone(), true)
+        for i in 0..all.len() {
+            if all[i].kind == "STALE" { stale.push(all[i].clone()) }
+        }
+    }
+    SltOutcome {
+        results: results,
+        problems: problems,
+        stale: stale,
+        queries: queries,
+        pass: pass,
+        allowed: allowed,
+        unexp: unexp,
+        delta_text: delta_text,
+        baseline_text: baseline_text,
+        baseline_written: baseline_written,
+    }
+}

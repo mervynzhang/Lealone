@@ -1,0 +1,31 @@
+namespace lealone.db.tests;
+
+priv fn pbt_md5_hex(raw: Vec<u8>) -> str {
+    let dig = std.crypto.md5(raw.view_of())
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16u64 {
+        let v = dig[i].to_u64()
+        out.push_byte(digits.byte(v >> 4u64))
+        out.push_byte(digits.byte(v & 15u64))
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "portable binary canonical bytes match Java implementation digest" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/opencode/blood-pbin-canon-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(base.clone())
+        let db = lealone.db.Database.open_persistent("PBINDB", cfg)?
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE T (ID INT PRIMARY KEY, NAME VARCHAR)")?
+        lealone.sql.execute(mut db, mut s, "INSERT INTO T VALUES (1, 'a'), (2, 'b')")?
+        lealone.sql.execute(mut db, mut s, "CREATE INDEX IDX_T ON T(NAME)")?
+        lealone.sql.execute(mut db, mut s, "CREATE SEQUENCE SEQ1 START WITH 7 INCREMENT BY 2")?
+        db.close_session(mut s)
+        db.close()
+        let raw = std.sys.Fs.read(std.path.join(base.clone(), "lealone-portable.bin".clone()))?
+        assert raw.len() == 181u64
+        assert pbt_md5_hex(raw) == "b7cea0b1d393a0611d5e4f4c1c44fe98"
+    }
+}

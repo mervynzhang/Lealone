@@ -1,0 +1,110 @@
+namespace lealone.aote.tests;
+
+test "TransactionMapTest sync operations rollback commit and visibility" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let key_type = "varchar".clone()
+        let value_type = "varchar".clone()
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = lealone.aote.TransactionMap.open_with_types(
+            mut e, "TransactionMapTest-testSyncOperations".clone(), key_type.clone(), value_type.clone())
+        assert lealone.aote.TransactionMap.get_value_type(map.clone()) == value_type
+        lealone.aote.TransactionMap.clear(mut e, map.clone())
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t, lealone.common.text("1".clone()), lealone.common.text("a".clone()))?
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t, lealone.common.text("2".clone()), lealone.common.text("b".clone()))?
+        assert lealone.common.Value.to_text(lealone.aote.TransactionMap.get(mut e, t, map.clone(), lealone.common.text("1".clone()))?.clone().unwrap_or(lealone.common.Value.Null)) == "a"
+        assert lealone.aote.TransactionMap.size(e, t, map) == 2u64
+
+        e.rollback(mut t)
+        assert lealone.aote.TransactionMap.size(e, t, map) == 0u64
+        let closed_err = try {
+            lealone.aote.TransactionMap.put(mut e, map.clone(), mut t, lealone.common.text("1".clone()), lealone.common.text("a".clone()))?
+            false
+        } catch {
+            lealone.common.DbError.Closed => true,
+            _ => ?,
+        }
+        assert closed_err
+
+        let t2a = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map2 = lealone.aote.TransactionMap.get_instance(map.clone(), t2a)
+        assert lealone.aote.TransactionMap.get(mut e, t2a, map2.clone(), lealone.common.text("1".clone()))? is .None
+        assert lealone.aote.TransactionMap.get(mut e, t2a, map2.clone(), lealone.common.text("2".clone()))? is .None
+        lealone.aote.TransactionMap.put(mut e, map2.clone(), mut t2a, lealone.common.text("1".clone()), lealone.common.text("a".clone()))?
+        lealone.aote.TransactionMap.put(mut e, map2.clone(), mut t2a, lealone.common.text("2".clone()), lealone.common.text("b".clone()))?
+        e.commit(mut t2a)?
+        let _ = lealone.aote.TransactionMap.get(mut e, t2a, map2.clone(), lealone.common.text("1".clone()))?
+        let closed_err2 = try {
+            lealone.aote.TransactionMap.put(mut e, map2.clone(), mut t2a, lealone.common.text("1".clone()), lealone.common.text("a".clone()))?
+            false
+        } catch {
+            lealone.common.DbError.Closed => true,
+            _ => ?,
+        }
+        assert closed_err2
+        assert lealone.aote.TransactionMap.size(e, t2a, map2.clone()) == 2u64
+
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = lealone.aote.TransactionMap.get_instance(map.clone(), t2)
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t2, lealone.common.text("3".clone()), lealone.common.text("c".clone()))?
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t2, lealone.common.text("4".clone()), lealone.common.text("d".clone()))?
+        assert lealone.aote.TransactionMap.size(e, t2, map.clone()) == 4u64
+
+        let t3 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = lealone.aote.TransactionMap.get_instance(map.clone(), t3)
+        lealone.aote.TransactionMap.put(mut e, map.clone(), mut t3, lealone.common.text("5".clone()), lealone.common.text("f".clone()))?
+        assert lealone.aote.TransactionMap.size(e, t3, map.clone()) == 3u64
+
+        let t4 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map4 = lealone.aote.TransactionMap.get_instance(map.clone(), t4)
+        lealone.aote.TransactionMap.remove(mut e, map4.clone(), mut t4, lealone.common.text("1".clone()))?
+        assert lealone.aote.TransactionMap.size(e, t4, map4.clone()) == 1u64
+        e.commit(mut t4)?
+
+        let t5 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map5 = lealone.aote.TransactionMap.get_instance(map, t5)
+        lealone.aote.TransactionMap.put(mut e, map5.clone(), mut t5, lealone.common.text("6".clone()), lealone.common.text("g".clone()))?
+        assert lealone.aote.TransactionMap.size(e, t5, map5) == 2u64
+        let fired = lealone.aote.AOTransactionEngine.async_commit_with_callback(mut e, mut t5)?
+        assert fired
+        assert lealone.aote.AOTransaction.is_closed(t5)
+    }
+}
+
+test "TransactionMapTest try update remove conflict complete and need wait" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let e = lealone.aote.AOTransactionEngine.new(lealone.common.default_config())
+        let t = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map = lealone.aote.TransactionMap.open(mut e, "TransactionMapTest-testTryOperations".clone())
+        lealone.aote.TransactionMap.clear(mut e, map.clone())
+        assert lealone.aote.TransactionMap.put_if_absent(
+            mut e, map.clone(), mut t, lealone.common.text("1".clone()), lealone.common.text("a".clone()))?
+        e.commit(mut t)?
+        assert lealone.aote.TransactionMap.get(mut e, t, map.clone(), lealone.common.text("1".clone()))? is .Some(_)
+
+        let t2 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map2 = lealone.aote.TransactionMap.get_instance(map.clone(), t2)
+        assert lealone.aote.TransactionMap.try_update(
+            mut e, map2.clone(), mut t2, lealone.common.text("1".clone()), lealone.common.text("a2".clone()))? == 1i64
+        assert lealone.common.Value.to_text(lealone.aote.TransactionMap.get(mut e, t2, map2.clone(), lealone.common.text("1".clone()))?.unwrap_or(lealone.common.Value.Null)) == "a2"
+
+        let t3 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map3 = lealone.aote.TransactionMap.get_instance(map.clone(), t3)
+        assert lealone.aote.TransactionMap.try_update(
+            mut e, map3.clone(), mut t3, lealone.common.text("1".clone()), lealone.common.text("a3".clone()))? == 3i64
+        assert lealone.common.Value.to_text(lealone.aote.TransactionMap.get(mut e, t3, map3.clone(), lealone.common.text("1".clone()))?.unwrap_or(lealone.common.Value.Null)) == "a"
+        e.commit(mut t2)?
+        e.rollback(mut t3)
+
+        let t4 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map4 = lealone.aote.TransactionMap.get_instance(map.clone(), t4)
+        assert lealone.aote.TransactionMap.try_remove(mut e, map4.clone(), mut t4, lealone.common.text("1".clone()))? == 1i64
+
+        let t5 = e.begin(lealone.aote.IsolationLevel.ReadCommitted)
+        let map5 = lealone.aote.TransactionMap.get_instance(map, t5)
+        assert lealone.aote.TransactionMap.try_remove(mut e, map5.clone(), mut t5, lealone.common.text("1".clone()))? == 3i64
+        e.commit(mut t4)?
+        e.rollback(mut t5)
+        assert lealone.aote.TransactionMap.get(mut e, t5, map5, lealone.common.text("1".clone()))? is .None
+    }
+}

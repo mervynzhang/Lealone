@@ -1,0 +1,93 @@
+/// Blood-side ValueLob shape: stored/small LOB lifecycle and missing-handler errors.
+namespace lealone.db.value;
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum LobKind {
+    Blob,
+    Clob,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ValueLob {
+    pub kind: LobKind,
+    pub table_id: i64,
+    pub lob_id: i64,
+    pub handler_present: bool,
+    pub small: Option<Vec<u8>>,
+    pub precision: i64,
+}
+
+fn lob_session_variable_table_id() -> i64 { -1i64 }
+fn lob_temp_table_id() -> i64 { -2i64 }
+
+pub fn ValueLob.create(
+    kind: LobKind,
+    handler_present: bool,
+    table_id: i64,
+    lob_id: i64,
+    small: Option<Vec<u8>>,
+    precision: i64,
+) -> ValueLob {
+    ValueLob {
+        kind,
+        table_id,
+        lob_id,
+        handler_present,
+        small: small.clone(),
+        precision,
+    }
+}
+
+pub fn ValueLob.create_small_lob(kind: LobKind, bytes: Vec<u8>) -> ValueLob {
+    ValueLob {
+        kind,
+        table_id: 0i64,
+        lob_id: 0i64,
+        handler_present: false,
+        small: Option.Some(bytes.clone()),
+        precision: 0i64,
+    }
+}
+
+pub fn ValueLob.get_table_id(lob: ValueLob) -> i64 { lob.table_id }
+pub fn ValueLob.get_lob_id(lob: ValueLob) -> i64 { lob.lob_id }
+
+pub fn ValueLob.is_stored(lob: ValueLob) -> bool {
+    match lob.small { Option.None => true, Option.Some(_) => false }
+}
+
+pub fn ValueLob.is_linked(lob: ValueLob) -> bool {
+    lob.table_id != lob_session_variable_table_id() && ValueLob.is_stored(lob.clone())
+}
+
+/// Mark the LOB as no longer linked to a table; without a handler keep it unchanged.
+pub fn ValueLob.unlink(mut lob: ValueLob, handler_present: bool) -> () {
+    if lob.table_id != lob_session_variable_table_id() && ValueLob.is_stored(lob.clone()) {
+        if !handler_present { return }
+        lob.table_id = lob_session_variable_table_id()
+    }
+}
+
+/// Link a temporary LOB to a table; with no handler return it unchanged.
+pub fn ValueLob.link(lob: ValueLob, handler_present: bool, tab_id: i64) -> ValueLob {
+    let out = lob.clone()
+    if !handler_present { return out }
+    if ValueLob.is_stored(out.clone()) && out.table_id == lob_temp_table_id() {
+        out.table_id = tab_id
+    }
+    out
+}
+
+/// Return small LOB data or fail with lobId/tableId context when stored without a handler.
+pub fn ValueLob.get_input_stream(lob: ValueLob) -> Vec<u8> fails { lealone.common.DbError } {
+    match lob.small {
+        Option.Some(bytes) => bytes.clone(),
+        Option.None => {
+            if !lob.handler_present {
+                fail lealone.common.general(
+                    "LOB has no data handler, lobId: ${lob.lob_id}, tableId: ${lob.table_id}")
+            }
+            Vec.new()
+        },
+    }
+}

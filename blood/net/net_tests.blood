@@ -1,0 +1,167 @@
+namespace lealone.net.tests;
+
+test "transfer output and input roundtrip" {
+    let o = lealone.net.TransferOutputStream.new()
+    o.put_byte(7u8)
+    o.put_u32(1234u32)
+    o.put_u64(99u64)
+    o.put_i64(-5i64)
+    o.put_str("hello")
+    let raw = o.into_vec()
+    let r = lealone.net.TransferInputStream.new(move raw)
+    assert r.read_byte()? == 7u8
+    assert r.read_u32()? == 1234u32
+    assert r.read_u64()? == 99u64
+    assert r.read_i64()? == -5i64
+    assert r.read_str()? == "hello"
+    assert r.remaining() == 0u64
+}
+
+test "protocol request and response roundtrip" {
+    let req = lealone.net.Request.Execute { sql: "SELECT 1" }
+    let raw = lealone.net.encode_request(req)
+    let decoded = lealone.net.decode_request(move raw)?
+    match decoded {
+        .Execute { sql } => assert sql == "SELECT 1",
+        _ => assert false,
+    }
+    let vals: Vec<lealone.common.Value> = Vec.new()
+    vals.push(lealone.common.int(42i64))
+    vals.push(lealone.common.text("ok"))
+    let rows: Vec<Vec<lealone.common.Value>> = Vec.new()
+    rows.push(vals)
+    let cols: Vec<str> = Vec.new()
+    cols.push("id")
+    cols.push("name")
+    let resp = lealone.net.Response.Ok { columns: cols, rows: rows, changes: 1u64 }
+    let raw2 = lealone.net.encode_response(resp)
+    let decoded2 = lealone.net.decode_response(move raw2)?
+    match decoded2 {
+        .Ok { columns, rows: rr, changes } => {
+            assert columns.len() == 2u64 && columns[0] == "id"
+            assert changes == 1u64
+            assert rr.len() == 1u64 && rr[0].len() == 2u64
+            assert lealone.common.Value.to_text(rr[0][0].clone()) == "42"
+        },
+        .Error { .. } => assert false,
+    }
+}
+
+test "protocol prepared batch request roundtrip" {
+    let p1: Vec<lealone.common.Value> = Vec.new()
+    p1.push(lealone.common.int(1i64))
+    p1.push(lealone.common.text("a"))
+    let p2: Vec<lealone.common.Value> = Vec.new()
+    p2.push(lealone.common.int(2i64))
+    p2.push(lealone.common.Value.Null)
+    let params: Vec<Vec<lealone.common.Value>> = Vec.new()
+    params.push(p1)
+    params.push(p2)
+    let req = lealone.net.Request.Batch { sql: "INSERT INTO t VALUES(?, ?)".clone(), params }
+    let raw = lealone.net.encode_request(req)
+    let decoded = lealone.net.decode_request(move raw)?
+    match decoded {
+        .Batch { sql, params: ps } => {
+            assert sql == "INSERT INTO t VALUES(?, ?)"
+            assert ps.len() == 2u64
+            assert ps[0].len() == 2u64 && ps[0][0].as_i64() == Option.Some(1i64)
+            assert ps[0][1].as_str() == Option.Some("a")
+            assert ps[1][0].as_i64() == Option.Some(2i64)
+            assert ps[1][1].is_null()
+        },
+        _ => assert false,
+    }
+}
+
+test "net server and client exchange a frame over loopback" {
+    provide { std.sys.Host } {
+        let srv = lealone.net.NetServer.listen(0u16)?
+        defer srv.close()
+        let port = srv.port
+        let c = lealone.net.NetClient.connect(port)?
+        defer c.close()
+        let peer = srv.accept()?
+        defer peer.close()
+        c.send(std.bytes.of_str("ping").view_of())?
+        match peer.recv()? {
+            .Some(payload) => {
+                let got = std.bytes.to_str(payload.view_of())?
+                assert got == "ping"
+            },
+            .None => assert false,
+        }
+        peer.send(std.bytes.of_str("pong").view_of())?
+        match c.recv()? {
+            .Some(payload) => assert std.bytes.to_str(payload.view_of())? == "pong",
+            .None => assert false,
+        }
+    }
+}
+
+test "event loop opens and waits zero timeout" {
+    provide { std.sys.Host } {
+        let ev = lealone.net.NetEventLoop.new()?
+        let events = ev.wait(Option.Some(0u64))?
+        assert events.len() == 0u64
+        assert ev.waits == 1u64
+        ev.close()?
+    }
+}
+
+test "net request and response helpers roundtrip over loopback" {
+    provide { std.sys.Host } {
+        let srv = lealone.net.NetServer.listen(0u16)?
+        defer srv.close()
+        let c = lealone.net.NetClient.connect(srv.port)?
+        defer c.close()
+        let peer = srv.accept()?
+        defer peer.close()
+        c.send_request(lealone.net.Request.Execute { sql: "SELECT 1" })?
+        let got = match peer.recv_request()? {
+            .Some(req) => req,
+            .None => lealone.net.Request.Close,
+        }
+        match got {
+            .Execute { sql } => assert sql == "SELECT 1",
+            _ => assert false,
+        }
+        let vals: Vec<lealone.common.Value> = Vec.new()
+        vals.push(lealone.common.int(7i64))
+        let rows: Vec<Vec<lealone.common.Value>> = Vec.new()
+        rows.push(vals)
+        let cols: Vec<str> = Vec.new()
+        cols.push("id")
+        peer.send_response(lealone.net.Response.Ok { columns: cols, rows, changes: 0u64 })?
+        let resp = match c.recv_response()? {
+            .Some(r) => r,
+            .None => lealone.net.Response.Error { msg: "none" },
+        }
+        match resp {
+            .Ok { columns, rows, changes } => {
+                assert columns.len() == 1u64 && rows.len() == 1u64 && changes == 0u64
+                assert lealone.common.Value.to_text(rows[0][0].clone()) == "7"
+            },
+            .Error { msg } => { dbg(msg); assert false },
+        }
+    }
+}
+
+test "frame size limit rejects oversized frames" {
+    provide { std.sys.Host } {
+        let srv = lealone.net.NetServer.listen(0u16)?
+        defer srv.close()
+        let c = lealone.net.NetClient.connect(srv.port)?
+        defer c.close()
+        let peer = srv.accept()?
+        defer peer.close()
+        c.send(std.bytes.of_str("ping").view_of())?
+        let too_big = try {
+            let _ = lealone.net.recv_frame_limited(peer.fd, 2u64)?
+            false
+        } catch {
+            lealone.common.DbError.Corrupt { .. } => true,
+            err => { dbg(err); false },
+        }
+        assert too_big
+    }
+}

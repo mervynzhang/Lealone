@@ -1,0 +1,315 @@
+namespace lealone.sql.tests;
+
+priv fn ccp_i64(resp: lealone.net.Response) -> i64 {
+    match resp {
+        .Ok { rows, .. } => {
+            if rows.len() == 1u64 && rows[0].len() == 1u64 {
+                match rows[0][0].as_i64() {
+                    .Some(v) => v,
+                    .None => -999i64,
+                }
+            } else {
+                -999i64
+            }
+        },
+        .Error { .. } => -999i64,
+    }
+}
+
+priv fn ccp_update_worker(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iters: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let i = 0u64
+    while i < iters && ok {
+        let id = (i % 4u64).to_i64()
+        match mt_try_exec(inbox, sid, "UPDATE counter SET v = v + 1 WHERE id = ${id}") {
+            .Ok { changes, .. } => if changes != 1u64 { ok = false },
+            .Error { .. } => { ok = false },
+        }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn ccp_checkpoint_worker(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iters: u64, with_analyze: bool) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let i = 0u64
+    while i < iters && ok {
+        if !cs_ok(mt_try_exec(inbox, sid, "CHECKPOINT")) { ok = false }
+        if ok && with_analyze {
+            if !cs_ok(mt_try_exec(inbox, sid, "ANALYZE")) { ok = false }
+        }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn ccp_insert_page_rows(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, count: i64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let id = 1i64
+    while id <= count && ok {
+        if !cs_ok(mt_try_exec(inbox, sid, "INSERT INTO pagesplit(id, k, payload) VALUES(${id}, ${id}, 'payload-${id}')")) {
+            ok = false
+        }
+        id += 1i64
+    }
+    ok
+}
+
+priv fn ccp_delete_page_rows(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, target: u64) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let deleted = 0u64
+    let attempts = 0u64
+    while deleted < target && attempts < 1000u64 && ok {
+        match mt_try_exec(inbox, sid, "SELECT id FROM pagesplit WHERE id <= 60 ORDER BY id LIMIT 1") {
+            .Ok { rows, .. } => {
+                if rows.len() == 0u64 {
+                    attempts += 1u64
+                } else {
+                    let id = rows[0][0].as_i64() ?? 0i64
+                    match mt_try_exec(inbox, sid, "DELETE FROM pagesplit WHERE id = ${id}") {
+                        .Ok { changes, .. } => if changes == 1u64 { deleted += 1u64 },
+                        .Error { .. } => { ok = false },
+                    }
+                }
+            },
+            .Error { .. } => { ok = false },
+        }
+    }
+    ok && deleted == target
+}
+
+test "concurrent update stress with checkpoint and analyze keeps index and table consistent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("ccp_update1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let in2 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let in3 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let inc = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let s2 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(2u64, h, in2)
+            }
+            let s3 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(3u64, h, in3)
+            }
+            let sc = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(4u64, h, inc)
+            }
+            let _ = cs_ok(mt_try_submit(in0, "CREATE TABLE counter (id int primary key, v int)"))
+            let _ = cs_ok(mt_try_submit(in0, "INSERT INTO counter(id, v) VALUES(0, 0), (1, 0), (2, 0), (3, 0)"))
+            let _ = cs_ok(mt_try_submit(in0, "CREATE INDEX idx_counter_v ON counter(v)"))
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sid2 = try { lealone.server.open_session(in2)? } catch { err => { let _ = err; 0u64 } }
+            let sid3 = try { lealone.server.open_session(in3)? } catch { err => { let _ = err; 0u64 } }
+            let sidc = try { lealone.server.open_session(inc)? } catch { err => { let _ = err; 0u64 } }
+            let w0 = fork { ccp_update_worker(in0, sid0, 20u64) }
+            let w1 = fork { ccp_update_worker(in1, sid1, 20u64) }
+            let w2 = fork { ccp_update_worker(in2, sid2, 20u64) }
+            let w3 = fork { ccp_update_worker(in3, sid3, 20u64) }
+            let wc = fork { ccp_checkpoint_worker(inc, sidc, 8u64, true) }
+            let b0 = w0.join_ok()
+            let b1 = w1.join_ok()
+            let b2 = w2.join_ok()
+            let b3 = w3.join_ok()
+            let bc = wc.join_ok()
+            let sum_table = ccp_i64(mt_try_exec(in0, sid0, "SELECT SUM(v) FROM counter WHERE id >= 0"))
+            let count_table = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM counter WHERE id >= 0"))
+            let count_distinct = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(DISTINCT id) FROM counter WHERE id >= 0"))
+            let sum_index = ccp_i64(mt_try_exec(in0, sid0, "SELECT SUM(v) FROM counter WHERE v >= 0"))
+            let count_index = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM counter WHERE v >= 0"))
+            let data_ok = sum_table == 80i64 && count_table == 4i64 && count_distinct == 4i64 && sum_index == 80i64 && count_index == 4i64
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            mt_shutdown(in2)
+            mt_shutdown(in3)
+            mt_shutdown(inc)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            let h2 = s2.join_ok()
+            let h3 = s3.join_ok()
+            let hc = sc.join_ok()
+            b0 && b1 && b2 && b3 && bc && data_ok && h0 >= 1u64 && h1 >= 1u64 && h2 >= 1u64 && h3 >= 1u64 && hc >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in2, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in3, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inc, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+test "concurrent page split inserts deletes and checkpoints keep index and table aligned" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = lealone.db.Database.open("ccp_pagesplit1", lealone.common.default_config())
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let inc = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let sc = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(2u64, h, inc)
+            }
+            let _ = cs_ok(mt_try_submit(in0, "CREATE TABLE pagesplit (id int primary key, k int, payload varchar(200)) PARAMETERS(page_size='4k')"))
+            let _ = cs_ok(mt_try_submit(in0, "CREATE INDEX idx_pagesplit_k ON pagesplit(k)"))
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sidc = try { lealone.server.open_session(inc)? } catch { err => { let _ = err; 0u64 } }
+            let w0 = fork { ccp_insert_page_rows(in0, sid0, 120i64) }
+            let w1 = fork { ccp_delete_page_rows(in1, sid1, 60u64) }
+            let wc = fork { ccp_checkpoint_worker(inc, sidc, 8u64, false) }
+            let b0 = w0.join_ok()
+            let b1 = w1.join_ok()
+            let bc = wc.join_ok()
+            let count_table = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM pagesplit WHERE id >= 0"))
+            let count_distinct = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(DISTINCT id) FROM pagesplit WHERE id >= 0"))
+            let count_index = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM pagesplit WHERE k >= 0"))
+            let sum_table = ccp_i64(mt_try_exec(in0, sid0, "SELECT SUM(id) FROM pagesplit WHERE id >= 0"))
+            let sum_index = ccp_i64(mt_try_exec(in0, sid0, "SELECT SUM(id) FROM pagesplit WHERE k >= 0"))
+            let data_ok = count_table == 60i64 && count_distinct == 60i64 && count_index == 60i64 && sum_table == sum_index && sum_table > 0i64
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            mt_shutdown(inc)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            let hc = sc.join_ok()
+            b0 && b1 && bc && data_ok && h0 >= 1u64 && h1 >= 1u64 && hc >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inc, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+    }
+}
+
+priv fn ccp_update_worker_explicit(inbox: std.sync.Channel<lealone.server.ServerJob>, sid: u64, iters: u64) -> bool needs { std.sys.Fs } {
+    let _ = mt_try_exec(inbox, sid, "SET AUTOCOMMIT false")
+    let ok = true
+    let i = 0u64
+    while i < iters && ok {
+        let id = (i % 4u64).to_i64()
+        let done = false
+        let attempts = 0u64
+        while !done && attempts < 50u64 {
+            match mt_try_exec(inbox, sid, "UPDATE counter SET v = v + 1 WHERE id = ${id}") {
+                .Ok { changes, .. } => {
+                    if changes == 1u64 {
+                        match mt_try_exec(inbox, sid, "COMMIT") {
+                            .Ok { .. } => { done = true },
+                            .Error { .. } => { let _ = mt_try_exec(inbox, sid, "ROLLBACK") },
+                        }
+                    } else {
+                        let _ = mt_try_exec(inbox, sid, "ROLLBACK")
+                    }
+                },
+                .Error { .. } => { let _ = mt_try_exec(inbox, sid, "ROLLBACK") },
+            }
+            attempts += 1u64
+        }
+        if !done { ok = false }
+        i += 1u64
+    }
+    ok
+}
+
+test "concurrent explicit transaction updates checkpoint and persistent reopen" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = "/tmp/opencode/blood-ccp-explicit-${std.sys.Clock.now()}"
+        let cfg = lealone.common.default_config().with_persistence(true).with_base_dir(dir)
+        let db = lealone.db.Database.open_persistent("ccp_explicit", cfg.clone())?
+        let shared = std.sync.Shared.new_mutex<lealone.db.Database>(move db)
+        let in0 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let in1 = std.sync.Channel.new<lealone.server.ServerJob>(256u64)
+        let inc = std.sync.Channel.new<lealone.server.ServerJob>(64u64)
+        let ok: bool = scope {
+            let s0 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(0u64, h, in0)
+            }
+            let s1 = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(1u64, h, in1)
+            }
+            let sc = fork {
+                let h = shared.share()
+                defer std.sync.Shared.release_mutex(move h)
+                lealone.server.scheduler_loop(2u64, h, inc)
+            }
+            let _ = cs_ok(mt_try_submit(in0, "CREATE TABLE counter (id int primary key, v int)"))
+            let _ = cs_ok(mt_try_submit(in0, "INSERT INTO counter(id, v) VALUES(0, 0), (1, 0), (2, 0), (3, 0)"))
+            let _ = cs_ok(mt_try_submit(in0, "CREATE INDEX idx_counter_v ON counter(v)"))
+            let sid0 = try { lealone.server.open_session(in0)? } catch { err => { let _ = err; 0u64 } }
+            let sid1 = try { lealone.server.open_session(in1)? } catch { err => { let _ = err; 0u64 } }
+            let sidc = try { lealone.server.open_session(inc)? } catch { err => { let _ = err; 0u64 } }
+            let w0 = fork { ccp_update_worker_explicit(in0, sid0, 6u64) }
+            let w1 = fork { ccp_update_worker_explicit(in1, sid1, 6u64) }
+            let wc = fork { ccp_checkpoint_worker(inc, sidc, 5u64, true) }
+            let b0 = w0.join_ok()
+            let b1 = w1.join_ok()
+            let bc = wc.join_ok()
+            let sum_table = ccp_i64(mt_try_exec(in0, sid0, "SELECT SUM(v) FROM counter WHERE id >= 0"))
+            let count_table = ccp_i64(mt_try_exec(in0, sid0, "SELECT COUNT(*) FROM counter WHERE id >= 0"))
+            let sum_index = ccp_i64(mt_try_exec(in0, sid0, "SELECT SUM(v) FROM counter WHERE v >= 0"))
+            let data_ok = sum_table == 12i64 && count_table == 4i64 && sum_index == 12i64
+            mt_shutdown(in0)
+            mt_shutdown(in1)
+            mt_shutdown(inc)
+            let h0 = s0.join_ok()
+            let h1 = s1.join_ok()
+            let hc = sc.join_ok()
+            let closed = shared.with_mutex(|mut db: lealone.db.Database| -> bool {
+                let cp_ok = try { let _ = db.checkpoint_persistent()?; true } catch { _ => false }
+                db.close()
+                cp_ok
+            })
+            b0 && b1 && bc && data_ok && closed && h0 >= 1u64 && h1 >= 1u64 && hc >= 1u64
+        }
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in0, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move in1, |move job| { lealone.server.release_job(move job) })
+        std.sync.Channel.close_drain<lealone.server.ServerJob>(move inc, |move job| { lealone.server.release_job(move job) })
+        std.sync.Shared.release_mutex<lealone.db.Database>(move shared)
+        assert ok
+        let db2 = lealone.db.Database.open_persistent("ccp_explicit", cfg)?
+        let s2 = db2.create_session()
+        let sum2 = lealone.sql.execute(mut db2, mut s2, "SELECT SUM(v) FROM counter WHERE id >= 0")?
+        let cnt2 = lealone.sql.execute(mut db2, mut s2, "SELECT COUNT(*) FROM counter WHERE id >= 0")?
+        assert lealone.common.Value.to_text(sum2.rows[0].values[0].clone()) == "12"
+        assert lealone.common.Value.to_text(cnt2.rows[0].values[0].clone()) == "4"
+        db2.close()
+    }
+}

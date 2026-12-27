@@ -1,0 +1,195 @@
+namespace lealone.sql.tests;
+
+priv fn pm_text(res: lealone.sql.QueryResult, row: u64, col: u64) -> str {
+    lealone.common.Value.to_text(res.rows[row].values[col].clone())
+}
+
+test "parameter binding in insert select update delete" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("param1", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE p (id INT PRIMARY KEY, name TEXT, score INT, active BOOL)")?
+        let ins = Vec.new()
+        ins.push(lealone.common.Value.Int(1i64))
+        ins.push(lealone.common.Value.Text("O'Brien"))
+        ins.push(lealone.common.Value.Int(10i64))
+        ins.push(lealone.common.Value.Bool(true))
+        lealone.sql.execute_params(mut db, mut s, "INSERT INTO p VALUES (?, ?, ?, ?)", ins)?
+        let ins2 = Vec.new()
+        ins2.push(lealone.common.Value.Int(2i64))
+        ins2.push(lealone.common.Value.Text("bob?"))
+        ins2.push(lealone.common.Value.Int(20i64))
+        ins2.push(lealone.common.Value.Bool(false))
+        lealone.sql.execute_params(mut db, mut s, "INSERT INTO p VALUES (?, ?, ?, ?)", ins2)?
+        let q = Vec.new()
+        q.push(lealone.common.Value.Text("O'Brien"))
+        let r = lealone.sql.execute_params(mut db, mut s, "SELECT id, name, score FROM p WHERE name = ?", q)?
+        assert r.rows.len() == 1u64
+        assert pm_text(r, 0u64, 0u64) == "1"
+        assert pm_text(r, 0u64, 1u64) == "O'Brien"
+        let q2 = Vec.new()
+        q2.push(lealone.common.Value.Text("bob?"))
+        let r2 = lealone.sql.execute_params(mut db, mut s, "SELECT id FROM p WHERE name = ?", q2)?
+        assert r2.rows.len() == 1u64 && pm_text(r2, 0u64, 0u64) == "2"
+        let up = Vec.new()
+        up.push(lealone.common.Value.Int(99i64))
+        up.push(lealone.common.Value.Int(1i64))
+        lealone.sql.execute_params(mut db, mut s, "UPDATE p SET score = ? WHERE id = ?", up)?
+        let r3 = lealone.sql.execute(mut db, mut s, "SELECT score FROM p WHERE id = 1")?
+        assert pm_text(r3, 0u64, 0u64) == "99"
+        let lim = Vec.new()
+        lim.push(lealone.common.Value.Int(1i64))
+        let r4 = lealone.sql.execute_params(mut db, mut s, "SELECT id FROM p ORDER BY id LIMIT ?", lim)?
+        assert r4.rows.len() == 1u64
+        let del = Vec.new()
+        del.push(lealone.common.Value.Int(2i64))
+        lealone.sql.execute_params(mut db, mut s, "DELETE FROM p WHERE id = ?", del)?
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM p")?
+        assert pm_text(cnt, 0u64, 0u64) == "1"
+        let lit = lealone.sql.execute(mut db, mut s, "SELECT 'what?' AS v")?
+        assert pm_text(lit, 0u64, 0u64) == "what?"
+        db.close()
+    }
+}
+
+test "parameter count mismatch and binding api" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("param2", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")?
+        let too_few = Vec.new()
+        too_few.push(lealone.common.Value.Int(1i64))
+        let bad1 = try {
+            lealone.sql.execute_params(mut db, mut s, "INSERT INTO t VALUES (?, ?)", too_few)?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad1
+        let too_many = Vec.new()
+        too_many.push(lealone.common.Value.Int(2i64))
+        too_many.push(lealone.common.Value.Text("b"))
+        too_many.push(lealone.common.Value.Int(3i64))
+        let bad2 = try {
+            lealone.sql.execute_params(mut db, mut s, "INSERT INTO t VALUES (?, ?)", too_many)?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad2
+        let bound = lealone.sql.bind_params_sql("SELECT * FROM t WHERE id = ? AND v = '?'", too_few)?
+        assert bound == "SELECT * FROM t WHERE id = 1 AND v = '?'"
+        db.close()
+    }
+}
+
+test "PreparedStatement object reuse and param count" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("param3", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE ps (id INT PRIMARY KEY, v TEXT)")?
+        let ins = lealone.sql.prepare("INSERT INTO ps VALUES (?, ?)")
+        assert ins.param_count() == 2u64
+        let p1 = Vec.new()
+        p1.push(lealone.common.Value.Int(1i64))
+        p1.push(lealone.common.Value.Text("a"))
+        ins.execute(mut db, mut s, p1)?
+        let p2 = Vec.new()
+        p2.push(lealone.common.Value.Int(2i64))
+        p2.push(lealone.common.Value.Text("b"))
+        ins.execute(mut db, mut s, p2)?
+        let sel = lealone.sql.prepare("SELECT v FROM ps WHERE id = ?")
+        assert sel.sql_text() == "SELECT v FROM ps WHERE id = ?"
+        let q = Vec.new()
+        q.push(lealone.common.Value.Int(2i64))
+        let r = sel.execute(mut db, mut s, q)?
+        assert pm_text(r, 0u64, 0u64) == "b"
+        let bad = try {
+            let empty = Vec.new()
+            sel.execute(mut db, mut s, empty)?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert bad
+        db.close()
+    }
+}
+
+test "PreparedStatement execute_batch transaction" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("param4", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE pb (id INT PRIMARY KEY, v TEXT)")?
+        let ins = lealone.sql.prepare("INSERT INTO pb VALUES (?, ?)")
+        let batches: Vec<Vec<lealone.common.Value>> = Vec.new()
+        for i in 1..=3u64 {
+            let row: Vec<lealone.common.Value> = Vec.new()
+            row.push(lealone.common.Value.Int(i.to_i64()))
+            row.push(lealone.common.Value.Text("v${i}".clone()))
+            batches.push(row)
+        }
+        assert ins.execute_batch(mut db, mut s, batches)? == 3u64
+        let cnt = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM pb")?
+        assert pm_text(cnt, 0u64, 0u64) == "3"
+        let bad: Vec<Vec<lealone.common.Value>> = Vec.new()
+        let r1: Vec<lealone.common.Value> = Vec.new()
+        r1.push(lealone.common.Value.Int(4i64))
+        r1.push(lealone.common.Value.Text("v4".clone()))
+        bad.push(r1)
+        let r2: Vec<lealone.common.Value> = Vec.new()
+        r2.push(lealone.common.Value.Int(5i64))
+        bad.push(r2)
+        let failed = try {
+            ins.execute_batch(mut db, mut s, bad)?
+            false
+        } catch {
+            lealone.common.DbError.Constraint { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        let cnt2 = lealone.sql.execute(mut db, mut s, "SELECT COUNT(*) FROM pb")?
+        assert pm_text(cnt2, 0u64, 0u64) == "3"
+        db.close()
+    }
+}
+
+test "PreparedStatementRecompileTest DDL recompile keeps parameter values" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("prep_recompile_java", lealone.common.default_config())
+        let s = db.create_session()
+        lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS pr_t")?
+        lealone.sql.execute(mut db, mut s, "CREATE TABLE pr_t(a int primary key, b int)")?
+        let st = lealone.sql.prepare("INSERT INTO pr_t(a, b) VALUES(?, ?)")
+        st.set_param(0u64, lealone.common.Value.Int(1i64))?
+        lealone.sql.execute(mut db, mut s, "ALTER TABLE pr_t ADD COLUMN c int")?
+        st.set_param(1u64, lealone.common.Value.Int(20i64))?
+        let recompiled = st.recompile_if_required(mut db, mut s)?
+        assert recompiled.param_is_set(0u64) && recompiled.param_is_set(1u64)
+        let r = recompiled.execute_stored(mut db, mut s)?
+        assert r.changes == 1u64
+        let q = lealone.sql.execute(mut db, mut s, "SELECT b FROM pr_t WHERE a=1")?
+        assert pm_text(q, 0u64, 0u64) == "20"
+        lealone.sql.execute(mut db, mut s, "DROP TABLE pr_t")?
+        db.close_session(mut s)
+        db.close()
+    }
+}
+
+test "SessionTest prepareStatement create table isQuery false" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let db = lealone.db.Database.open("session_java", lealone.common.default_config())
+        let s = db.create_session()
+        let sql = "CREATE TABLE IF NOT EXISTS SessionTest(f1 int, f2 int)"
+        let ps = lealone.sql.prepare(sql.clone())
+        assert !ps.is_query()
+        let _ = lealone.sql.execute(mut db, mut s, sql)?
+        let q = lealone.sql.prepare("SELECT * FROM SessionTest".clone())
+        assert q.is_query()
+        db.close_session(mut s)
+        db.close()
+    }
+}

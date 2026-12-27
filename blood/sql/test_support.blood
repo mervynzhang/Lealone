@@ -1,0 +1,362 @@
+/// Blood equivalents of Java test base classes (DbTestBase/DbObjectTestBase,
+/// ConstraintTestBase/IndexTestBase, SqlTestBase/SqlAssertTestBase helpers).
+namespace lealone.sql;
+
+pub fn DbTestBase.create_server_session(
+    known_databases: Vec<str>,
+    url: str,
+) -> lealone.db.Session fails { lealone.common.DbError } {
+    lealone.db.ServerSessionFactory.new(known_databases).create_session(url)?
+}
+
+pub fn DbObjectTestBase.execute_update(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, sql)?.changes
+}
+
+pub fn DbObjectTestBase.execute_query(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, sql)?
+}
+
+fn ts_cell(res: lealone.sql.QueryResult, index1: u64) -> lealone.common.Value {
+    if res.rows.len() == 0u64 || index1 == 0u64 || index1 > res.rows[0].values.len() {
+        return lealone.common.Value.Null
+    }
+    res.rows[0].values[index1 - 1u64].clone()
+}
+
+pub fn DbObjectTestBase.result_int(res: lealone.sql.QueryResult, index1: u64) -> i64 {
+    match ts_cell(res, index1).as_i64() {
+        Option.Some(v) => v,
+        Option.None => 0i64,
+    }
+}
+
+pub fn DbObjectTestBase.result_string(res: lealone.sql.QueryResult, index1: u64) -> str {
+    lealone.common.Value.to_text(ts_cell(res, index1))
+}
+
+pub fn DbObjectTestBase.query_int(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    index1: u64,
+) -> i64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let res = DbObjectTestBase.execute_query(mut db, mut s, sql)?
+    if res.rows.len() == 0u64 { return -1i64 }
+    DbObjectTestBase.result_int(res, index1)
+}
+
+pub fn DbObjectTestBase.query_string(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    index1: u64,
+) -> Option<str> needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let res = DbObjectTestBase.execute_query(mut db, mut s, sql)?
+    if res.rows.len() == 0u64 { return Option.None }
+    Option.Some(DbObjectTestBase.result_string(res, index1))
+}
+
+pub fn DbObjectTestBase.find_database(
+    db: lealone.db.Database,
+    name: str,
+) -> Option<lealone.db.ManagedDatabase> {
+    lealone.db.Database.find_database(db, name)
+}
+
+pub fn DbObjectTestBase.find_user(
+    db: lealone.db.Database,
+    name: str,
+) -> Option<lealone.db.UserDef> {
+    lealone.db.Database.find_user(db, name)
+}
+
+pub fn DbObjectTestBase.find_role(
+    db: lealone.db.Database,
+    name: str,
+) -> Option<(u64, str)> {
+    match lealone.db.Database.find_role_id(db, name) {
+        .Some(id) => lealone.db.Database.role_meta(db, id),
+        .None => Option.None,
+    }
+}
+
+pub fn DbObjectTestBase.find_table(db: lealone.db.Database, name: str) -> Option<u64> {
+    lealone.db.Database.find_table(db, name)
+}
+
+/// Java Database.findMeta(session, id): look up the real catalog metadata
+/// registry row by object id.
+pub fn DbObjectTestBase.find_meta(
+    db: lealone.db.Database,
+    id: u64,
+) -> Option<lealone.db.MetaRecord> {
+    lealone.db.Database.find_meta(db, id)
+}
+
+pub fn DbObjectTestBase.find_meta_by_name(
+    db: lealone.db.Database,
+    object_type: str,
+    name: str,
+) -> Option<lealone.db.MetaRecord> {
+    lealone.db.Database.find_meta_by_name(db, object_type, name)
+}
+
+pub fn DbObjectTestBase.find_meta_in_parent(
+    db: lealone.db.Database,
+    object_type: str,
+    parent: str,
+    name: str,
+) -> Option<lealone.db.MetaRecord> {
+    lealone.db.Database.find_meta_in_parent(db, object_type, parent, name)
+}
+
+pub fn ConstraintTestBase.constraint_found(
+    db: lealone.db.Database,
+    table: str,
+    name: str,
+) -> bool {
+    match lealone.db.Database.find_constraint(db, name.clone()) {
+        .Some(_) => {
+            let tcs = lealone.db.Database.table_constraints(db, table)
+            for i in 0..tcs.len() {
+                if tcs[i].name == name { return true }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn ConstraintTestBase.constraint_not_found(
+    db: lealone.db.Database,
+    table: str,
+    name: str,
+) -> bool {
+    let _ = table
+    match lealone.db.Database.find_constraint(db, name) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+pub fn IndexTestBase.index_found(
+    db: lealone.db.Database,
+    table: str,
+    name: str,
+) -> bool {
+    let tid = match lealone.db.Database.find_table(db, table) { .Some(id) => id, .None => return false }
+    let idx = match lealone.db.Database.find_index(db, name) { .Some(i) => i, .None => return false }
+    let idxs = try { lealone.db.Database.table_indexes(db, tid)? } catch { _ => return false }
+    for i in 0..idxs.len() {
+        if idxs[i].id == idx.id && idxs[i].name == idx.name { return true }
+    }
+    false
+}
+
+pub fn IndexTestBase.index_not_found(
+    db: lealone.db.Database,
+    table: str,
+    name: str,
+) -> bool {
+    let tid = match lealone.db.Database.find_table(db, table) { .Some(id) => id, .None => return false }
+    let _ = tid
+    match lealone.db.Database.find_index(db, name) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+pub fn IndexTestBase.get_index(
+    db: lealone.db.Database,
+    name: str,
+) -> Option<lealone.db.Index> {
+    lealone.db.Database.find_index(db, name)
+}
+
+pub fn SqlTestBase.create_table(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    table_name: str,
+) -> () needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let _ = lealone.sql.execute(mut db, mut s, "DROP TABLE IF EXISTS ${table_name}")?
+    lealone.sql.execute(
+        mut db, mut s,
+        "CREATE TABLE ${table_name} (pk varchar(100) NOT NULL PRIMARY KEY, f1 varchar(100), f2 varchar(100), f3 int)",
+    )?
+    ()
+}
+
+pub fn SqlTestBase.execute_update(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> u64 needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, sql)?.changes
+}
+
+pub fn SqlTestBase.try_execute_update(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> Option<i32> needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let _ = lealone.sql.execute(mut db, mut s, sql)?
+        Option.None
+    } catch {
+        e => Option.Some(lealone.common.DbError.error_code(e)),
+    }
+}
+
+pub fn SqlTestBase.execute_query(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.sql.QueryResult needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    lealone.sql.execute(mut db, mut s, sql)?
+}
+
+pub fn SqlTestBase.result_int(res: lealone.sql.QueryResult, col1: u64) -> i64 {
+    match ts_cell(res, col1).as_i64() {
+        Option.Some(v) => v,
+        Option.None => 0i64,
+    }
+}
+
+pub fn SqlTestBase.result_long(res: lealone.sql.QueryResult, col1: u64) -> i64 {
+    SqlTestBase.result_int(res, col1)
+}
+
+pub fn SqlTestBase.result_double(res: lealone.sql.QueryResult, col1: u64) -> f64 {
+    match ts_cell(res, col1).as_f64() {
+        Option.Some(v) => v,
+        Option.None => 0.0f64,
+    }
+}
+
+pub fn SqlTestBase.result_string(res: lealone.sql.QueryResult, col1: u64) -> str {
+    lealone.common.Value.to_text(ts_cell(res, col1))
+}
+
+pub fn SqlTestBase.result_bool(res: lealone.sql.QueryResult, col1: u64) -> bool {
+    match ts_cell(res, col1).as_bool() {
+        Option.Some(b) => b,
+        Option.None => false,
+    }
+}
+
+pub fn SqlTestBase.close_result(res: lealone.sql.QueryResult) -> () {
+    let _ = res
+    ()
+}
+
+pub fn SqlAssertTestBase.query_object(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    SqlAssertTestBase.query_object_col(mut db, mut s, sql, 1u64)?
+}
+
+pub fn SqlAssertTestBase.query_object_col(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    col1: u64,
+) -> lealone.common.Value needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    if r.rows.len() == 0u64 { fail lealone.common.not_found("no row returned") }
+    if r.rows.len() > 1u64 { fail lealone.common.constraint("more than one row returned") }
+    if col1 == 0u64 || col1 > r.rows[0].values.len() { return lealone.common.Value.Null }
+    r.rows[0].values[col1 - 1u64].clone()
+}
+
+pub fn SqlAssertTestBase.value_equals(
+    expected: lealone.common.Value,
+    actual: lealone.common.Value,
+) -> bool {
+    if expected.is_null() && actual.is_null() { return true }
+    if expected.is_null() || actual.is_null() { return false }
+    match (expected.as_i64(), actual.as_i64(), expected.as_f64(), actual.as_f64()) {
+        (Option.Some(a), Option.Some(b), _, _) => {
+            if a == b { return true }
+            false
+        },
+        (_, _, Option.Some(a), Option.Some(b)) => std.f64.abs(a - b) <= 0.000000001f64,
+        _ => lealone.common.Value.to_text(expected) == lealone.common.Value.to_text(actual),
+    }
+}
+
+pub fn SqlAssertTestBase.assert_query_equals_num(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    expected: f64,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let actual = SqlAssertTestBase.query_object(mut db, mut s, sql)?
+    match actual.as_f64() {
+        Option.Some(a) => std.f64.abs(a - expected) <= 0.000000001f64,
+        Option.None => false,
+    }
+}
+
+pub fn SqlAssertTestBase.assert_sql_fails_code(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> i32 needs { std.sys.Clock,  std.sys.Fs } {
+    try {
+        let _ = lealone.sql.execute(mut db, mut s, sql)?
+        0i32
+    } catch {
+        e => lealone.common.DbError.error_code(e),
+    }
+}
+
+pub fn SqlAssertTestBase.assert_sql_ok(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let r = lealone.sql.execute(mut db, mut s, sql)?
+    r.columns.len() > 0u64
+}
+
+pub fn SqlAssertTestBase.explain(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+) -> str needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    let v = SqlAssertTestBase.query_object(mut db, mut s, "EXPLAIN ${sql}")?
+    lealone.common.Value.to_text(v)
+}
+
+pub fn SqlAssertTestBase.plan_contains(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    needle: str,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    SqlAssertTestBase.explain(mut db, mut s, sql)?.contains(needle)
+}
+
+pub fn SqlAssertTestBase.plan_not_contains(
+    mut db: lealone.db.Database,
+    mut s: lealone.db.Session,
+    sql: str,
+    needle: str,
+) -> bool needs { std.sys.Clock,  std.sys.Fs } fails { lealone.common.DbError } {
+    !SqlAssertTestBase.explain(mut db, mut s, sql)?.contains(needle)
+}
+
+pub fn SqlAssertTestBase.error_code_of(err: lealone.common.DbError) -> i32 {
+    lealone.common.DbError.error_code(err)
+}
